@@ -362,3 +362,26 @@ Latest benchmark (`UD-IQ2_XS`, 131k ctx, 147-tok raw completion prompt + 256 tok
    - Test `--serve --mtp 3` streaming SSE + tool calls + 3-level prefix cache (`live_tokens`, `prev_prompt_snap`, `sys_snap`) across multi-turn requests.
 4. **Cleanup & Docs:**
    - Remove `/tmp/mtp0.txt` and `/tmp/mtp3.txt`, update walkthrough, and commit/push + close Gitea issue #1 when requested.
+
+---
+
+## Next Up: Long-Context Agentic Loop & `--serve` Prefix-Cache Fixes
+
+Diagnosed from a real `pi` agent session running `run-qwen4-256k.sh` (`UD-IQ2_XS`, 256k ctx):
+- The engine ran cleanly at ~70 tok/s up through 110k tokens (no 256k QSA/KV/VRAM bug), accurately fixing a JS syntax bug at 79.7k tokens before falling into a 236-turn alternating tool-call loop (80k → 110k tokens) where `<think>` explicitly planned to call `bash`, yet `<tool_call>\n<function=` repeatedly sampled `edit`.
+- Aborting mid-loop and sending a follow-up user message (`"stop trying the edit"`) then stalled for 45 s with 0 tokens because `prev_prompt_snap` missed and forced a full 110k-token cold re-prefill from `sys_snap`.
+
+### Planned Fixes
+1. **Forward CLI Sampling Flags into `--serve` & Raise Default Temperature (`src/main.odin`, `src/server/http_server.odin`, `src/server/qwen_chat.odin`, `run-qwen4-*.sh`):**
+   - Currently `Server_Config` omits `temp`, `top_p`, `top_k`, and `greedy`; `--serve` silently ignores `--temp` / `--top-p` / `--top-k` passed on the CLI and falls back to hardcoded `0.7 / 0.95 / 20` in `parse_chat_request`.
+   - Pass CLI sampling defaults into `Server_Config` and use them in `parse_chat_request` whenever the client JSON omits those fields.
+   - Update `run-qwen4-128k.sh` / `run-qwen4-256k.sh` default temperature from `0.7` to `1.0` (matching Qwen4-35B-A3B's recommended `--temp 1.0 --top-p 0.95 --top-k 20`).
+2. **Add `presence_penalty`, `frequency_penalty`, and `repeat_penalty` (`src/model/sampler.odin`, `src/server/qwen_chat.odin`, `src/main.odin`, GPU logits path):**
+   - Parse `presence_penalty`, `frequency_penalty`, and `repeat_penalty` (plus optional `repeat_last_n`) from both OpenAI chat-completion JSON requests and CLI flags (`--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`).
+   - Track recent generated/context token counts and apply penalties on GPU right before `logits_topk.comp` / `logits_argmax.comp` (and on the CPU fallback path) so both MTP draft (`blk.40`) and batched verify (`B = K+1`) apply identical penalties while preserving full ~71 tok/s speed with zero full-logits readback.
+3. **Fix L2 `prev_prompt_snap` Boundary for Post-Abort User Steering (`src/server/http_server.odin`, `src/server/qwen_chat.odin`):**
+   - Currently `prev_prompt_snap` is saved *after* prefilling the trailing generation prompt (`<|im_start|>assistant\n<think>`). If a user aborts mid-generation and sends a new user message, the next request has `<|im_start|>user\n...` at that position instead, missing both L1 (`live_tokens`) and L2 (`prev_prompt_snap`) and falling all the way back to L3 (`sys_snap`) for a full cold re-prefill.
+   - Return `pre_gen_prefix_len` from `encode_qwen_chat_prompt` (right before the trailing assistant generation prompt) and snapshot `prev_prompt_snap` at that boundary during prefill so post-abort user steering hits L2 (~4 ms restore) instead of re-prefilling 100k+ tokens.
+4. **Optional / Tuning Follow-ups:**
+   - Expose `--preserve-thinking` / server default control (currently hardcoded `true` in `qwen_chat.odin`, which keeps prefix cache hits across turns at the cost of accumulating old `<think>` traces in long sessions).
+   - Keep `UD-IQ3_XXS` as a recommended drop-in `MODEL=...` option for long agentic coding sessions where 2-bit `UD-IQ2_XS` exhibits stronger tool-call inertia.
