@@ -133,6 +133,7 @@ Qwen4_Model :: struct {
 	k_buf:             cvk.Buffer, // [512]
 	v_buf:             cvk.Buffer, // [512]
 	attn_out_buf:      cvk.Buffer, // [4096]
+	qsa_split_buf:     cvk.Buffer, // [16 * 32 * 258] FlashDecoding split-K scratch
 	idx_q_buf:         cvk.Buffer, // [512]
 	idx_k_raw_buf:     cvk.Buffer, // [128]
 	idx_scores_buf:    cvk.Buffer, // [max_pools]
@@ -165,6 +166,8 @@ Qwen4_Model :: struct {
 	p_qsa_qnorm:       cvk.Compute_Pipeline,
 	p_qsa_index:       cvk.Compute_Pipeline,
 	p_qsa_attn:        cvk.Compute_Pipeline,
+	p_qsa_split:       cvk.Compute_Pipeline,
+	p_qsa_reduce:      cvk.Compute_Pipeline,
 }
 
 @(private)
@@ -243,6 +246,8 @@ qwen4_load :: proc(
 	m.p_qsa_qnorm,   p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  2, 5 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_index,   p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_attn,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_split,   p_ok = cvk.get_pipeline(ctx, "qsa_attn_split",   7, 8 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_reduce,  p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
 
 	// RAM-resident token_embd (IQ4_NL, 273 MiB -> saves VRAM, 8 KB/tok over ReBAR!)
 	tok_ti, tok_ok := gguf.get_tensor(g, "token_embd.weight")
@@ -440,6 +445,7 @@ qwen4_load :: proc(
 	m.k_buf,             u_ok = mk_f32(ctx, BMAX * kv_dim);                                    if !u_ok do return m, false
 	m.v_buf,             u_ok = mk_f32(ctx, BMAX * kv_dim);                                    if !u_ok do return m, false
 	m.attn_out_buf,      u_ok = mk_f32(ctx, BMAX * q_dim);                                     if !u_ok do return m, false
+	m.qsa_split_buf,     u_ok = mk_f32(ctx, u64(m.hp.head_count) * 32 * 258);                  if !u_ok do return m, false
 	m.idx_q_buf,         u_ok = mk_f32(ctx, BMAX * idx_q_dim);                                 if !u_ok do return m, false
 	m.idx_k_raw_buf,     u_ok = mk_f32(ctx, BMAX * idx_dim);                                   if !u_ok do return m, false
 	idx_sc_cap := min(BMAX * max(max_pools, 64), u64(4 * 1024 * 1024)) // <= 16 MiB (fits readback_buf)
@@ -499,6 +505,7 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	cvk.destroy_buffer(ctx, &m.k_buf)
 	cvk.destroy_buffer(ctx, &m.v_buf)
 	cvk.destroy_buffer(ctx, &m.attn_out_buf)
+	cvk.destroy_buffer(ctx, &m.qsa_split_buf)
 	cvk.destroy_buffer(ctx, &m.idx_q_buf)
 	cvk.destroy_buffer(ctx, &m.idx_k_raw_buf)
 	cvk.destroy_buffer(ctx, &m.idx_scores_buf)
@@ -1024,19 +1031,55 @@ qwen4_forward_batch :: proc(
 				if !c_ok do return false
 			}
 
-			Qsa_Attn_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse: u32, scale: f32 }
-			ap := Qsa_Attn_Push {
-				n_h        = n_heads,
-				n_kv       = n_kv_heads,
-				head_dim   = head_dim,
-				n_steps    = n_steps,
-				use_f16    = 1 if m.kv_use_f16 else 0,
-				use_sparse = 1 if use_sparse else 0,
-				scale      = 1.0 / math.sqrt(f32(head_dim)),
+			split_sl := cvk.buffer_full_slice(&m.qsa_split_buf)
+			n_splits: u32 = 1
+			if batch_b == 1 && head_dim == 256 {
+				eff_steps := m.idx_top_k if use_sparse else seq_len_b0
+				if eff_steps >= 512 {
+					n_splits = 32
+				} else if eff_steps >= 128 {
+					n_splits = 16
+				}
 			}
-			at_bufs := [6]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, sel_sl, attn_o_sl}
-			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_attn, at_bufs[:], &ap, size_of(Qsa_Attn_Push), n_heads, bu, 1) do return false
-			cvk.cmd_compute_barrier(cmd)
+
+			if head_dim == 256 && (n_heads / n_kv_heads) <= 8 {
+				Qsa_Split_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse, n_splits: u32, scale: f32 }
+				sp := Qsa_Split_Push {
+					n_h        = n_heads,
+					n_kv       = n_kv_heads,
+					head_dim   = head_dim,
+					n_steps    = n_steps,
+					use_f16    = 1 if m.kv_use_f16 else 0,
+					use_sparse = 1 if use_sparse else 0,
+					n_splits   = n_splits,
+					scale      = 1.0 / math.sqrt(f32(head_dim)),
+				}
+				at_bufs := [7]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, sel_sl, attn_o_sl, split_sl}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_split, at_bufs[:], &sp, size_of(Qsa_Split_Push), n_kv_heads, n_splits, bu) do return false
+				cvk.cmd_compute_barrier(cmd)
+
+				if n_splits > 1 {
+					Qsa_Red_Push :: struct { n_h, n_splits: u32 }
+					rp := Qsa_Red_Push{n_h = n_heads, n_splits = n_splits}
+					rd_bufs := [3]cvk.Buffer_Slice{split_sl, gate_sl, attn_o_sl}
+					if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, 1, 1) do return false
+					cvk.cmd_compute_barrier(cmd)
+				}
+			} else {
+				Qsa_Attn_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse: u32, scale: f32 }
+				ap := Qsa_Attn_Push {
+					n_h        = n_heads,
+					n_kv       = n_kv_heads,
+					head_dim   = head_dim,
+					n_steps    = n_steps,
+					use_f16    = 1 if m.kv_use_f16 else 0,
+					use_sparse = 1 if use_sparse else 0,
+					scale      = 1.0 / math.sqrt(f32(head_dim)),
+				}
+				at_bufs := [6]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, sel_sl, attn_o_sl}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_attn, at_bufs[:], &ap, size_of(Qsa_Attn_Push), n_heads, bu, 1) do return false
+				cvk.cmd_compute_barrier(cmd)
+			}
 
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_output, attn_o_sl, blk_o_sl, bu, 1.0, false) do return false
 			cvk.cmd_compute_barrier(cmd)

@@ -1,0 +1,171 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// FlashDecoding Split-K + GQA-Grouped Wave32 QSA Attention (head_dim = 256, gqa_ratio <= 8).
+// Each workgroup processes ALL gqa_ratio (8) Q-heads sharing one kv_h simultaneously,
+// cooperatively loading 4 KV tokens at a time into 8 KB LDS (8x fewer KV reads, 12x fewer barriers,
+// zero barriers for dot product via Wave32 subgroupAdd!).
+//
+// Dispatch: gx = n_kv_heads (2), gy = n_splits (1..32), gz = batch_size (1..256).
+// When n_splits == 1: writes gated output directly to OUT.
+// When n_splits > 1 (B==1 decode): writes partial (m, l, acc[256]) to PARTIAL for qsa_attn_reduce.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf      { float d[]; } Q;
+layout(set = 0, binding = 1) readonly buffer GateBuf   { float d[]; } GATE;
+layout(set = 0, binding = 2) readonly buffer KCache    { uint8_t b[]; } K_CACHE;
+layout(set = 0, binding = 3) readonly buffer VCache    { uint8_t b[]; } V_CACHE;
+layout(set = 0, binding = 4) readonly buffer SelIdx    { uint idx[]; } SEL;
+layout(set = 0, binding = 5) writeonly buffer OutBuf   { float d[]; } OUT;
+layout(set = 0, binding = 6) writeonly buffer PartBuf  { float d[]; } PARTIAL; // [n_heads * n_splits * 258]
+
+layout(push_constant) uniform QsaSplitPush {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;   // 256
+    uint n_steps;    // seq_len_for_b0 if dense, or sel_stride if sparse
+    uint use_f16;
+    uint use_sparse;
+    uint n_splits;   // 1 (prefill / short ctx) or 16..32 (long-ctx decode)
+    float scale;
+} pc;
+
+shared float k_sh[4][256];
+shared float v_sh[4][256];
+
+float read_kv_f16(bool is_v, uint tok, uint kv_h, uint d) {
+    uint off = ((tok * pc.n_kv_heads + kv_h) * 256u + d) * 2u;
+    uint bits = is_v
+        ? (uint(V_CACHE.b[off]) | (uint(V_CACHE.b[off + 1u]) << 8u))
+        : (uint(K_CACHE.b[off]) | (uint(K_CACHE.b[off + 1u]) << 8u));
+    return unpackHalf2x16(bits).x;
+}
+
+float read_kv_q4_0(bool is_v, uint tok, uint kv_h, uint blk_in_head, uint in_blk) {
+    uint j = in_blk & 15u;
+    bool hi = (in_blk >= 16u);
+    uint blk_off = ((tok * pc.n_kv_heads + kv_h) * 8u + blk_in_head) * 18u;
+    uint dbits, qbyte;
+    if (is_v) {
+        dbits = uint(V_CACHE.b[blk_off]) | (uint(V_CACHE.b[blk_off + 1u]) << 8u);
+        qbyte = uint(V_CACHE.b[blk_off + 2u + j]);
+    } else {
+        dbits = uint(K_CACHE.b[blk_off]) | (uint(K_CACHE.b[blk_off + 1u]) << 8u);
+        qbyte = uint(K_CACHE.b[blk_off + 2u + j]);
+    }
+    float scale_d = unpackHalf2x16(dbits).x;
+    float q = float(hi ? (qbyte >> 4u) : (qbyte & 0xFu)) - 8.0;
+    return scale_d * q;
+}
+
+void main() {
+    uint kv_h  = gl_WorkGroupID.x;
+    uint sp_id = gl_WorkGroupID.y;
+    uint b     = gl_WorkGroupID.z;
+    uint lane  = gl_LocalInvocationID.x; // 0..31
+    uint sy    = gl_LocalInvocationID.y; // 0..7 (both Q-head within GQA group AND Q4_0 block idx!)
+    uint tid   = sy * 32u + lane;        // 0..255
+
+    if (kv_h >= pc.n_kv_heads || sp_id >= pc.n_splits) return;
+
+    uint gqa_ratio = pc.n_heads / pc.n_kv_heads; // 8 on Qwen4-35B
+    bool active_q  = (sy < gqa_ratio);
+    uint qh        = kv_h * gqa_ratio + sy;
+
+    // Load all 8 floats of this lane's Q-head into VGPRs (d = k*32 + lane)
+    float q_r[8];
+    if (active_q) {
+        uint q_base = (b * pc.n_heads + qh) * 256u;
+        for (uint k = 0u; k < 8u; ++k) {
+            q_r[k] = Q.d[q_base + k * 32u + lane];
+        }
+    } else {
+        for (uint k = 0u; k < 8u; ++k) q_r[k] = 0.0;
+    }
+
+    uint sel_base = b * pc.n_steps;
+    uint total_steps = (pc.use_sparse != 0u) ? SEL.idx[sel_base] : (pc.n_steps + b);
+
+    // Split total_steps across n_splits workgroups
+    uint chunk   = (total_steps + pc.n_splits - 1u) / pc.n_splits;
+    uint t_start = sp_id * chunk;
+    uint t_end   = min(total_steps, t_start + chunk);
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    float acc[8];
+    for (uint k = 0u; k < 8u; ++k) acc[k] = 0.0;
+
+    for (uint t0 = t_start; t0 < t_end; t0 += 4u) {
+        uint t_cnt = min(4u, t_end - t0);
+        // Cooperatively load t_cnt K & V tokens across all 256 threads (1x read shared by all 8 Q-heads!)
+        for (uint u = 0u; u < t_cnt; ++u) {
+            uint t = t0 + u;
+            uint tok = (pc.use_sparse != 0u) ? SEL.idx[sel_base + 1u + t] : t;
+            if (pc.use_f16 != 0u) {
+                k_sh[u][tid] = read_kv_f16(false, tok, kv_h, tid);
+                v_sh[u][tid] = read_kv_f16(true,  tok, kv_h, tid);
+            } else {
+                k_sh[u][tid] = read_kv_q4_0(false, tok, kv_h, sy, lane);
+                v_sh[u][tid] = read_kv_q4_0(true,  tok, kv_h, sy, lane);
+            }
+        }
+        barrier();
+
+        if (active_q) {
+            for (uint u = 0u; u < t_cnt; ++u) {
+                float dot_p = q_r[0] * k_sh[u][0u * 32u + lane]
+                            + q_r[1] * k_sh[u][1u * 32u + lane]
+                            + q_r[2] * k_sh[u][2u * 32u + lane]
+                            + q_r[3] * k_sh[u][3u * 32u + lane]
+                            + q_r[4] * k_sh[u][4u * 32u + lane]
+                            + q_r[5] * k_sh[u][5u * 32u + lane]
+                            + q_r[6] * k_sh[u][6u * 32u + lane]
+                            + q_r[7] * k_sh[u][7u * 32u + lane];
+                float score = subgroupAdd(dot_p) * pc.scale;
+
+                float m_new = max(m_max, score);
+                float alpha = exp(m_max - m_new);
+                float p     = exp(score - m_new);
+                l_sum = l_sum * alpha + p;
+                m_max = m_new;
+
+                acc[0] = acc[0] * alpha + p * v_sh[u][0u * 32u + lane];
+                acc[1] = acc[1] * alpha + p * v_sh[u][1u * 32u + lane];
+                acc[2] = acc[2] * alpha + p * v_sh[u][2u * 32u + lane];
+                acc[3] = acc[3] * alpha + p * v_sh[u][3u * 32u + lane];
+                acc[4] = acc[4] * alpha + p * v_sh[u][4u * 32u + lane];
+                acc[5] = acc[5] * alpha + p * v_sh[u][5u * 32u + lane];
+                acc[6] = acc[6] * alpha + p * v_sh[u][6u * 32u + lane];
+                acc[7] = acc[7] * alpha + p * v_sh[u][7u * 32u + lane];
+            }
+        }
+        barrier();
+    }
+
+    if (!active_q) return;
+
+    if (pc.n_splits == 1u) {
+        float inv_l = 1.0 / max(l_sum, 1e-12);
+        uint out_base = (b * pc.n_heads + qh) * 256u;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint idx = out_base + k * 32u + lane;
+            float g = GATE.d[idx];
+            float sig_g = 1.0 / (1.0 + exp(-g));
+            OUT.d[idx] = (acc[k] * inv_l) * sig_g;
+        }
+    } else {
+        // Store partial [m_max, l_sum, acc[0..255]] for (qh, sp_id)
+        uint p_base = (qh * pc.n_splits + sp_id) * 258u;
+        if (lane == 0u) {
+            PARTIAL.d[p_base + 0u] = m_max;
+            PARTIAL.d[p_base + 1u] = l_sum;
+        }
+        for (uint k = 0u; k < 8u; ++k) {
+            PARTIAL.d[p_base + 2u + k * 32u + lane] = acc[k];
+        }
+    }
+}
