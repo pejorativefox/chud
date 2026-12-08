@@ -22,7 +22,11 @@ layout(set = 0, binding = 0) readonly buffer WeightBytes { uint8_t b[]; } W;
 layout(set = 0, binding = 1) readonly buffer InputVec    { float x[]; } X;
 layout(set = 0, binding = 2) buffer OutputVec            { float y[]; } Y;
 #ifdef USE_IQ_LUTS
+#if defined(MOE_GU) || defined(MOE_DN)
+layout(set = 0, binding = 4) readonly buffer IqLutBuf    { uint d[]; } LUT; // binding 3 = MoE group table
+#else
 layout(set = 0, binding = 3) readonly buffer IqLutBuf    { uint d[]; } LUT;
+#endif
 #endif
 
 layout(push_constant) uniform GemvPush {

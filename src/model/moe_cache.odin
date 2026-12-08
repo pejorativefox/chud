@@ -63,12 +63,17 @@ MoE_SmallB_Prof :: struct {
 	n_promo:      u64,
 	n_hit_groups: u64,
 	n_miss_grps:  u64,
+	n_fused_disp: u64,  // fused dispatches per stage (one per slab x single/multi-token table)
 	bucket_us:    f64,  // bucketing + lookup + promotion bookkeeping (excluding copies)
 	promo_us:     f64,  // promotion memcpy (+ staging wait/submit)
 	record_us:    f64,  // command recording + submit
 	cpu_us:       f64,  // CPU miss compute + scatter
 	wait_us:      f64,  // GPU wait after CPU work finished
 	tail_us:      f64,  // post-wait (rebar write, freq promotion)
+	// GPU timestamps of the MoE command buffer, split by whether the call waited on a promotion DMA.
+	// Stages: 0 start->shexp done (incl. DMA wait), 1 gather+gate/up, 2 swiglu, 3 down, 4 scatter
+	gpu_calls:    [2]u64,
+	gpu_stage_us: [2][5]f64,
 }
 
 MAX_BATCH_EXPS :: 16
@@ -87,6 +92,7 @@ MoE_Cache :: struct {
 	// Max misses per layer to pre-promote (and run on GPU) for small batches 2 <= B < 8 (MTP verify).
 	// 0 = disabled (default). Set by the model loader; see moe_cache_set_small_b_promo.
 	small_b_promo:     int,
+	fused_small_b:     bool, // grouped gate/up/down dispatches for B < 8 (env CHUD_FUSED_MOE=0 disables)
 
 	slab_alloc:        cvk.Slab_Allocator,
 	slots:             []Cache_Slot,
@@ -153,6 +159,10 @@ moe_cache_init :: proc(
 	mc.slot_bytes = mc.max_gate_bytes + mc.max_up_bytes + mc.max_down_bytes
 	mc.promote_threshold = promote_threshold
 	mc.small_b_promo = 0
+	mc.fused_small_b = true
+	if env, found := os.lookup_env("CHUD_FUSED_MOE", context.temp_allocator); found {
+		mc.fused_small_b = env != "0"
+	}
 
 	budget_bytes := vk.DeviceSize(budget_mib) * 1024 * 1024
 	num_slots := int(budget_bytes / mc.slot_bytes)
@@ -162,8 +172,17 @@ moe_cache_init :: proc(
 	}
 	mc.num_slots = num_slots
 
+	// NOTE: keep 512 MiB slabs. A single ~3 GiB cache buffer (tried for fewer fused MoE dispatches) made
+	// expert GEMVs ~5x slower and load ~4x slower on RADV/Navi10 -- the big BO likely lands (partly) in GTT.
 	slab_sz := min(budget_bytes, vk.DeviceSize(512 * 1024 * 1024))
-	mc.slab_alloc = cvk.slab_init(.VRAM_LOCAL, slab_sz)
+	// With full ReBAR, allocate expert slots host-visible so small-batch promotions are direct CPU writes
+	// into VRAM (no staging copy + transfer-queue DMA wait on the critical path). Env CHUD_MOE_REBAR=0/1.
+	slab_pool := cvk.Memory_Pool.VRAM_LOCAL
+	if env, found := os.lookup_env("CHUD_MOE_REBAR", context.temp_allocator); found && env != "0" && ctx.has_rebar {
+		slab_pool = .REBAR
+		fmt.println("[moe] expert slots in ReBAR (CHUD_MOE_REBAR)")
+	}
+	mc.slab_alloc = cvk.slab_init(slab_pool, slab_sz)
 	mc.slots = make([]Cache_Slot, num_slots)
 	mc.lookup = make(map[Expert_Key]int, num_slots * 2)
 	mc.freq = make(map[Expert_Key]u8, num_slots * 4)
@@ -691,30 +710,146 @@ Prefill_Promo_Item :: struct {
 }
 
 @(private)
-Prefill_Staging_Copy_Job :: struct {
-	mc:          ^MoE_Cache,
-	staging_ptr: uintptr,
-	ram_experts: []Expert_RAM_Desc,
-	items:       []Prefill_Promo_Item,
+Copy_Chunk :: struct {
+	dst:  uintptr,
+	src:  uintptr,
+	size: int,
 }
 
 @(private)
-prefill_staging_copy_worker :: proc(ctx_raw: rawptr, start, end: int) {
-	j := cast(^Prefill_Staging_Copy_Job)ctx_raw
+copy_chunk_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	chunks := (cast(^[]Copy_Chunk)ctx_raw)^
 	for i in start ..< end {
-		it := j.items[i]
-		desc := j.ram_experts[it.expert_id]
-		base: uintptr
-		if j.staging_ptr == 0 {
-			// Direct 1-hop ReBAR VRAM write!
-			base = uintptr(j.mc.slots[it.slot_idx].gate_slice.mapped)
-		} else {
-			base = j.staging_ptr + uintptr(it.src_offset)
-		}
-		mem.copy(rawptr(base), desc.gate_ptr, int(desc.gate_bytes))
-		mem.copy(rawptr(base + uintptr(j.mc.max_gate_bytes)), desc.up_ptr, int(desc.up_bytes))
-		mem.copy(rawptr(base + uintptr(j.mc.max_gate_bytes + j.mc.max_up_bytes)), desc.down_ptr, int(desc.down_bytes))
+		c := chunks[i]
+		mem.copy(rawptr(c.dst), rawptr(c.src), c.size)
 	}
+}
+
+// Copy promoted experts' (gate, up, down) bytes into their slots (direct ReBAR when staging_ptr == 0) or
+// into the staging buffer, split into 128 KiB chunks so all pool threads share even 1-2 experts.
+@(private)
+promo_copy_parallel :: proc(
+	mc: ^MoE_Cache,
+	pool: ^cpu.Thread_Pool,
+	ram_experts: []Expert_RAM_Desc,
+	items: []Prefill_Promo_Item,
+	staging_ptr: uintptr,
+) {
+	CHUNK :: 128 * 1024
+	chunks := make([dynamic]Copy_Chunk, 0, len(items) * 32, context.temp_allocator)
+	for it in items {
+		desc := ram_experts[it.expert_id]
+		base := staging_ptr + uintptr(it.src_offset) if staging_ptr != 0 else uintptr(mc.slots[it.slot_idx].gate_slice.mapped)
+		Seg :: struct { dst, src: uintptr, n: int }
+		segs := [3]Seg {
+			{base, uintptr(desc.gate_ptr), int(desc.gate_bytes)},
+			{base + uintptr(mc.max_gate_bytes), uintptr(desc.up_ptr), int(desc.up_bytes)},
+			{base + uintptr(mc.max_gate_bytes + mc.max_up_bytes), uintptr(desc.down_ptr), int(desc.down_bytes)},
+		}
+		for sg in segs {
+			for off := 0; off < sg.n; off += CHUNK {
+				append(&chunks, Copy_Chunk{dst = sg.dst + uintptr(off), src = sg.src + uintptr(off), size = min(CHUNK, sg.n - off)})
+			}
+		}
+	}
+	chunk_sl := chunks[:]
+	cpu.parallel_for(pool, len(chunk_sl), rawptr(&chunk_sl), copy_chunk_worker, min_chunk = 1)
+}
+
+@(private)
+Hit_Group :: struct { slot_idx: int, off: int, cnt: int }
+
+// Fused grouped GPU path for small batches (MTP verify): every hit expert of the layer must share one
+// gate/up format and one down format (true per-layer for the Qwen4 GGUFs). Env CHUD_FUSED_MOE=0 disables.
+@(private)
+moe_use_grouped :: proc(mc: ^MoE_Cache, qb: ^quant.Quant_Backend, hit_groups: []Hit_Group, batch_b: int) -> bool {
+	if !mc.fused_small_b || batch_b >= 8 || len(hit_groups) == 0 do return false
+	s0 := &mc.slots[hit_groups[0].slot_idx]
+	if s0.up_fmt != s0.gate_fmt do return false
+	if !quant.gpu_moe_grouped_supported(qb, s0.gate_fmt) || !quant.gpu_moe_grouped_supported(qb, s0.down_fmt) do return false
+	for hg in hit_groups[1:] {
+		s := &mc.slots[hg.slot_idx]
+		if s.gate_fmt != s0.gate_fmt || s.up_fmt != s0.gate_fmt || s.down_fmt != s0.down_fmt do return false
+	}
+	return true
+}
+
+// Records gate+up+SwiGLU -> barrier -> down -> barrier for all hit groups (hit_x_buf -> tmp_act -> hit_y_buf),
+// one dispatch per slab buffer per stage. Writes timestamps 2..4 when use_ts.
+@(private)
+moe_record_grouped :: proc(
+	mc: ^MoE_Cache,
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	cmd: vk.CommandBuffer,
+	hit_groups: []Hit_Group,
+	use_ts: bool,
+) -> bool {
+	// One table per (slab buffer, single-token vs multi-token groups)
+	Slab_Tab :: struct {
+		w:       cvk.Buffer_Slice,
+		multi:   bool,
+		gu, dn:  [dynamic]u32,
+		n:       u32,
+		max_cnt: u32,
+	}
+	tabs := make([dynamic]Slab_Tab, 0, 8, context.temp_allocator)
+	for hg in hit_groups {
+		s := &mc.slots[hg.slot_idx]
+		ti := -1
+		multi := hg.cnt > 1
+		for t, i in tabs {
+			if t.w.buf == s.gate_slice.buf && t.multi == multi {
+				ti = i
+				break
+			}
+		}
+		if ti < 0 {
+			w_sl := cvk.Buffer_Slice{buf = s.gate_slice.buf}
+			for sl in mc.slab_alloc.slabs {
+				if sl.handle == s.gate_slice.buf {
+					w_sl.range = sl.size
+					break
+				}
+			}
+			assert(w_sl.range > 0 && w_sl.range <= vk.DeviceSize(max(u32)))
+			append(&tabs, Slab_Tab {
+				w     = w_sl,
+				multi = multi,
+				gu = make([dynamic]u32, 0, 4 * len(hit_groups), context.temp_allocator),
+				dn = make([dynamic]u32, 0, 4 * len(hit_groups), context.temp_allocator),
+			})
+			ti = len(tabs) - 1
+		}
+		t := &tabs[ti]
+		append(&t.gu, u32(s.gate_slice.offset), u32(s.up_slice.offset), u32(hg.off), u32(hg.cnt))
+		append(&t.dn, u32(s.down_slice.offset), 0, u32(hg.off), u32(hg.cnt))
+		t.n += 1
+		t.max_cnt = max(t.max_cnt, u32(hg.cnt))
+	}
+
+	mc.sb_prof.n_fused_disp += u64(len(tabs))
+	s0 := &mc.slots[hit_groups[0].slot_idx]
+	hit_x := cvk.buffer_full_slice(&mc.hit_x_buf)
+	act   := cvk.buffer_full_slice(&mc.tmp_act)
+	hit_y := cvk.buffer_full_slice(&mc.hit_y_buf)
+	dn_tabs := make([]cvk.Buffer_Slice, len(tabs), context.temp_allocator)
+	for &t, i in tabs {
+		gu_sl := cvk.rebar_write(ctx, raw_data(t.gu), vk.DeviceSize(len(t.gu) * size_of(u32)))
+		dn_tabs[i] = cvk.rebar_write(ctx, raw_data(t.dn), vk.DeviceSize(len(t.dn) * size_of(u32)))
+		if !quant.gpu_moe_grouped(qb, ctx, cmd, s0.gate_fmt, true, t.w, hit_x, act, gu_sl, mc.d_ff, mc.d_model, t.n, t.max_cnt) do return false
+	}
+	cvk.cmd_compute_barrier(cmd)
+	if use_ts {
+		cvk.cmd_ts(ctx, cmd, 2)
+		cvk.cmd_ts(ctx, cmd, 3) // SwiGLU is fused into gate/up
+	}
+	for &t, i in tabs {
+		if !quant.gpu_moe_grouped(qb, ctx, cmd, s0.down_fmt, false, t.w, act, hit_y, dn_tabs[i], mc.d_model, mc.d_ff, t.n, t.max_cnt) do return false
+	}
+	cvk.cmd_compute_barrier(cmd)
+	if use_ts do cvk.cmd_ts(ctx, cmd, 4)
+	return true
 }
 
 // Expert-grouped batched Hybrid MoE prefill for B tokens (1 <= B <= MAX_PREFILL_TOKENS).
@@ -751,7 +886,6 @@ moe_forward_prefill :: proc(
 		counts[expert_ids[i]] += 1
 	}
 
-	Hit_Group :: struct { slot_idx: int, off: int, cnt: int }
 	hit_groups := make([dynamic]Hit_Group, 0, n_exp, context.temp_allocator)
 	miss_groups := make([dynamic]Prefill_Miss_Group, 0, n_exp, context.temp_allocator)
 
@@ -898,22 +1032,10 @@ moe_forward_prefill :: proc(
 			}
 			tl_promo: u64 = 0
 			if direct_rebar {
-				copy_job := Prefill_Staging_Copy_Job {
-					mc          = mc,
-					staging_ptr = 0,
-					ram_experts = ram_experts,
-					items       = promo_items[:],
-				}
-				cpu.parallel_for(pool, len(promo_items), rawptr(&copy_job), prefill_staging_copy_worker, min_chunk = 1)
+				promo_copy_parallel(mc, pool, ram_experts, promo_items[:], 0)
 			} else {
 				if !cvk.wait_staging_idle(ctx) do return rebar_partial, false, false
-				copy_job := Prefill_Staging_Copy_Job {
-					mc          = mc,
-					staging_ptr = uintptr(ctx.staging_buf.mapped),
-					ram_experts = ram_experts,
-					items       = promo_items[:],
-				}
-				cpu.parallel_for(pool, len(promo_items), rawptr(&copy_job), prefill_staging_copy_worker, min_chunk = 1)
+				promo_copy_parallel(mc, pool, ram_experts, promo_items[:], uintptr(ctx.staging_buf.mapped))
 
 				p_ok: bool
 				tl_promo, p_ok = cvk.submit_staging_batch_async(ctx, copy_ops[:])
@@ -1027,6 +1149,13 @@ moe_forward_prefill :: proc(
 	cmd, c_ok := cvk.begin_compute(ctx)
 	if !c_ok do return rebar_partial, false, false
 
+	// GPU timestamps for small-B profiling: T0 start, T1 shexp, T2 gate/up, T3 swiglu, T4 down, T5 scatter
+	use_ts := sbp_on && cvk.ts_ensure(ctx)
+	if use_ts {
+		cvk.cmd_ts_reset(ctx, cmd, 6)
+		cvk.cmd_ts(ctx, cmd, 0, {.TOP_OF_PIPE})
+	}
+
 	swiglu_pipe,  p1 := cvk.get_pipeline(ctx, "swiglu",            3, size_of(u32),     true); if !p1 do return rebar_partial, false, false
 	scale_sh_p,   p2 := cvk.get_pipeline(ctx, "moe_scale_shexp",   2, size_of(u32),     true); if !p2 do return rebar_partial, false, false
 	gather_pipe,  p3 := cvk.get_pipeline(ctx, "moe_gather_tokens", 3, size_of(u32),     true); if !p3 do return rebar_partial, false, false
@@ -1057,6 +1186,7 @@ moe_forward_prefill :: proc(
 		vk.CmdFillBuffer(cmd, y_gpu.buf, y_gpu.offset, vk.DeviceSize(batch_b * d_model * size_of(f32)), 0)
 		cvk.cmd_compute_barrier(cmd)
 	}
+	if use_ts do cvk.cmd_ts(ctx, cmd, 1)
 
 	// 2b. Grouped GPU Hit Experts: Gather -> All Gate/Up GEMMs -> 1 SwiGLU -> All Down GEMMs -> 1 Race-Free Scatter!
 	if total_hits > 0 {
@@ -1067,35 +1197,43 @@ moe_forward_prefill :: proc(
 		if !cvk.cmd_dispatch(ctx, cmd, gather_pipe, g_b[:], &dm, size_of(u32), (mc.d_model + 255) / 256, u32(total_hits), 1) do return rebar_partial, false, false
 		cvk.cmd_compute_barrier(cmd)
 
-		for hg in hit_groups {
-			slot := &mc.slots[hg.slot_idx]
-			w_gate := quant.Tensor_View{format = slot.gate_fmt, slice = slot.gate_slice, rows = mc.d_ff, cols = mc.d_model}
-			w_up   := quant.Tensor_View{format = slot.up_fmt,   slice = slot.up_slice,   rows = mc.d_ff, cols = mc.d_model}
-			gx_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
-			gg_sl := cvk.buffer_sub_slice(&mc.tmp_gate,  vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
-			gu_sl := cvk.buffer_sub_slice(&mc.tmp_up,    vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
-			if !quant.gpu_gemv(qb, ctx, cmd, w_gate, gx_sl, gg_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
-			if !quant.gpu_gemv(qb, ctx, cmd, w_up,   gx_sl, gu_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
-		}
-		cvk.cmd_compute_barrier(cmd)
+		if moe_use_grouped(mc, qb, hit_groups[:], batch_b) {
+			// Fused: ONE gate+up+SwiGLU dispatch and ONE down dispatch per slab buffer holding hit experts
+			if !moe_record_grouped(mc, ctx, qb, cmd, hit_groups[:], use_ts) do return rebar_partial, false, false
+		} else {
+			for hg in hit_groups {
+				slot := &mc.slots[hg.slot_idx]
+				w_gate := quant.Tensor_View{format = slot.gate_fmt, slice = slot.gate_slice, rows = mc.d_ff, cols = mc.d_model}
+				w_up   := quant.Tensor_View{format = slot.up_fmt,   slice = slot.up_slice,   rows = mc.d_ff, cols = mc.d_model}
+				gx_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
+				gg_sl := cvk.buffer_sub_slice(&mc.tmp_gate,  vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
+				gu_sl := cvk.buffer_sub_slice(&mc.tmp_up,    vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
+				if !quant.gpu_gemv(qb, ctx, cmd, w_gate, gx_sl, gg_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
+				if !quant.gpu_gemv(qb, ctx, cmd, w_up,   gx_sl, gu_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
+			}
+			cvk.cmd_compute_barrier(cmd)
+			if use_ts do cvk.cmd_ts(ctx, cmd, 2)
 
-		n_hit_ff := u32(total_hits * d_ff)
-		sw_hit := [3]cvk.Buffer_Slice {
-			cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(n_hit_ff * size_of(f32))),
-			cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(n_hit_ff * size_of(f32))),
-			cvk.buffer_sub_slice(&mc.tmp_act,  0, vk.DeviceSize(n_hit_ff * size_of(f32))),
-		}
-		if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_hit[:], &n_hit_ff, size_of(u32), (n_hit_ff + 255) / 256) do return rebar_partial, false, false
-		cvk.cmd_compute_barrier(cmd)
+			n_hit_ff := u32(total_hits * d_ff)
+			sw_hit := [3]cvk.Buffer_Slice {
+				cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(n_hit_ff * size_of(f32))),
+				cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(n_hit_ff * size_of(f32))),
+				cvk.buffer_sub_slice(&mc.tmp_act,  0, vk.DeviceSize(n_hit_ff * size_of(f32))),
+			}
+			if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_hit[:], &n_hit_ff, size_of(u32), (n_hit_ff + 255) / 256) do return rebar_partial, false, false
+			cvk.cmd_compute_barrier(cmd)
+			if use_ts do cvk.cmd_ts(ctx, cmd, 3)
 
-		for hg in hit_groups {
-			slot := &mc.slots[hg.slot_idx]
-			w_down := quant.Tensor_View{format = slot.down_fmt, slice = slot.down_slice, rows = mc.d_model, cols = mc.d_ff}
-			ga_sl := cvk.buffer_sub_slice(&mc.tmp_act,   vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
-			gy_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
-			if !quant.gpu_gemv(qb, ctx, cmd, w_down, ga_sl, gy_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
+			for hg in hit_groups {
+				slot := &mc.slots[hg.slot_idx]
+				w_down := quant.Tensor_View{format = slot.down_fmt, slice = slot.down_slice, rows = mc.d_model, cols = mc.d_ff}
+				ga_sl := cvk.buffer_sub_slice(&mc.tmp_act,   vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
+				gy_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
+				if !quant.gpu_gemv(qb, ctx, cmd, w_down, ga_sl, gy_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
+			}
+			cvk.cmd_compute_barrier(cmd)
+			if use_ts do cvk.cmd_ts(ctx, cmd, 4)
 		}
-		cvk.cmd_compute_barrier(cmd)
 
 		Scatter_Push :: struct { dim, max_k: u32 }
 		sp := Scatter_Push{dim = mc.d_model, max_k = 8}
@@ -1103,6 +1241,8 @@ moe_forward_prefill :: proc(
 		if !cvk.cmd_dispatch(ctx, cmd, scatter_pipe, sc_bufs[:], &sp, size_of(Scatter_Push), (mc.d_model + 255) / 256, u32(batch_b), 1) do return rebar_partial, false, false
 		cvk.cmd_compute_barrier(cmd)
 	}
+	use_ts = use_ts && total_hits > 0
+	if use_ts do cvk.cmd_ts(ctx, cmd, 5)
 
 	if !cvk.vk_check(vk.EndCommandBuffer(cmd), "EndCommandBuffer(moe_prefill)") do return rebar_partial, false, false
 	if !cvk.submit_compute_async(ctx, max_wait_tl) do return rebar_partial, false, false
@@ -1143,6 +1283,14 @@ moe_forward_prefill :: proc(
 	if !cvk.wait_compute(ctx) do return rebar_partial, false, false
 	mc.stats.gpu_time_us += time.duration_microseconds(time.since(t_gpu_sub))
 	t_tail0 := time.now()
+	if use_ts {
+		ts: [6]f64
+		if cvk.ts_read_us(ctx, ts[:]) {
+			k := 1 if max_wait_tl > 0 else 0
+			mc.sb_prof.gpu_calls[k] += 1
+			for s in 0 ..< 5 do mc.sb_prof.gpu_stage_us[k][s] += ts[s + 1] - ts[s]
+		}
+	}
 	if sbp_on {
 		mc.sb_prof.wait_us += time.duration_microseconds(time.diff(t_wait0, t_tail0))
 		defer mc.sb_prof.tail_us += time.duration_microseconds(time.since(t_tail0))

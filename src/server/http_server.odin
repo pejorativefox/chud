@@ -435,6 +435,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	logits := st.q4.logits_host if st.cfg.is_qwen4 else st.q35.logits_host
 	pos := u32(len(prompt_ids))
 	gen_count := 0
+	last_temp_free := 0
 	max_gen := min(req.max_tokens, max_ctx - int(pos))
 	finish_reason := "stop"
 	client_alive := true
@@ -597,8 +598,10 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			next_id = model.sample_logits(&sampler, logits)
 		}
 
-		// Periodically reset temp allocator during long generations so memory stays flat
-		if (gen_count & 63) == 0 {
+		// Periodically reset temp allocator during long generations so memory stays flat.
+		// (MTP steps advance gen_count by up to MTP_MAX_DRAFT + 1, so don't test for exact multiples.)
+		if gen_count - last_temp_free >= 64 {
+			last_temp_free = gen_count
 			free_all(context.temp_allocator)
 			events = make([dynamic]Stream_Event, 0, 8, context.temp_allocator)
 		}

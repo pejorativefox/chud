@@ -239,9 +239,17 @@ Quant_Linear_VTable :: struct {
   | raw prose (135-tok prompt)     | 36.6 | 44.8 | **45.6** | 36.5 |
 
   Keep default `--mtp 3`. Verify B=4 breakdown now: DeltaNet 15.6, QSA 5.0, MoE 27.7, head 3.6 ms.
+- **Session 3 — expert-dispatch fusion (uncommitted on top of `439c799`):**
+  - `gemv_*.comp` bodies are now `row_dot()` + shared `shaders/gemv_main.glsl`; `build.sh` emits per format: `gemv_`, `gemv4_`, `moe_gu_`/`moe_dn_` (4-token tiles), `moe_gu1_`/`moe_dn1_` (single-token groups). `moe_gu_*` = gate (subgroups 0,1) + up (subgroups 2,3) + SwiGLU via LDS in one dispatch over all hit groups; `moe_dn_*` = down. Used for 2 <= B < 8 when a layer's hit experts share formats (`moe_use_grouped`/`moe_record_grouped`); env `CHUD_FUSED_MOE=0` = old per-expert path. Bit-identical (`--parity-check` unchanged).
+  - **Result: fusion does NOT speed up the GPU** (gate/up ~134-137 us, down ~73-75 us per layer either way); it only trims ~0.4 ms/verify of CPU recording. Each expert dispatch takes ~3.8 us regardless of grouping.
+  - Ruled out (measured, reverted): one 3 GiB cache buffer (5x slower kernels + 4x slower load, BO likely lands in GTT; keep 512 MiB slabs); 4x unrolling the IQ block loop for ILP (no change); GPU DPM (clocks sit at 2100/875 MHz during decode).
+  - Kept: GPU timestamps in `[prof] moe gpu ...` (small-B MoE command buffer stages); promotion memcpy split into 128 KiB chunks over all threads (4.7 -> 4.4 ms/verify); opt-in `CHUD_MOE_REBAR=1` (expert slots host-visible -> direct-ReBAR promotion: removes ~2.5 ms DMA wait but copy over PCIe costs +2.4 ms and dense kernels get ~3% slower -> net neutral, off by default).
+  - Per-layer MoE critical path at B=4 (~675 us): bucket 13, promo memcpy 110, record 35, CPU misses ~270 (3.1 experts x ~87 us), then ~190 us waiting on a GPU that only needs ~240 us but starts ~220 us late (promotion DMA, ~7 GB/s effective).
+  - Bench now: chat 35.5 (mtp0) / 49.9 (mtp3), raw 40.1 / 47.8 tok/s (within run-to-run noise of session 2).
 - **Next targets (MoE is now >50% of verify):**
-  1. GPU MoE at small B is ~0.45 ms/layer for ~18 expert groups (should be ~50 us of VRAM traffic): fuse per-expert gate/up/down dispatches into one grouped (`mul_mat_id`-style) dispatch per matrix over all hit slots, using the gemv4 inner loop.
-  2. Promotion memcpy (4.7 ms/verify) goes through staging (`direct_rebar 0/3280`): split copies across all 8 threads or write directly to ReBAR slots, and/or overlap with the GPU hit submit (issue hits first, promoted experts in a second submit).
+  0. Get a real GPU profile (RGP via `RADV_THREAD_TRACE`) of one verify step to learn why an expert GEMV takes ~3.8 us for ~0.3 MB (~80 GB/s) before more kernel work; and take the promotion DMA off the critical path (submit hits + shared expert first, promoted experts in a second submit).
+  1. ~~Fuse per-expert dispatches~~ — done in session 3, no GPU gain (see above).
+  2. ~~Split promotion copies / direct ReBAR~~ — done/measured in session 3; remaining lever is overlapping the DMA with the hit submit (item 0).
   3. `--mtp 4` (B=5) pays for two gemv4 tiles: add an NB=8 variant if K=4 becomes worthwhile.
   4. Draft 9.3 ms/step and handoff items 3–5 below are still open.
 

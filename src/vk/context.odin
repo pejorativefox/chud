@@ -72,6 +72,44 @@ Context :: struct {
 	pipelines:              map[string]Compute_Pipeline,
 	shader_dir:             string,
 	validation_enabled:     bool,
+
+	// GPU timestamp queries (profiling only; created lazily by ts_ensure)
+	ts_pool:                vk.QueryPool,
+}
+
+TS_MAX_QUERIES :: 64
+
+// Lazily create the timestamp query pool. Returns false if timestamps are unsupported.
+ts_ensure :: proc(ctx: ^Context) -> bool {
+	if ctx.ts_pool != 0 do return true
+	if ctx.limits.timestampPeriod <= 0 do return false
+	qp_ci := vk.QueryPoolCreateInfo {
+		sType      = .QUERY_POOL_CREATE_INFO,
+		queryType  = .TIMESTAMP,
+		queryCount = TS_MAX_QUERIES,
+	}
+	return vk_check(vk.CreateQueryPool(ctx.device, &qp_ci, nil, &ctx.ts_pool), "CreateQueryPool(timestamp)")
+}
+
+cmd_ts_reset :: proc(ctx: ^Context, cmd: vk.CommandBuffer, count: u32) {
+	vk.CmdResetQueryPool(cmd, ctx.ts_pool, 0, count)
+}
+
+cmd_ts :: proc(ctx: ^Context, cmd: vk.CommandBuffer, idx: u32, stage: vk.PipelineStageFlags = {.COMPUTE_SHADER}) {
+	vk.CmdWriteTimestamp(cmd, stage, ctx.ts_pool, idx)
+}
+
+// Read `len(out_us)` timestamps (after the command buffer has completed), converted to microseconds.
+ts_read_us :: proc(ctx: ^Context, out_us: []f64) -> bool {
+	raw: [TS_MAX_QUERIES]u64
+	n := u32(len(out_us))
+	if !vk_check(vk.GetQueryPoolResults(ctx.device, ctx.ts_pool, 0, n, int(n) * size_of(u64), &raw[0], size_of(u64), {._64, .WAIT}), "GetQueryPoolResults") {
+		return false
+	}
+	for i in 0 ..< int(n) {
+		out_us[i] = f64(raw[i]) * f64(ctx.limits.timestampPeriod) / 1000.0
+	}
+	return true
 }
 
 vk_check :: proc(res: vk.Result, msg: string, loc := #caller_location) -> bool {
@@ -512,6 +550,7 @@ destroy_context :: proc(ctx: ^Context) {
 		destroy_buffer(ctx, &ctx.rebar_ring)
 		destroy_buffer(ctx, &ctx.readback_buf)
 		if ctx.desc_pool != 0 do vk.DestroyDescriptorPool(ctx.device, ctx.desc_pool, nil)
+		if ctx.ts_pool != 0 do vk.DestroyQueryPool(ctx.device, ctx.ts_pool, nil)
 		if ctx.timeline_sem != 0 do vk.DestroySemaphore(ctx.device, ctx.timeline_sem, nil)
 		if ctx.compute_fence != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence, nil)
 		if ctx.transfer_fence != 0 do vk.DestroyFence(ctx.device, ctx.transfer_fence, nil)

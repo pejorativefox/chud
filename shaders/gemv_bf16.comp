@@ -2,12 +2,13 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-void main() {
-    GEMV_PROLOGUE
-    uint row_off = row * pc.cols * 2u;
+// Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
+void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    uint row_off = w_base + row * pc.cols * 2u;
     for (uint c = lane; c < pc.cols; c += 32u) {
         float w = rd_bf16(row_off + c * 2u);
         for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[t] += w * X.x[xo[t] + c];
     }
-    GEMV_EPILOGUE
 }
+
+#include "gemv_main.glsl"

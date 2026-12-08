@@ -532,6 +532,9 @@ run_model_qwen4 :: proc(
 			pos += 1
 			next_id = model.sample_logits(&sampler, m.logits_host)
 		}
+		// Per-step scratch (token pieces, MoE bucketing/group tables) lives in the temp arena; nothing
+		// temp-allocated outlives one step here, so reset it to keep RSS flat during long decodes.
+		free_all(context.temp_allocator)
 	}
 	dec_ms := time.duration_milliseconds(time.since(t_dec))
 	if !args.bench {

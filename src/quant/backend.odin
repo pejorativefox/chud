@@ -65,6 +65,10 @@ Quant_Linear_VTable :: struct {
 	format:       Quant_Format,
 	shader_name:  string,
 	gemv4_shader: string, // multi-token (4 tokens / workgroup) gemv variant, "" if none
+	moe_gu_shader: string, // fused MoE gate+up+SwiGLU over all expert groups (shaders/gemv_main.glsl)
+	moe_dn_shader: string, // fused MoE down over all expert groups
+	moe_gu1_shader: string, // ... 1-token-per-group variants (GEMV_NB=1)
+	moe_dn1_shader: string,
 	gemm_shader:  string, // M_TILE=8 batched GEMM shader when batch_size > 1
 	uses_iq_luts: bool,
 	gpu_gemv:     proc(
@@ -239,6 +243,10 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 			format       = f,
 			shader_name  = shader,
 			gemv4_shader = fmt.aprintf("gemv4_%s", shader[len("gemv_"):]),
+			moe_gu_shader = fmt.aprintf("moe_gu_%s", shader[len("gemv_"):]),
+			moe_dn_shader = fmt.aprintf("moe_dn_%s", shader[len("gemv_"):]),
+			moe_gu1_shader = fmt.aprintf("moe_gu1_%s", shader[len("gemv_"):]),
+			moe_dn1_shader = fmt.aprintf("moe_dn1_%s", shader[len("gemv_"):]),
 			gemm_shader  = gemm,
 			uses_iq_luts = iq,
 			gpu_gemv     = default_gpu_gemv,
@@ -265,8 +273,57 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 
 backend_destroy :: proc(ctx: ^cvk.Context, qb: ^Quant_Backend) {
 	cvk.destroy_buffer(ctx, &qb.iq_lut_buf)
-	for _, vt in qb.vtables do delete(vt.gemv4_shader)
+	for _, vt in qb.vtables {
+		delete(vt.gemv4_shader)
+		delete(vt.moe_gu_shader)
+		delete(vt.moe_dn_shader)
+		delete(vt.moe_gu1_shader)
+		delete(vt.moe_dn1_shader)
+	}
 	delete(qb.vtables)
+}
+
+// Fused grouped MoE projection over `n_groups` experts whose weights all live in buffer `w_buf`
+// (bound from offset 0, so table offsets are absolute byte offsets into it).
+//   gate_up = true : y[tok, rows] = silu(Wg . x) * (Wu . x)   table entry [gate_off, up_off, tok_off, cnt]
+//   gate_up = false: y[tok, rows] = Wd . x                    table entry [down_off, 0,      tok_off, cnt]
+// x/y are indexed by tok_off + t (rows of `cols` / `rows` floats). max_cnt bounds the 4-token tile grid.
+// max_cnt == 1 selects the GEMV_NB=1 variant (no wasted token lanes for single-token groups).
+gpu_moe_grouped :: proc(
+	qb: ^Quant_Backend,
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	format: Quant_Format,
+	gate_up: bool,
+	w_buf, x, y, table: cvk.Buffer_Slice,
+	rows, cols: u32,
+	n_groups, max_cnt: u32,
+) -> bool {
+	vt, found := qb.vtables[format]
+	if !found do return false
+	sname: string
+	if max_cnt == 1 {
+		sname = vt.moe_gu1_shader if gate_up else vt.moe_dn1_shader
+	} else {
+		sname = vt.moe_gu_shader if gate_up else vt.moe_dn_shader
+	}
+	num_bindings: u32 = 5 if vt.uses_iq_luts else 4
+	pipe, ok := cvk.get_pipeline(ctx, sname, num_bindings, size_of(Gemv_Push), true)
+	if !ok do return false
+	pc := Gemv_Push{rows = rows, cols = cols, batch_size = 0, add_to_y = 0, scale = 1.0}
+	gx := ((rows + 1) / 2) if gate_up else ((rows + 3) / 4) // gate_up: 2 rows x {gate, up} per workgroup
+	gz := 1 if max_cnt == 1 else (max_cnt + 3) / 4
+	if vt.uses_iq_luts {
+		bufs := [5]cvk.Buffer_Slice{w_buf, x, y, table, cvk.buffer_full_slice(&qb.iq_lut_buf)}
+		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, n_groups, gz)
+	}
+	bufs := [4]cvk.Buffer_Slice{w_buf, x, y, table}
+	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, n_groups, gz)
+}
+
+gpu_moe_grouped_supported :: proc(qb: ^Quant_Backend, format: Quant_Format) -> bool {
+	vt, found := qb.vtables[format]
+	return found && len(vt.moe_gu_shader) > 0
 }
 
 gpu_gemv :: proc(

@@ -1,0 +1,80 @@
+// Entry points shared by every gemv_<fmt>.comp (which defines row_dot() for its quant format).
+//   default : y[b, row] (+)= scale * W[row] . x[b]      (GEMV_NB=1 -> gemv_*, GEMV_NB=4 -> gemv4_*)
+//   MOE_GU  : fused gate + up + SwiGLU over ALL hit expert groups of a layer in one dispatch
+//   MOE_DN  : fused down projection over ALL hit expert groups of a layer in one dispatch
+// MoE grid: y = group, z = GEMV_NB-token tile within the group;
+//   MOE_DN: x = rows / 4 (4 subgroups = 4 rows)
+//   MOE_GU: x = rows / 2 (subgroups 0,1 = gate rows r, r+1; subgroups 2,3 = up rows r, r+1; LDS exchange)
+// Group table GT (4 uints / group): [gate_or_down_off, up_off, tok_off, cnt]; byte offsets into W.
+
+#if defined(MOE_GU) || defined(MOE_DN)
+layout(set = 0, binding = 3) readonly buffer GroupTab { uint g[]; } GT;
+
+#if defined(MOE_GU)
+shared float s_up[2][GEMV_NB];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint grp  = gl_WorkGroupID.y;
+#if defined(MOE_GU)
+    uint sg     = gl_LocalInvocationID.y;          // 0,1: gate   2,3: up
+    uint row    = gl_WorkGroupID.x * 2u + (sg & 1u);
+    bool is_up  = sg >= 2u;
+#else
+    uint row  = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+#endif
+    uint w0_off  = GT.g[grp * 4u + 0u];
+    uint w1_off  = GT.g[grp * 4u + 1u];
+    uint tok_off = GT.g[grp * 4u + 2u];
+    uint cnt     = GT.g[grp * 4u + 3u];
+    uint b0 = gl_WorkGroupID.z * uint(GEMV_NB);
+#if defined(MOE_GU)
+    // Workgroup-uniform exit only (barrier below); rows (d_ff) is even.
+    if (gl_WorkGroupID.x * 2u >= pc.rows || b0 >= cnt) return;
+#else
+    if (row >= pc.rows || b0 >= cnt) return;
+#endif
+    uint nt = min(uint(GEMV_NB), cnt - b0);
+
+    uint xo[GEMV_NB];
+    float acc[GEMV_NB];
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+        xo[t]  = (tok_off + b0 + min(t, nt - 1u)) * pc.cols;
+        acc[t] = 0.0;
+    }
+#if defined(MOE_GU)
+    row_dot(is_up ? w1_off : w0_off, row, lane, xo, acc);
+    float red[GEMV_NB];
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) red[t] = subgroupAdd(acc[t]);
+    if (is_up && lane == 0u) {
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) s_up[sg & 1u][t] = red[t];
+    }
+    barrier();
+    if (!is_up && lane == 0u) {
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            if (t < nt) {
+                float gv = red[t];
+                float silu = gv / (1.0 + exp(-gv));
+                Y.y[(tok_off + b0 + t) * pc.rows + row] = silu * s_up[sg][t];
+            }
+        }
+    }
+#else
+    row_dot(w0_off, row, lane, xo, acc);
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+        if (t < nt) {
+            float sum = subgroupAdd(acc[t]);
+            if (lane == 0u) Y.y[(tok_off + b0 + t) * pc.rows + row] = sum;
+        }
+    }
+#endif
+}
+
+#else
+void main() {
+    GEMV_PROLOGUE
+    row_dot(0u, row, lane, xo, acc);
+    GEMV_EPILOGUE
+}
+#endif

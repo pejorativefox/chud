@@ -20,17 +20,26 @@ shader_count=0
 for src in shaders/*.comp; do
     base="$(basename "$src" .comp)"
     out="shaders/spv/${base}.spv"
-    if [[ ! -f "$out" || "$src" -nt "$out" || "shaders/common.glsl" -nt "$out" ]]; then
+    if [[ ! -f "$out" || "$src" -nt "$out" || "shaders/common.glsl" -nt "$out" || "shaders/gemv_main.glsl" -nt "$out" ]]; then
         glslangValidator -V --target-env vulkan1.3 -Ishaders "$src" -o "$out"
     fi
     shader_count=$((shader_count + 1))
-    # Multi-token (B<=4, weight-reusing) variant of every gemv_* kernel -> gemv4_*.spv
+    # Every gemv_<fmt> also yields (all with 4 tokens per workgroup, see shaders/gemv_main.glsl):
+    #   gemv4_<fmt>  multi-token gemv | moe_gu_<fmt> fused gate+up+SwiGLU | moe_dn_<fmt> fused down
+    #   moe_gu1_/moe_dn1_ are the 1-token-per-group variants (groups hit by a single token)
     if [[ "$base" == gemv_* ]]; then
-        out4="shaders/spv/gemv4_${base#gemv_}.spv"
-        if [[ ! -f "$out4" || "$src" -nt "$out4" || "shaders/common.glsl" -nt "$out4" ]]; then
-            glslangValidator -V --target-env vulkan1.3 -Ishaders -DGEMV_NB=4 "$src" -o "$out4"
-        fi
-        shader_count=$((shader_count + 1))
+        fmt="${base#gemv_}"
+        for variant in "gemv4:-DGEMV_NB=4" "moe_gu:-DGEMV_NB=4 -DMOE_GU" "moe_dn:-DGEMV_NB=4 -DMOE_DN" \
+                       "moe_gu1:-DGEMV_NB=1 -DMOE_GU" "moe_dn1:-DGEMV_NB=1 -DMOE_DN"; do
+            vname="${variant%%:*}"
+            vdefs="${variant#*:}"
+            outv="shaders/spv/${vname}_${fmt}.spv"
+            if [[ ! -f "$outv" || "$src" -nt "$outv" || "shaders/common.glsl" -nt "$outv" || "shaders/gemv_main.glsl" -nt "$outv" ]]; then
+                # shellcheck disable=SC2086
+                glslangValidator -V --target-env vulkan1.3 -Ishaders $vdefs "$src" -o "$outv"
+            fi
+            shader_count=$((shader_count + 1))
+        done
     fi
 done
 echo "[build] Compiled/verified ${shader_count} shaders."

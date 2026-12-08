@@ -1,5 +1,6 @@
 package chud_model
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -870,10 +871,19 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 	if sb.calls > 0 {
 		n := f64(sb.calls)
 		vf := f64(max(m.fwd_prof.calls[1], 1)) * 1000.0 // per verify call (40 layers)
-		fmt.printf("[prof] moe B<8: %d layer-calls | per layer: promo=%.1f hitgrp=%.1f missgrp=%.1f (direct_rebar %d/%d)\n",
-			sb.calls, f64(sb.n_promo) / n, f64(sb.n_hit_groups) / n, f64(sb.n_miss_grps) / n, sb.direct_rebar, sb.calls)
+		fmt.printf("[prof] moe B<8: %d layer-calls | per layer: promo=%.1f hitgrp=%.1f missgrp=%.1f fused_disp/stage=%.1f (direct_rebar %d/%d)\n",
+			sb.calls, f64(sb.n_promo) / n, f64(sb.n_hit_groups) / n, f64(sb.n_miss_grps) / n, f64(sb.n_fused_disp) / n, sb.direct_rebar, sb.calls)
 		fmt.printf("[prof] moe B<8 per verify: bucket=%.2f promo=%.2f record=%.2f cpu=%.2f wait=%.2f tail=%.2f ms\n",
 			sb.bucket_us / vf, sb.promo_us / vf, sb.record_us / vf, sb.cpu_us / vf, sb.wait_us / vf, sb.tail_us / vf)
+		lbl := [2]string{"no-DMA", "DMA-wait"}
+		for k in 0 ..< 2 {
+			gc := f64(sb.gpu_calls[k])
+			if gc == 0 do continue
+			g := &sb.gpu_stage_us[k]
+			fmt.printf("[prof] moe gpu %-8s %4d layer-calls | us/layer: start->shexp=%.1f gate/up=%.1f swiglu=%.1f down=%.1f scatter=%.1f total=%.1f\n",
+				lbl[k], sb.gpu_calls[k], g[0] / gc, g[1] / gc, g[2] / gc, g[3] / gc, g[4] / gc,
+				(g[0] + g[1] + g[2] + g[3] + g[4]) / gc)
+		}
 	}
 }
 
@@ -895,6 +905,11 @@ qwen4_forward_batch_ext :: proc(
 		fmt.eprintf("[qwen4 ERROR] Position %d exceeds max_ctx %d\n", start_pos + u32(batch_b), m.max_ctx)
 		return false
 	}
+
+	// All scratch below (routing, MoE bucketing, QSA select pairs: up to B * n_pool entries per layer) is
+	// temp-allocated and local to this call: roll the temp arena back on return / per layer, otherwise a
+	// long prefill accumulates GBs (18.8k-token prompt peaked at 4.7 GiB anon RSS before this guard).
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 
 	t_fwd0 := time.now()
 	pbk := fwd_prof_bucket(batch_b)
@@ -972,6 +987,7 @@ qwen4_forward_batch_ext :: proc(
 
 	// 2. 40 Transformer Layers
 	for l in 0 ..< m.n_layers {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		lyr := &m.layers[l]
 		t_lyr0 := time.now()
 
