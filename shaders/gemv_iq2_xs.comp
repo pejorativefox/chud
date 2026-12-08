@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define USE_IQ_LUTS
+#include "common.glsl"
+
+void main() {
+    uint lane  = gl_LocalInvocationID.x;
+    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint batch = gl_WorkGroupID.z;
+    if (row >= pc.rows || batch >= pc.batch_size) return;
+
+    uint nb = pc.cols >> 8u; // / 256
+    uint row_off = row * nb * 74u;
+    uint x_off   = batch * pc.cols;
+
+    uint ib32 = lane >> 2u; // 0..7
+    uint l    = lane & 3u;  // 0..3
+
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; ++b) {
+        uint blk = row_off + b * 74u;
+        float d = rd_f16(blk);
+        uint sc_byte = uint(W.b[blk + 66u + ib32]);
+        uint sc_nib  = (l < 2u) ? (sc_byte & 0xFu) : (sc_byte >> 4u);
+        float dl = d * (0.5 + float(sc_nib)) * 0.25;
+
+        uint qv = rd_u16(blk + 2u + 2u * (4u * ib32 + l));
+        uint g_idx = qv & 511u;
+        uint signs = LUT.d[OFF_KSIGNS + (qv >> 9u)];
+        uint g_lo  = LUT.d[OFF_IQ2XS + 2u * g_idx + 0u];
+        uint g_hi  = LUT.d[OFF_IQ2XS + 2u * g_idx + 1u];
+
+        uint xb_off = x_off + b * 256u + 32u * ib32 + 8u * l;
+        float sub = 0.0;
+        for (uint j = 0u; j < 4u; ++j) {
+            float v1 = float((g_lo >> (8u * j)) & 0xFFu);
+            float v2 = float((g_hi >> (8u * j)) & 0xFFu);
+            float s1 = ((signs & (1u << j)) != 0u) ? -1.0 : 1.0;
+            float s2 = ((signs & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0;
+            sub += (v1 * s1) * X.x[xb_off + j] + (v2 * s2) * X.x[xb_off + j + 4u];
+        }
+        acc += dl * sub;
+    }
+    store_gemv_result(row, batch, lane, acc);
+}

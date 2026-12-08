@@ -1,0 +1,80 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused Q/Gate split + per-head QK RMSNorm + Partial NeoX RoPE for Qwen3.5 / Qwen4 Full Attention.
+// Dispatch gx = n_heads + n_kv_heads (first n_heads process Q+Gate, next n_kv_heads process K).
+// local_size_x = 256 (head_dim = 256).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QgIn    { float d[]; } QG_IN;   // [n_heads * 512] (interleaved [q(256), gate(256)])
+layout(set = 0, binding = 1) buffer KIn              { float d[]; } K_IN;    // [n_kv_heads * 256]
+layout(set = 0, binding = 2) readonly buffer QNormW  { float w[]; } Q_NW;    // [256]
+layout(set = 0, binding = 3) readonly buffer KNormW  { float w[]; } K_NW;    // [256]
+layout(set = 0, binding = 4) writeonly buffer QOut   { float d[]; } Q_OUT;   // [n_heads * 256]
+layout(set = 0, binding = 5) writeonly buffer GateOut{ float d[]; } G_OUT;   // [n_heads * 256]
+layout(set = 0, binding = 6) buffer KOut             { float d[]; } K_OUT;   // [n_kv_heads * 256]
+
+layout(push_constant) uniform QkRopePush {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;   // 256
+    uint rope_dim;   // 64
+    uint pos;
+    float freq_base; // 10000000.0
+    float eps;       // 1e-6
+} pc;
+
+shared float sh_vec[256];
+shared float sg_sums[8];
+
+void main() {
+    uint wg  = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tid >= pc.head_dim) return;
+
+    bool is_q = (wg < pc.n_heads);
+    uint h = is_q ? wg : (wg - pc.n_heads);
+
+    float v;
+    if (is_q) {
+        uint base = h * (2u * pc.head_dim);
+        v = QG_IN.d[base + tid];
+        G_OUT.d[h * pc.head_dim + tid] = QG_IN.d[base + pc.head_dim + tid];
+    } else {
+        v = K_IN.d[h * pc.head_dim + tid];
+    }
+
+    // Per-head RMSNorm
+    float s = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) sg_sums[gl_SubgroupID] = s;
+    barrier();
+    float tot = (tid < 8u) ? sg_sums[tid] : 0.0;
+    tot = subgroupAdd(tot);
+    if (tid == 0u) sg_sums[0] = inversesqrt(tot / float(pc.head_dim) + pc.eps);
+    barrier();
+
+    float inv_rms = sg_sums[0];
+    float nw = is_q ? Q_NW.w[tid] : K_NW.w[tid];
+    sh_vec[tid] = v * inv_rms * nw;
+    barrier();
+
+    // Partial NeoX RoPE on dims [0 .. rope_dim)
+    float out_v = sh_vec[tid];
+    uint half_rope = pc.rope_dim >> 1u;
+    if (tid < pc.rope_dim) {
+        uint pair_i = (tid < half_rope) ? tid : (tid - half_rope);
+        float freq  = 1.0 / pow(pc.freq_base, float(2u * pair_i) / float(pc.rope_dim));
+        float theta = float(pc.pos) * freq;
+        float c = cos(theta);
+        float sn = sin(theta);
+        float x0 = sh_vec[pair_i];
+        float x1 = sh_vec[pair_i + half_rope];
+        out_v = (tid < half_rope) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
+    }
+
+    if (is_q) {
+        Q_OUT.d[h * pc.head_dim + tid] = out_v;
+    } else {
+        K_OUT.d[h * pc.head_dim + tid] = out_v;
+    }
+}

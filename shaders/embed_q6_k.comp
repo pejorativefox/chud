@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// Dequantizes a single token_id row from a Q6_K embedding table [vocab_size, dim] -> float[dim].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbBytes { uint8_t b[]; } E;
+layout(set = 0, binding = 1) writeonly buffer OutVec  { float y[]; } Y;
+
+layout(push_constant) uniform EmbedPush {
+    uint token_id;
+    uint dim;
+} pc;
+
+float rd_f16(uint off) {
+    uint bits = uint(E.b[off]) | (uint(E.b[off + 1u]) << 8u);
+    return unpackHalf2x16(bits).x;
+}
+
+int rd_i8(uint off) {
+    int v = int(uint(E.b[off]));
+    return (v >= 128) ? (v - 256) : v;
+}
+
+void main() {
+    uint blk_idx = gl_WorkGroupID.x;
+    uint tid     = gl_LocalInvocationID.x; // 0..255 within a 256-elem Q6_K super-block
+    uint nb      = pc.dim >> 8u;
+    if (blk_idx >= nb) return;
+
+    uint blk = (pc.token_id * nb + blk_idx) * 210u;
+    float d = rd_f16(blk + 208u);
+
+    uint half_i = tid >> 7u;        // 0 or 1 (128 elems)
+    uint rem    = tid & 127u;
+    uint qgrp   = rem >> 5u;        // 0, 1, 2, 3 (32 elems each)
+    uint l      = rem & 31u;        // 0..31
+    uint is     = l >> 4u;          // 0 or 1
+
+    uint ql_base = blk + half_i * 64u;
+    uint qh_base = blk + 128u + half_i * 32u;
+    uint sc_base = blk + 192u + half_i * 8u;
+
+    uint qh = uint(E.b[qh_base + l]);
+    uint ql_val, qh_bits, sc_off;
+    if (qgrp == 0u) {
+        ql_val  = uint(E.b[ql_base + l]) & 0xFu;
+        qh_bits = (qh >> 0u) & 3u;
+        sc_off  = is + 0u;
+    } else if (qgrp == 1u) {
+        ql_val  = uint(E.b[ql_base + l + 32u]) & 0xFu;
+        qh_bits = (qh >> 2u) & 3u;
+        sc_off  = is + 2u;
+    } else if (qgrp == 2u) {
+        ql_val  = uint(E.b[ql_base + l]) >> 4u;
+        qh_bits = (qh >> 4u) & 3u;
+        sc_off  = is + 4u;
+    } else {
+        ql_val  = uint(E.b[ql_base + l + 32u]) >> 4u;
+        qh_bits = (qh >> 6u) & 3u;
+        sc_off  = is + 6u;
+    }
+
+    int q = int(ql_val | (qh_bits << 4u)) - 32;
+    float s = d * float(rd_i8(sc_base + sc_off));
+    Y.y[blk_idx * 256u + tid] = s * float(q);
+}

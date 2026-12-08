@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// PLE dilated depthwise causal conv1d (kernel=4, dilation=3, hist=9) with F16 weights + SiLU + fused add to res_hc:
+//   conv_out[c] = silu(st[c*9+0]*w[c*4+0] + st[c*9+3]*w[c*4+1] + st[c*9+6]*w[c*4+2] + norm[c]*w[c*4+3])
+//   res_hc[c] += gated[c] + conv_out[c]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer NormBuf  { float x[]; } X;
+layout(set = 0, binding = 1) readonly buffer GatedBuf { float g[]; } G;
+layout(set = 0, binding = 2) readonly buffer ConvW    { uint8_t w[]; } W; // F16 [4, hc_dim]
+layout(set = 0, binding = 3) buffer ConvState         { float s[]; } S;   // [hc_dim * 9]
+layout(set = 0, binding = 4) buffer ResHcBuf          { float r[]; } RES;
+
+layout(push_constant) uniform PleConvPush {
+    uint channels; // 8192
+} pc;
+
+float rd_f16(uint idx) {
+    uint off = idx * 2u;
+    uint bits = uint(W.w[off]) | (uint(W.w[off + 1u]) << 8u);
+    return unpackHalf2x16(bits).x;
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.channels) return;
+
+    uint sb = c * 9u;
+    float s0 = S.s[sb + 0u];
+    float s3 = S.s[sb + 3u];
+    float s6 = S.s[sb + 6u];
+    float x0 = X.x[c];
+
+    float sum = s0 * rd_f16(c * 4u + 0u)
+              + s3 * rd_f16(c * 4u + 1u)
+              + s6 * rd_f16(c * 4u + 2u)
+              + x0 * rd_f16(c * 4u + 3u);
+
+    // Shift rolling 9-step history
+    for (uint k = 0u; k < 8u; ++k) {
+        S.s[sb + k] = S.s[sb + k + 1u];
+    }
+    S.s[sb + 8u] = x0;
+
+    float conv_out = sum / (1.0 + exp(-sum));
+    RES.r[c] += G.g[c] + conv_out;
+}

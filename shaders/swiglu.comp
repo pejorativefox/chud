@@ -1,0 +1,18 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer GateBuf { float g[]; } G;
+layout(set = 0, binding = 1) readonly buffer UpBuf   { float u[]; } U;
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float o[]; } O;
+
+layout(push_constant) uniform SwiGluPush {
+    uint n;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float gv = G.g[i];
+    float silu = gv / (1.0 + exp(-gv));
+    O.o[i] = silu * U.u[i];
+}

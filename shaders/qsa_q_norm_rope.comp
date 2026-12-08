@@ -1,0 +1,56 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Per-head RMSNorm + Partial NeoX RoPE on QSA indexer Q [n_idx_h=4, idx_dim=128].
+// Dispatch gx = n_idx_h (4), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer QBuf            { float q[]; } Q;
+layout(set = 0, binding = 1) readonly buffer QNormW { float w[]; } Q_NW;
+
+layout(push_constant) uniform QsaQPush {
+    uint idx_dim;    // 128
+    uint rope_dim;   // 64
+    uint pos;
+    float freq_base; // 10000000.0
+    float eps;       // 1e-6
+} pc;
+
+shared float sh_q[128];
+shared float sg_tmp[4];
+shared float sh_inv_rms;
+
+void main() {
+    uint h   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tid >= pc.idx_dim) return;
+
+    uint base = h * pc.idx_dim;
+    float v = Q.q[base + tid];
+
+    float s = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) sg_tmp[gl_SubgroupID] = s;
+    barrier();
+    float tot = (tid < 4u) ? sg_tmp[tid] : 0.0;
+    tot = subgroupAdd(tot);
+    if (tid == 0u) sh_inv_rms = inversesqrt(tot / float(pc.idx_dim) + pc.eps);
+    barrier();
+
+    sh_q[tid] = v * sh_inv_rms * Q_NW.w[tid];
+    barrier();
+
+    float out_v = sh_q[tid];
+    uint half_rope = pc.rope_dim >> 1u;
+    if (tid < pc.rope_dim) {
+        uint pair_i = (tid < half_rope) ? tid : (tid - half_rope);
+        float freq  = 1.0 / pow(pc.freq_base, float(2u * pair_i) / float(pc.rope_dim));
+        float theta = float(pc.pos) * freq;
+        float c = cos(theta);
+        float sn = sin(theta);
+        float x0 = sh_q[pair_i];
+        float x1 = sh_q[pair_i + half_rope];
+        out_v = (tid < half_rope) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
+    }
+
+    Q.q[base + tid] = out_v;
+}

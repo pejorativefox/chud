@@ -1,0 +1,46 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+void main() {
+    uint lane  = gl_LocalInvocationID.x;
+    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint batch = gl_WorkGroupID.z;
+    if (row >= pc.rows || batch >= pc.batch_size) return;
+
+    uint nb = pc.cols >> 5u; // / 32
+    uint row_off = row * nb * 34u;
+    uint x_off   = batch * pc.cols;
+
+    float acc = 0.0;
+    uint b = 0u;
+    for (; b + 3u < nb; b += 4u) {
+        uint blk0 = row_off + (b + 0u) * 34u;
+        uint blk1 = row_off + (b + 1u) * 34u;
+        uint blk2 = row_off + (b + 2u) * 34u;
+        uint blk3 = row_off + (b + 3u) * 34u;
+
+        float d0 = rd_f16(blk0);
+        float d1 = rd_f16(blk1);
+        float d2 = rd_f16(blk2);
+        float d3 = rd_f16(blk3);
+
+        float q0 = float(rd_i8(blk0 + 2u + lane));
+        float q1 = float(rd_i8(blk1 + 2u + lane));
+        float q2 = float(rd_i8(blk2 + 2u + lane));
+        float q3 = float(rd_i8(blk3 + 2u + lane));
+
+        uint xb = x_off + b * 32u + lane;
+        acc += (d0 * q0) * X.x[xb +  0u]
+             + (d1 * q1) * X.x[xb + 32u]
+             + (d2 * q2) * X.x[xb + 64u]
+             + (d3 * q3) * X.x[xb + 96u];
+    }
+    for (; b < nb; ++b) {
+        uint blk = row_off + b * 34u;
+        float d = rd_f16(blk);
+        float q = float(rd_i8(blk + 2u + lane));
+        acc += (d * q) * X.x[x_off + b * 32u + lane];
+    }
+    store_gemv_result(row, batch, lane, acc);
+}

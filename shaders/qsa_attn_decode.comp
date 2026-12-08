@@ -1,0 +1,103 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// Online-softmax GQA Sparse/Dense Decode Attention (supports F16 or Q4_0 KV cache) + fused sigmoid output gate.
+// When use_sparse == 0, attends over t in [0..n_steps). When use_sparse != 0, attends over tok = SEL.idx[t].
+// Dispatch gx = n_heads (16), local_size_x = 256 (head_dim = 256).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf     { float d[]; } Q;
+layout(set = 0, binding = 1) readonly buffer GateBuf  { float d[]; } GATE;
+layout(set = 0, binding = 2) readonly buffer KCache   { uint8_t b[]; } K_CACHE;
+layout(set = 0, binding = 3) readonly buffer VCache   { uint8_t b[]; } V_CACHE;
+layout(set = 0, binding = 4) readonly buffer SelIdx   { uint idx[]; } SEL;
+layout(set = 0, binding = 5) writeonly buffer OutBuf  { float d[]; } OUT;
+
+layout(push_constant) uniform QsaAttnPush {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint n_steps;    // seq_len if dense, or n_sel (<= 2051) if sparse
+    uint use_f16;
+    uint use_sparse;
+    float scale;
+} pc;
+
+shared float sg_sums[8];
+shared float sh_score;
+
+float read_kv_f16(bool is_v, uint tok, uint kv_h, uint d) {
+    uint off = ((tok * pc.n_kv_heads + kv_h) * pc.head_dim + d) * 2u;
+    uint bits = is_v
+        ? (uint(V_CACHE.b[off]) | (uint(V_CACHE.b[off + 1u]) << 8u))
+        : (uint(K_CACHE.b[off]) | (uint(K_CACHE.b[off + 1u]) << 8u));
+    return unpackHalf2x16(bits).x;
+}
+
+float read_kv_q4_0(bool is_v, uint tok, uint kv_h, uint d) {
+    uint blocks_per_head = pc.head_dim >> 5u;
+    uint blk_in_head = d >> 5u;
+    uint in_blk = d & 31u;
+    uint j = in_blk & 15u;
+    bool hi = (in_blk >= 16u);
+    uint blk_off = ((tok * pc.n_kv_heads + kv_h) * blocks_per_head + blk_in_head) * 18u;
+    uint dbits, qbyte;
+    if (is_v) {
+        dbits = uint(V_CACHE.b[blk_off]) | (uint(V_CACHE.b[blk_off + 1u]) << 8u);
+        qbyte = uint(V_CACHE.b[blk_off + 2u + j]);
+    } else {
+        dbits = uint(K_CACHE.b[blk_off]) | (uint(K_CACHE.b[blk_off + 1u]) << 8u);
+        qbyte = uint(K_CACHE.b[blk_off + 2u + j]);
+    }
+    float scale_d = unpackHalf2x16(dbits).x;
+    float q = float(hi ? (qbyte >> 4u) : (qbyte & 0xFu)) - 8.0;
+    return scale_d * q;
+}
+
+void main() {
+    uint qh  = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (qh >= pc.n_heads || tid >= pc.head_dim) return;
+
+    uint gqa_ratio = pc.n_heads / pc.n_kv_heads;
+    uint kv_h = qh / gqa_ratio;
+
+    float q_val = Q.d[qh * pc.head_dim + tid];
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    float acc   = 0.0;
+
+    for (uint t = 0u; t < pc.n_steps; ++t) {
+        uint tok = (pc.use_sparse != 0u) ? SEL.idx[t] : t;
+        float k_val = (pc.use_f16 != 0u) ? read_kv_f16(false, tok, kv_h, tid) : read_kv_q4_0(false, tok, kv_h, tid);
+        float prod = q_val * k_val;
+
+        float s = subgroupAdd(prod);
+        if (gl_SubgroupInvocationID == 0u) sg_sums[gl_SubgroupID] = s;
+        barrier();
+        float dot_val = (tid < 8u) ? sg_sums[tid] : 0.0;
+        dot_val = subgroupAdd(dot_val);
+        if (tid == 0u) sh_score = dot_val * pc.scale;
+        barrier();
+
+        float score = sh_score;
+        barrier();
+
+        float m_new = max(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float p     = exp(score - m_new);
+        l_sum = l_sum * alpha + p;
+
+        float v_val = (pc.use_f16 != 0u) ? read_kv_f16(true, tok, kv_h, tid) : read_kv_q4_0(true, tok, kv_h, tid);
+        acc = acc * alpha + p * v_val;
+        m_max = m_new;
+    }
+
+    float out_v = acc / max(l_sum, 1e-12);
+    float g = GATE.d[qh * pc.head_dim + tid];
+    float sig_g = 1.0 / (1.0 + exp(-g));
+    OUT.d[qh * pc.head_dim + tid] = out_v * sig_g;
+}

@@ -1,0 +1,78 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// Updates the 4-token raw indexer K ring; when (pos + 1) % 4 == 0, computes the mean of the 4 raw keys,
+// applies RMSNorm(indexer.k_norm) and partial NeoX RoPE at pool_pos = (pos/4)*4, and stores F16 to idx_pool_cache.
+// Dispatch gx = 1, local_size_x = 128 (idx_dim = 128).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KRawIn   { float k[]; } K_RAW;     // [128]
+layout(set = 0, binding = 1) readonly buffer KNormW   { float w[]; } K_NW;      // [128]
+layout(set = 0, binding = 2) buffer RawRing           { float r[]; } RING;      // [4 * 128]
+layout(set = 0, binding = 3) writeonly buffer PoolOut { uint8_t b[]; } POOL_K;  // F16 [max_pools * 128]
+
+layout(push_constant) uniform QsaPoolPush {
+    uint idx_dim;    // 128
+    uint rope_dim;   // 64
+    uint pos;
+    float freq_base; // 10000000.0
+    float eps;       // 1e-6
+} pc;
+
+shared float sh_k[128];
+shared float sg_tmp[4];
+shared float sh_inv_rms;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid >= pc.idx_dim) return;
+
+    uint slot = pc.pos & 3u;
+    float kv = K_RAW.k[tid];
+    RING.r[slot * pc.idx_dim + tid] = kv;
+    barrier();
+
+    // Only finalize & store pooled key when a 4-token block completes
+    if (slot != 3u) return;
+
+    float avg = 0.25 * (
+        RING.r[0u * pc.idx_dim + tid] +
+        RING.r[1u * pc.idx_dim + tid] +
+        RING.r[2u * pc.idx_dim + tid] +
+        kv
+    );
+
+    float s = subgroupAdd(avg * avg);
+    if (gl_SubgroupInvocationID == 0u) sg_tmp[gl_SubgroupID] = s;
+    barrier();
+    float tot = (tid < 4u) ? sg_tmp[tid] : 0.0;
+    tot = subgroupAdd(tot);
+    if (tid == 0u) sh_inv_rms = inversesqrt(tot / float(pc.idx_dim) + pc.eps);
+    barrier();
+
+    sh_k[tid] = avg * sh_inv_rms * K_NW.w[tid];
+    barrier();
+
+    // Partial NeoX RoPE on dims [0 .. rope_dim) at first member's position (pos - 3)
+    float out_v = sh_k[tid];
+    uint half_rope = pc.rope_dim >> 1u;
+    if (tid < pc.rope_dim) {
+        uint pair_i = (tid < half_rope) ? tid : (tid - half_rope);
+        float freq  = 1.0 / pow(pc.freq_base, float(2u * pair_i) / float(pc.rope_dim));
+        float theta = float(pc.pos - 3u) * freq;
+        float c = cos(theta);
+        float sn = sin(theta);
+        float x0 = sh_k[pair_i];
+        float x1 = sh_k[pair_i + half_rope];
+        out_v = (tid < half_rope) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
+    }
+
+    uint pool_id = pc.pos >> 2u;
+    uint off = (pool_id * pc.idx_dim + tid) * 2u;
+    uint hbits = packHalf2x16(vec2(out_v, 0.0)) & 0xFFFFu;
+    POOL_K.b[off + 0u] = uint8_t(hbits & 0xFFu);
+    POOL_K.b[off + 1u] = uint8_t(hbits >> 8u);
+}

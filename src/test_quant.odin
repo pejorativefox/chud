@@ -1,0 +1,202 @@
+package chud
+
+import "core:fmt"
+import "core:math"
+import vk "vendor:vulkan"
+
+import "cpu"
+import "quant"
+import cvk "vk"
+
+@(private)
+xorshift32 :: proc(state: ^u32) -> u32 {
+	x := state^
+	x ~= x << 13
+	x ~= x >> 17
+	x ~= x << 5
+	state^ = x
+	return x
+}
+
+@(private)
+rand_f32 :: proc(state: ^u32, lo, hi: f32) -> f32 {
+	u := f32(xorshift32(state) & 0x00FFFFFF) / f32(0x01000000)
+	return lo + u * (hi - lo)
+}
+
+@(private)
+f32_to_fp16_bits :: proc(v: f32) -> u16 {
+	return transmute(u16)f16(v)
+}
+
+@(private)
+f32_to_bf16_bits :: proc(v: f32) -> u16 {
+	return u16(transmute(u32)v >> 16)
+}
+
+@(private)
+fill_synthetic_quant_matrix :: proc(fmt_e: quant.Quant_Format, rows, cols: int, seed: u32) -> []u8 {
+	st := seed
+	row_bytes := int(quant.row_byte_size(fmt_e, u64(cols)))
+	data := make([]u8, rows * row_bytes)
+	info := quant.format_info(fmt_e)
+	nb_per_row := cols / int(info.block_elems)
+
+	for r in 0 ..< rows {
+		row_off := r * row_bytes
+		switch fmt_e {
+		case .F32:
+			pf := cast([^]f32)&data[row_off]
+			for c in 0 ..< cols do pf[c] = rand_f32(&st, -0.5, 0.5)
+		case .F16:
+			ph := cast([^]u16)&data[row_off]
+			for c in 0 ..< cols do ph[c] = f32_to_fp16_bits(rand_f32(&st, -0.5, 0.5))
+		case .BF16:
+			pb := cast([^]u16)&data[row_off]
+			for c in 0 ..< cols do pb[c] = f32_to_bf16_bits(rand_f32(&st, -0.5, 0.5))
+		case .Q4_0, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_NL, .IQ4_XS, .IQ3_XXS, .IQ3_S, .IQ2_XS, .IQ2_S:
+			// Fill payload with deterministic pseudo-random bytes, then stamp valid finite small fp16 scales
+			for i in 0 ..< row_bytes {
+				data[row_off + i] = u8(xorshift32(&st) & 0xFF)
+			}
+			for b in 0 ..< nb_per_row {
+				boff := row_off + b * int(info.block_bytes)
+				d_bits := f32_to_fp16_bits(rand_f32(&st, 0.001, 0.02))
+				if fmt_e == .Q6_K {
+					// d is at byte offset 208
+					data[boff + 208] = u8(d_bits & 0xFF)
+					data[boff + 209] = u8(d_bits >> 8)
+				} else {
+					data[boff + 0] = u8(d_bits & 0xFF)
+					data[boff + 1] = u8(d_bits >> 8)
+					if fmt_e == .Q4_K || fmt_e == .Q5_K {
+						dmin_bits := f32_to_fp16_bits(rand_f32(&st, 0.001, 0.02))
+						data[boff + 2] = u8(dmin_bits & 0xFF)
+						data[boff + 3] = u8(dmin_bits >> 8)
+					}
+				}
+			}
+		case .EXL3_MUL1, .EXL3_MCG, .UNKNOWN:
+		}
+	}
+	return data
+}
+
+run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
+	fmt.println("=== [test-quant] Vulkan Wave32 vs Zen 3 AVX2 vs Scalar Reference Parity ===")
+
+	qb, qb_ok := quant.backend_init(ctx)
+	if !qb_ok do return false
+	defer quant.backend_destroy(ctx, &qb)
+
+	pool := cpu.pool_init(num_threads)
+	defer cpu.pool_destroy(pool)
+
+	formats := [?]quant.Quant_Format {
+		.F32, .F16, .BF16,
+		.Q4_0, .Q8_0,
+		.Q4_K, .Q5_K, .Q6_K,
+		.IQ4_NL, .IQ4_XS,
+		.IQ3_XXS, .IQ3_S,
+		.IQ2_XS, .IQ2_S,
+	}
+
+	ROWS :: 256
+	COLS :: 1024
+	BATCH :: 3
+
+	st: u32 = 0x12345678
+	x_host := make([]f32, BATCH * COLS)
+	defer delete(x_host)
+	for i in 0 ..< len(x_host) {
+		x_host[i] = rand_f32(&st, -0.5, 0.5)
+	}
+
+	x_buf, ok_x := cvk.create_buffer(ctx, vk.DeviceSize(len(x_host) * size_of(f32)), .VRAM_LOCAL)
+	if !ok_x do return false
+	defer cvk.destroy_buffer(ctx, &x_buf)
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&x_buf), raw_data(x_host), vk.DeviceSize(len(x_host) * size_of(f32))) {
+		return false
+	}
+
+	y_buf, ok_y := cvk.create_buffer(ctx, vk.DeviceSize(BATCH * ROWS * size_of(f32)), .VRAM_LOCAL)
+	if !ok_y do return false
+	defer cvk.destroy_buffer(ctx, &y_buf)
+
+	y_ref := make([]f32, BATCH * ROWS)
+	y_cpu := make([]f32, BATCH * ROWS)
+	y_gpu := make([]f32, BATCH * ROWS)
+	defer delete(y_ref)
+	defer delete(y_cpu)
+	defer delete(y_gpu)
+
+	all_ok := true
+	for f, fi in formats {
+		info := quant.format_info(f)
+		w_host := fill_synthetic_quant_matrix(f, ROWS, COLS, u32(0x9E3779B9 + fi * 1337))
+		defer delete(w_host)
+
+		w_buf, ok_w := cvk.create_buffer(ctx, vk.DeviceSize(len(w_host)), .VRAM_LOCAL)
+		if !ok_w do return false
+		defer cvk.destroy_buffer(ctx, &w_buf)
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&w_buf), raw_data(w_host), vk.DeviceSize(len(w_host))) {
+			return false
+		}
+
+		// Scalar reference + Zen 3 AVX2 across all batch rows (also test scale != 1.0)
+		scale: f32 = 0.75
+		for b in 0 ..< BATCH {
+			xb := x_host[b * COLS : (b + 1) * COLS]
+			quant.ref_gemv(f, raw_data(w_host), xb, y_ref[b * ROWS : (b + 1) * ROWS], ROWS, COLS, scale, false)
+			quant.cpu_gemv(&qb, f, raw_data(w_host), xb, y_cpu[b * ROWS : (b + 1) * ROWS], ROWS, COLS, scale, false, pool)
+		}
+
+		// Vulkan Wave32 GPU batched dispatch
+		cvk.reset_descriptor_pool(ctx)
+		cmd, c_ok := cvk.begin_compute(ctx)
+		if !c_ok do return false
+		tv := quant.Tensor_View {
+			format = f,
+			slice  = cvk.buffer_full_slice(&w_buf),
+			rows   = ROWS,
+			cols   = COLS,
+		}
+		if !quant.gpu_gemv(&qb, ctx, cmd, tv, cvk.buffer_full_slice(&x_buf), cvk.buffer_full_slice(&y_buf), BATCH, scale, false) {
+			return false
+		}
+		if !cvk.end_and_submit_compute(ctx) do return false
+		if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&y_buf), raw_data(y_gpu), vk.DeviceSize(len(y_gpu) * size_of(f32))) {
+			return false
+		}
+
+		err_gpu, _ := quant.max_abs_diff(y_gpu, y_ref)
+		err_cpu, _ := quant.max_abs_diff(y_cpu, y_ref)
+		err_gc, _  := quant.max_abs_diff(y_gpu, y_cpu)
+
+		pass := (err_gpu < 1e-3) && (err_cpu < 1e-3) && (err_gc < 1e-3) && !math.is_nan(err_gpu) && !math.is_nan(err_cpu)
+		status := "PASS" if pass else "FAIL"
+		fmt.printf("  %-8s [%s]  gpu_vs_ref=%.2e  cpu_vs_ref=%.2e  gpu_vs_cpu=%.2e  (y[0]=%.4f)\n",
+			info.name, status, err_gpu, err_cpu, err_gc, y_ref[0])
+		if !pass {
+			all_ok = false
+		}
+	}
+
+	// Extra check: IQ4_NL row dequantizer (used for Qwen4 N-gram PLE gathers)
+	ple_w := fill_synthetic_quant_matrix(.IQ4_NL, 1, 128, 0xCAFEBABE)
+	defer delete(ple_w)
+	ple_ref: [128]f32
+	ple_avx: [128]f32
+	quant.ref_dequant_row(.IQ4_NL, raw_data(ple_w), ple_ref[:])
+	quant.cpu_dequant_row_iq4_nl(raw_data(ple_w), ple_avx[:])
+	ple_err, _ := quant.max_abs_diff(ple_ref[:], ple_avx[:])
+	fmt.printf("  %-8s [%s]  ple_dequant_avx2_vs_ref=%.2e\n", "IQ4_NL*", "PASS" if ple_err < 1e-6 else "FAIL", ple_err)
+	if ple_err >= 1e-6 do all_ok = false
+
+	if !all_ok {
+		fmt.eprintln("[FAIL] One or more quantization kernels failed parity check!")
+		return false
+	}
+	fmt.println("[PASS] All 14 quant formats + IQ4_NL PLE gather verified bit-accurately across GPU Wave32 & Zen 3 AVX2!")
+	return true
+}

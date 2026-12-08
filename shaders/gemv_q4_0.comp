@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+void main() {
+    uint lane  = gl_LocalInvocationID.x;
+    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint batch = gl_WorkGroupID.z;
+    if (row >= pc.rows || batch >= pc.batch_size) return;
+
+    uint nb = pc.cols >> 5u; // / 32
+    uint row_off = row * nb * 18u;
+    uint x_off   = batch * pc.cols;
+    uint j = lane & 15u;
+    bool hi = (lane >= 16u);
+
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; ++b) {
+        uint blk = row_off + b * 18u;
+        float d = rd_f16(blk);
+        uint qbyte = uint(W.b[blk + 2u + j]);
+        float q = float(hi ? (qbyte >> 4u) : (qbyte & 0xFu)) - 8.0;
+        acc += (d * q) * X.x[x_off + b * 32u + lane];
+    }
+    store_gemv_result(row, batch, lane, acc);
+}

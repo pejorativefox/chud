@@ -1,0 +1,36 @@
+#version 460
+// Depthwise causal Conv1D (kernel=4) + SiLU + rolling state update for Gated DeltaNet.
+// conv_w layout (GGML (4, channels)): w[c * 4 + k] where k=0 is oldest (t-3), k=3 is current (t).
+// conv_state layout: state[c * 3 + 0..2] holds (t-3, t-2, t-1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQkv   { float x[]; } X;
+layout(set = 0, binding = 1) readonly buffer ConvW   { float w[]; } W;
+layout(set = 0, binding = 2) buffer ConvState        { float s[]; } S;
+layout(set = 0, binding = 3) writeonly buffer OutQkv { float y[]; } Y;
+
+layout(push_constant) uniform ConvPush {
+    uint channels;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.channels) return;
+
+    float s0 = S.s[c * 3u + 0u];
+    float s1 = S.s[c * 3u + 1u];
+    float s2 = S.s[c * 3u + 2u];
+    float x0 = X.x[c];
+
+    float sum = s0 * W.w[c * 4u + 0u]
+              + s1 * W.w[c * 4u + 1u]
+              + s2 * W.w[c * 4u + 2u]
+              + x0 * W.w[c * 4u + 3u];
+
+    S.s[c * 3u + 0u] = s1;
+    S.s[c * 3u + 1u] = s2;
+    S.s[c * 3u + 2u] = x0;
+
+    // SiLU activation
+    Y.y[c] = sum / (1.0 + exp(-sum));
+}

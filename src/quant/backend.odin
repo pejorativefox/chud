@@ -1,0 +1,279 @@
+package chud_quant
+
+import "core:fmt"
+import vk "vendor:vulkan"
+
+import "../cpu"
+import cvk "../vk"
+
+foreign import avx2 "../../build/libavx2_kernels.a"
+
+@(default_calling_convention = "c")
+foreign avx2 {
+	chud_avx2_gemv_rows :: proc(
+		format_id: u32,
+		w_base: rawptr,
+		x: [^]f32,
+		y: [^]f32,
+		row_start: u32,
+		row_end: u32,
+		cols: u32,
+		scale: f32,
+		accumulate: u32,
+	) ---
+	chud_avx2_dequant_row_iq4_nl :: proc(src: rawptr, dst: [^]f32, cols: u32) ---
+}
+
+Gemv_Push :: struct {
+	rows:       u32,
+	cols:       u32,
+	batch_size: u32,
+	add_to_y:   u32,
+	scale:      f32,
+}
+
+Tensor_View :: struct {
+	format: Quant_Format,
+	slice:  cvk.Buffer_Slice,
+	rows:   u32,
+	cols:   u32,
+}
+
+Quant_Linear_VTable :: struct {
+	format:       Quant_Format,
+	shader_name:  string,
+	uses_iq_luts: bool,
+	gpu_gemv:     proc(
+		qb: ^Quant_Backend,
+		ctx: ^cvk.Context,
+		cmd: vk.CommandBuffer,
+		w: Tensor_View,
+		x, y: cvk.Buffer_Slice,
+		batch_size: u32,
+		scale: f32,
+		add_to_y: bool,
+	) -> bool,
+	cpu_gemv:     proc(
+		format: Quant_Format,
+		w_ptr: rawptr,
+		x: []f32,
+		y: []f32,
+		rows, cols: int,
+		scale: f32,
+		accumulate: bool,
+		pool: ^cpu.Thread_Pool,
+	),
+}
+
+Quant_Backend :: struct {
+	iq_lut_buf: cvk.Buffer,
+	vtables:    map[Quant_Format]Quant_Linear_VTable,
+}
+
+@(private)
+CPU_Gemv_Job :: struct {
+	format_id:  u32,
+	w_ptr:      rawptr,
+	x:          [^]f32,
+	y:          [^]f32,
+	cols:       u32,
+	scale:      f32,
+	accumulate: u32,
+}
+
+@(private)
+cpu_gemv_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^CPU_Gemv_Job)ctx_raw
+	chud_avx2_gemv_rows(j.format_id, j.w_ptr, j.x, j.y, u32(start), u32(end), j.cols, j.scale, j.accumulate)
+}
+
+@(private)
+default_cpu_gemv :: proc(
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x: []f32,
+	y: []f32,
+	rows, cols: int,
+	scale: f32,
+	accumulate: bool,
+	pool: ^cpu.Thread_Pool,
+) {
+	job := CPU_Gemv_Job {
+		format_id  = u32(format),
+		w_ptr      = w_ptr,
+		x          = raw_data(x),
+		y          = raw_data(y),
+		cols       = u32(cols),
+		scale      = scale,
+		accumulate = 1 if accumulate else 0,
+	}
+	cpu.parallel_for(pool, rows, rawptr(&job), cpu_gemv_worker, min_chunk = 32)
+}
+
+@(private)
+default_gpu_gemv :: proc(
+	qb: ^Quant_Backend,
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	w: Tensor_View,
+	x, y: cvk.Buffer_Slice,
+	batch_size: u32,
+	scale: f32,
+	add_to_y: bool,
+) -> bool {
+	vt, found := qb.vtables[w.format]
+	if !found {
+		fmt.eprintf("[quant ERROR] No GPU vtable registered for format %v\n", w.format)
+		return false
+	}
+	num_bindings: u32 = 4 if vt.uses_iq_luts else 3
+	pipe, ok := cvk.get_pipeline(ctx, vt.shader_name, num_bindings, size_of(Gemv_Push), true)
+	if !ok do return false
+
+	pc := Gemv_Push {
+		rows       = w.rows,
+		cols       = w.cols,
+		batch_size = batch_size,
+		add_to_y   = 1 if add_to_y else 0,
+		scale      = scale,
+	}
+	gx := (w.rows + 3) / 4
+	if vt.uses_iq_luts {
+		bufs := [4]cvk.Buffer_Slice{w.slice, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
+		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, batch_size)
+	}
+	bufs := [3]cvk.Buffer_Slice{w.slice, x, y}
+	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, batch_size)
+}
+
+backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
+	// Pack all IQ LUTs into a single 15,936-byte read-only VRAM buffer matching shaders/common.glsl offsets
+	TOTAL_UINTS :: 16 + 128 + 256 + 512 + 1024 + 2048 // 3984 uint32s
+	luts := make([]u32, TOTAL_UINTS, context.temp_allocator)
+
+	off := 0
+	for v in KVALUES_IQ4NL {
+		luts[off] = transmute(u32)i32(v)
+		off += 1
+	}
+	for v in KSIGNS_IQ2XS {
+		luts[off] = u32(v)
+		off += 1
+	}
+	for v in IQ3XXS_GRID {
+		luts[off] = v
+		off += 1
+	}
+	for v in IQ3S_GRID {
+		luts[off] = v
+		off += 1
+	}
+	for v in IQ2XS_GRID {
+		luts[off + 0] = u32(v & 0xFFFFFFFF)
+		luts[off + 1] = u32(v >> 32)
+		off += 2
+	}
+	for v in IQ2S_GRID {
+		luts[off + 0] = u32(v & 0xFFFFFFFF)
+		luts[off + 1] = u32(v >> 32)
+		off += 2
+	}
+	assert(off == TOTAL_UINTS)
+
+	buf, buf_ok := cvk.create_buffer(ctx, vk.DeviceSize(TOTAL_UINTS * size_of(u32)), .VRAM_LOCAL)
+	if !buf_ok do return qb, false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&buf), raw_data(luts), vk.DeviceSize(TOTAL_UINTS * size_of(u32))) {
+		cvk.destroy_buffer(ctx, &buf)
+		return qb, false
+	}
+	qb.iq_lut_buf = buf
+	qb.vtables = make(map[Quant_Format]Quant_Linear_VTable)
+
+	reg :: proc(qb: ^Quant_Backend, f: Quant_Format, shader: string, iq: bool) {
+		qb.vtables[f] = Quant_Linear_VTable {
+			format       = f,
+			shader_name  = shader,
+			uses_iq_luts = iq,
+			gpu_gemv     = default_gpu_gemv,
+			cpu_gemv     = default_cpu_gemv,
+		}
+	}
+	reg(&qb, .F32,     "gemv_f32",     false)
+	reg(&qb, .F16,     "gemv_f16",     false)
+	reg(&qb, .BF16,    "gemv_bf16",    false)
+	reg(&qb, .Q4_0,    "gemv_q4_0",    false)
+	reg(&qb, .Q8_0,    "gemv_q8_0",    false)
+	reg(&qb, .Q4_K,    "gemv_q4_k",    false)
+	reg(&qb, .Q5_K,    "gemv_q5_k",    false)
+	reg(&qb, .Q6_K,    "gemv_q6_k",    false)
+	reg(&qb, .IQ4_NL,  "gemv_iq4_nl",  true)
+	reg(&qb, .IQ4_XS,  "gemv_iq4_xs",  true)
+	reg(&qb, .IQ3_XXS, "gemv_iq3_xxs", true)
+	reg(&qb, .IQ3_S,   "gemv_iq3_s",   true)
+	reg(&qb, .IQ2_XS,  "gemv_iq2_xs",  true)
+	reg(&qb, .IQ2_S,   "gemv_iq2_s",   true)
+
+	return qb, true
+}
+
+backend_destroy :: proc(ctx: ^cvk.Context, qb: ^Quant_Backend) {
+	cvk.destroy_buffer(ctx, &qb.iq_lut_buf)
+	delete(qb.vtables)
+}
+
+gpu_gemv :: proc(
+	qb: ^Quant_Backend,
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	w: Tensor_View,
+	x, y: cvk.Buffer_Slice,
+	batch_size: u32 = 1,
+	scale: f32 = 1.0,
+	add_to_y := false,
+) -> bool {
+	vt, found := qb.vtables[w.format]
+	if !found {
+		fmt.eprintf("[quant ERROR] Unsupported GPU quant format %v\n", w.format)
+		return false
+	}
+	return vt.gpu_gemv(qb, ctx, cmd, w, x, y, batch_size, scale, add_to_y)
+}
+
+cpu_gemv :: proc(
+	qb: ^Quant_Backend,
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x: []f32,
+	y: []f32,
+	rows, cols: int,
+	scale: f32 = 1.0,
+	accumulate := false,
+	pool: ^cpu.Thread_Pool = nil,
+) {
+	vt, found := qb.vtables[format]
+	if !found {
+		fmt.eprintf("[quant ERROR] Unsupported CPU quant format %v\n", format)
+		return
+	}
+	vt.cpu_gemv(format, w_ptr, x, y, rows, cols, scale, accumulate, pool)
+}
+
+cpu_dequant_row_iq4_nl :: proc(src: rawptr, dst: []f32) {
+	chud_avx2_dequant_row_iq4_nl(src, raw_data(dst), u32(len(dst)))
+}
+
+avx2_gemv_row_range :: proc(
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x: []f32,
+	y: []f32,
+	row_start, row_end, cols: int,
+	scale: f32 = 1.0,
+	accumulate := false,
+) {
+	chud_avx2_gemv_rows(
+		u32(format), w_ptr, raw_data(x), raw_data(y),
+		u32(row_start), u32(row_end), u32(cols),
+		scale, 1 if accumulate else 0,
+	)
+}

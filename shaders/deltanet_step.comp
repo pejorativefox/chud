@@ -1,0 +1,101 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused Gated DeltaNet single-token step + Gated RMSNorm (1 workgroup per V-head, 128 threads = d_v = d_k).
+// State S_h layout: S[h * 128 * 128 + i * 128 + j] where i=k_dim, j=v_dim (coalesced across j=tid!).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf    { float d[]; } QKV;    // [Q(n_qk*128), K(n_qk*128), V(n_v*128)]
+layout(set = 0, binding = 1) readonly buffer GateBuf   { float z[]; } Z;      // [n_v * 128]
+layout(set = 0, binding = 2) readonly buffer AlphaBuf  { float a[]; } ALPHA;  // [n_v]
+layout(set = 0, binding = 3) readonly buffer BetaBuf   { float b[]; } BETA;   // [n_v]
+layout(set = 0, binding = 4) readonly buffer SsmABuf   { float a[]; } SSM_A;  // [n_v] (already negated)
+layout(set = 0, binding = 5) readonly buffer DtBiasBuf { float b[]; } DT_B;   // [n_v]
+layout(set = 0, binding = 6) readonly buffer NormWBuf  { float w[]; } NORM_W; // [128]
+layout(set = 0, binding = 7) buffer StateBuf           { float s[]; } STATE;  // [n_v * 128 * 128]
+layout(set = 0, binding = 8) writeonly buffer OutBuf   { float o[]; } OUT;    // [n_v * 128]
+
+layout(push_constant) uniform DeltaPush {
+    uint n_qk_heads;
+    uint n_v_heads;
+    uint d_head;          // 128
+    uint repeat_mode;     // 0 = tiled (h % n_qk_heads), 1 = interleaved (h / ratio)
+    uint gate_is_sigmoid; // 0 = SiLU (Qwen3.5), 1 = Sigmoid (Qwen4)
+    uint alpha_offset;    // 0 for separate alpha buf, n_v_heads for fused [beta, alpha]
+    float eps;
+} pc;
+
+shared float q_sh[128];
+shared float k_sh[128];
+shared float sg_tmp[4];
+shared float sh_red;
+
+float reduce128(float v, uint tid) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        sg_tmp[gl_SubgroupID] = s;
+    }
+    barrier();
+    float tot = (tid < 4u) ? sg_tmp[tid] : 0.0;
+    tot = subgroupAdd(tot);
+    if (tid == 0u) sh_red = tot;
+    barrier();
+    float res = sh_red;
+    barrier();
+    return res;
+}
+
+void main() {
+    uint h   = gl_WorkGroupID.x;
+    uint j   = gl_LocalInvocationID.x; // 0..127 (v_dim column owned by this thread)
+    if (h >= pc.n_v_heads) return;
+
+    uint qk_len = pc.n_qk_heads * pc.d_head;
+    uint ratio  = pc.n_v_heads / pc.n_qk_heads;
+    uint qk_h   = (pc.repeat_mode == 0u) ? (h % pc.n_qk_heads) : (h / ratio);
+
+    float qv = QKV.d[qk_h * pc.d_head + j];
+    float kv = QKV.d[qk_len + qk_h * pc.d_head + j];
+    float vv = QKV.d[2u * qk_len + h * pc.d_head + j];
+
+    // L2 normalize Q and K per head; scale Q by 1/sqrt(d_head)
+    float q_norm2 = reduce128(qv * qv, j);
+    float k_norm2 = reduce128(kv * kv, j);
+    q_sh[j] = qv * inversesqrt(q_norm2 + pc.eps) * inversesqrt(float(pc.d_head));
+    k_sh[j] = kv * inversesqrt(k_norm2 + pc.eps);
+    barrier();
+
+    // Decay g_h = exp(ssm_a[h] * softplus(alpha[h] + dt_bias[h])) and beta_h = sigmoid(beta[h])
+    float ab = ALPHA.a[pc.alpha_offset + h] + DT_B.b[h];
+    float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
+    float g_h = exp(SSM_A.a[h] * sp);
+    float beta_h = 1.0 / (1.0 + exp(-BETA.b[h]));
+
+    uint state_base = h * 128u * 128u;
+
+    // Pass 1: predict v_pred[j] = g_h * sum_i S[i, j] * k[i]
+    float v_pred = 0.0;
+    for (uint i = 0u; i < 128u; ++i) {
+        v_pred += STATE.s[state_base + i * 128u + j] * k_sh[i];
+    }
+    v_pred *= g_h;
+
+    float delta_j = beta_h * (vv - v_pred);
+
+    // Pass 2: decay + delta update S[i, j] = g_h * S[i, j] + k[i] * delta_j, and read out o[j] = sum_i S[i, j] * q[i]
+    float o_j = 0.0;
+    for (uint i = 0u; i < 128u; ++i) {
+        uint idx = state_base + i * 128u + j;
+        float s_new = STATE.s[idx] * g_h + k_sh[i] * delta_j;
+        STATE.s[idx] = s_new;
+        o_j += s_new * q_sh[i];
+    }
+
+    // Fused Gated RMSNorm: RMSNorm(o_h, ssm_norm) * gate(z_h)
+    float o_sq = reduce128(o_j * o_j, j);
+    float inv_rms = inversesqrt(o_sq / float(pc.d_head) + pc.eps);
+    float zv = Z.z[h * pc.d_head + j];
+    float sig_z = 1.0 / (1.0 + exp(-zv));
+    float gate_z = (pc.gate_is_sigmoid != 0u) ? sig_z : (zv * sig_z);
+    OUT.o[h * pc.d_head + j] = (o_j * inv_rms * NORM_W.w[j]) * gate_z;
+}

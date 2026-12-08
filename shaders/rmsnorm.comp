@@ -1,0 +1,47 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf  { float x[]; } X;
+layout(set = 0, binding = 1) readonly buffer WtBuf  { float w[]; } W;
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float y[]; } Y;
+
+layout(push_constant) uniform RmsPush {
+    uint dim;
+    float eps;
+} pc;
+
+shared float sg_sums[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint batch = gl_WorkGroupID.x;
+    uint base = batch * pc.dim;
+
+    float sq = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float v = X.x[base + i];
+        sq += v * v;
+    }
+    float s = subgroupAdd(sq);
+    if (gl_SubgroupInvocationID == 0u) {
+        sg_sums[gl_SubgroupID] = s;
+    }
+    barrier();
+
+    float total_sq = 0.0;
+    if (tid < 8u) {
+        total_sq = sg_sums[tid];
+    }
+    total_sq = subgroupAdd(total_sq);
+    if (tid == 0u) {
+        sg_sums[0] = inversesqrt(total_sq / float(pc.dim) + pc.eps);
+    }
+    barrier();
+
+    float inv_rms = sg_sums[0];
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        Y.y[base + i] = X.x[base + i] * inv_rms * W.w[i];
+    }
+}

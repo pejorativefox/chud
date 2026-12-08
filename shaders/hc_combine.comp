@@ -1,0 +1,29 @@
+#version 460
+// Hyper-Connections post-block combine: res_hc[c*dim + i] += (2 * sigmoid(inject[inj_off + c])) * (block_out[i] + extra_scale * extra[i]).
+// Dispatch gx = (stream_dim + 255) / 256, gy = hc (4).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ResHcBuf          { float r[]; } RES;
+layout(set = 0, binding = 1) readonly buffer BlockBuf { float b[]; } BLK;
+layout(set = 0, binding = 2) readonly buffer ExtraBuf { float e[]; } EXT;
+layout(set = 0, binding = 3) readonly buffer InjBuf   { float v[]; } INJ;
+
+layout(push_constant) uniform HcCombinePush {
+    uint stream_dim;  // 2048
+    uint hc;          // 4
+    uint inj_offset;  // 256 (after lo[0..255] in lo_inject[260])
+    float extra_scale; // 0.0 normally, 1.0 when fusing ReBAR CPU-miss partial sum!
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint c = gl_WorkGroupID.y;
+    if (i >= pc.stream_dim || c >= pc.hc) return;
+
+    float w = 2.0 / (1.0 + exp(-INJ.v[pc.inj_offset + c]));
+    float val = BLK.b[i];
+    if (pc.extra_scale != 0.0) {
+        val += pc.extra_scale * EXT.e[i];
+    }
+    RES.r[c * pc.stream_dim + i] += w * val;
+}

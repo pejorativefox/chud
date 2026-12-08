@@ -1,0 +1,1060 @@
+package chud_model
+
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:slice"
+import "core:time"
+import vk "vendor:vulkan"
+
+import "../cpu"
+import "../gguf"
+import "../quant"
+import cvk "../vk"
+
+Qwen4_Layer :: struct {
+	is_recurrent:     bool,
+	has_ple:          bool,
+
+	// Hyper-Connections (pre-attn & pre-ffn)
+	hc_attn_norm:     cvk.Buffer_Slice,
+	hc_attn_down_inj: quant.Tensor_View, // [260, 8192]
+	hc_attn_up:       quant.Tensor_View, // [8192, 256]
+	hc_ffn_norm:      cvk.Buffer_Slice,
+	hc_ffn_down_inj:  quant.Tensor_View, // [260, 8192]
+	hc_ffn_up:        quant.Tensor_View, // [8192, 256]
+
+	// PLE weights & rolling conv state (only blk.1)
+	ple_key:          quant.Tensor_View, // [8192, 2048] BF16
+	ple_value:        quant.Tensor_View, // [2048, 2048] BF16
+	ple_norm_key:     cvk.Buffer_Slice,  // [8192] F32
+	ple_norm_query:   cvk.Buffer_Slice,  // [8192] F32
+	ple_norm_conv:    cvk.Buffer_Slice,  // [8192] F32
+	ple_conv1d:       cvk.Buffer_Slice,  // [4, 8192] F16
+	ple_conv_st:      cvk.Buffer_Slice,  // [9 * 8192] F32
+
+	// Gated DeltaNet weights & state (when is_recurrent)
+	dn_qkv_gate:      quant.Tensor_View, // [12288, 2048]
+	dn_beta_alpha:    quant.Tensor_View, // [64, 2048]
+	dn_conv1d:        cvk.Buffer_Slice,  // [4, 8192] F32
+	dn_ssm_a:         cvk.Buffer_Slice,  // [32] F32
+	dn_dt_bias:       cvk.Buffer_Slice,  // [32] F32
+	dn_ssm_norm:      cvk.Buffer_Slice,  // [128] F32
+	dn_ssm_out:       quant.Tensor_View, // [2048, 4096]
+	dn_conv_st:       cvk.Buffer_Slice,  // [3 * 8192] F32
+	dn_rec_st:        cvk.Buffer_Slice,  // [32 * 128 * 128] F32
+
+	// QSA Full Attention + Block Indexer weights & caches (when !is_recurrent)
+	attn_q:           quant.Tensor_View, // [8192, 2048]
+	attn_k:           quant.Tensor_View, // [512, 2048]
+	attn_v:           quant.Tensor_View, // [512, 2048]
+	attn_q_norm:      cvk.Buffer_Slice,  // [256] F32
+	attn_k_norm:      cvk.Buffer_Slice,  // [256] F32
+	attn_output:      quant.Tensor_View, // [2048, 4096]
+	idx_q_proj:       quant.Tensor_View, // [512, 2048] BF16
+	idx_k_proj:       quant.Tensor_View, // [128, 2048] BF16
+	idx_q_norm:       cvk.Buffer_Slice,  // [128] F32
+	idx_k_norm:       cvk.Buffer_Slice,  // [128] F32
+	k_cache:          cvk.Buffer_Slice,
+	v_cache:          cvk.Buffer_Slice,
+	idx_raw_ring:     cvk.Buffer_Slice,  // [4 * 128] F32
+	idx_pool_cache:   cvk.Buffer_Slice,  // [max_pools * 128] F16
+
+	// MoE Router + Shared Expert (VRAM pinned) + Routed Experts (RAM mmap)
+	router_w:         quant.Tensor_View, // [256, 2048] F32
+	shexp_gate_inp:   quant.Tensor_View, // [1, 2048] F32
+	shexp_gate:       quant.Tensor_View, // [512, 2048]
+	shexp_up:         quant.Tensor_View, // [512, 2048]
+	shexp_down:       quant.Tensor_View, // [2048, 512]
+	ram_experts:      []Expert_RAM_Desc, // [256] pointers into shard 1 mmap
+}
+
+Qwen4_Model :: struct {
+	hp:                gguf.Model_HParams,
+	n_layers:          int, // 40 (skips blk.40 MTP in v1)
+	vocab_size:        u32,
+	max_ctx:           u32,
+	kv_use_f16:        bool,
+	hc_count:          u32,
+	hc_low_rank:       u32,
+	idx_kpool:         u32,
+	idx_top_k:         u32,
+
+	// RAM-resident embedding tables (zero-copy mmap)
+	tok_embd_ptr:      rawptr,
+	tok_embd_fmt:      quant.Quant_Format,
+	tok_embd_stride:   u64,
+
+	// Shard 2 lazy N-gram PLE table (IQ4_NL, MADV_RANDOM)
+	ple_embd_ptr:      rawptr,
+	ple_head_dim:      u32,
+	ple_ngram_size:    int,
+	ple_heads_per_ng:  int,
+	ple_n_heads:       int,
+	ple_eos_id:        i32,
+	ple_multipliers:   []u64,
+	ple_head_offsets:  []u64,
+	ple_head_vocabs:   []u64,
+	ple_prev_toks:     [2]i32, // [pos-1, pos-2]
+
+	// VRAM allocators + Hybrid MoE Cache
+	weight_pool:       cvk.Slab_Allocator,
+	state_pool:        cvk.Slab_Allocator,
+	moe_cache:         MoE_Cache,
+
+	// Output Head (VRAM pinned)
+	out_hc_norm:       cvk.Buffer_Slice,
+	out_hc_down:       quant.Tensor_View, // [256, 8192]
+	out_hc_up:         quant.Tensor_View, // [8192, 256]
+	output_w:          quant.Tensor_View, // [vocab_size, 2048] Q6_K
+
+	layers:            []Qwen4_Layer,
+
+	// Activation scratch buffers (VRAM)
+	res_hc_buf:        cvk.Buffer, // [8192]
+	hc_xn_buf:         cvk.Buffer, // [8192]
+	hc_lo_inj_buf:     cvk.Buffer, // [260]
+	hc_gate_buf:       cvk.Buffer, // [8192]
+	cur_buf:           cvk.Buffer, // [2048]
+	block_out_buf:     cvk.Buffer, // [2048]
+	ple_k_buf:         cvk.Buffer, // [8192]
+	ple_q_buf:         cvk.Buffer, // [8192]
+	ple_v_buf:         cvk.Buffer, // [2048]
+	ple_gated_buf:     cvk.Buffer, // [8192]
+	ple_cnorm_buf:     cvk.Buffer, // [8192]
+	qkvz_buf:          cvk.Buffer, // [12288] (QKV[8192] + Z[4096])
+	qkv_conv_buf:      cvk.Buffer, // [8192]
+	ba_buf:            cvk.Buffer, // [64] (beta[32] + alpha[32])
+	dn_out_buf:        cvk.Buffer, // [4096]
+	qg_buf:            cvk.Buffer, // [8192]
+	q_buf:             cvk.Buffer, // [4096]
+	gate_buf:          cvk.Buffer, // [4096]
+	k_buf:             cvk.Buffer, // [512]
+	v_buf:             cvk.Buffer, // [512]
+	attn_out_buf:      cvk.Buffer, // [4096]
+	idx_q_buf:         cvk.Buffer, // [512]
+	idx_k_raw_buf:     cvk.Buffer, // [128]
+	idx_scores_buf:    cvk.Buffer, // [max_pools]
+	router_logits_buf: cvk.Buffer, // [256]
+	shexp_gate_buf:    cvk.Buffer, // [4]
+	logits_buf:        cvk.Buffer, // [vocab_size]
+
+	// Host scratch buffers
+	emb_host:          []f32, // [2048]
+	res_init_host:     []f32, // [8192]
+	ple_emb_host:      []f32, // [2048]
+	cur_host:          []f32, // [2048]
+	router_host:       []f32, // [256]
+	idx_scores_host:   []f32, // [max_pools]
+	sel_tokens_host:   []u32, // [2056]
+	logits_host:       []f32, // [vocab_size]
+
+	// Cached pipelines
+	p_hc_norm:         cvk.Compute_Pipeline,
+	p_silu_in:         cvk.Compute_Pipeline,
+	p_hc_collapse:     cvk.Compute_Pipeline,
+	p_hc_combine:      cvk.Compute_Pipeline,
+	p_ple_gate:        cvk.Compute_Pipeline,
+	p_ple_conv:        cvk.Compute_Pipeline,
+	p_dn_conv:         cvk.Compute_Pipeline,
+	p_dn_step:         cvk.Compute_Pipeline,
+	p_qk_rope:         cvk.Compute_Pipeline,
+	p_kv_write:        cvk.Compute_Pipeline,
+	p_qsa_pool:        cvk.Compute_Pipeline,
+	p_qsa_qnorm:       cvk.Compute_Pipeline,
+	p_qsa_index:       cvk.Compute_Pipeline,
+	p_qsa_attn:        cvk.Compute_Pipeline,
+}
+
+@(private)
+q4_upload_tv :: proc(ctx: ^cvk.Context, pool: ^cvk.Slab_Allocator, g: ^gguf.GGUF_File, name: string) -> (tv: quant.Tensor_View, ok: bool) {
+	ti, found := gguf.get_tensor(g, name)
+	if !found {
+		fmt.eprintf("[qwen4 ERROR] Missing tensor '%s'\n", name)
+		return tv, false
+	}
+	sl, s_ok := cvk.slab_alloc(ctx, pool, vk.DeviceSize(ti.byte_size))
+	if !s_ok do return tv, false
+	if !cvk.upload_bytes(ctx, sl, ti.data_ptr, vk.DeviceSize(ti.byte_size)) do return tv, false
+	return quant.Tensor_View {
+		format = ti.format,
+		slice  = sl,
+		cols   = u32(ti.dims[0]),
+		rows   = u32(ti.dims[1]),
+	}, true
+}
+
+@(private)
+q4_upload_raw :: proc(ctx: ^cvk.Context, pool: ^cvk.Slab_Allocator, g: ^gguf.GGUF_File, name: string) -> (sl: cvk.Buffer_Slice, ok: bool) {
+	ti, found := gguf.get_tensor(g, name)
+	if !found {
+		fmt.eprintf("[qwen4 ERROR] Missing tensor '%s'\n", name)
+		return sl, false
+	}
+	s, s_ok := cvk.slab_alloc(ctx, pool, vk.DeviceSize(ti.byte_size))
+	if !s_ok do return sl, false
+	if !cvk.upload_bytes(ctx, s, ti.data_ptr, vk.DeviceSize(ti.byte_size)) do return sl, false
+	return s, true
+}
+
+qwen4_load :: proc(
+	ctx: ^cvk.Context,
+	g: ^gguf.GGUF_File,
+	max_ctx: int,
+	moe_cache_mib: int,
+	kv_use_f16 := false,
+) -> (m: Qwen4_Model, ok: bool) {
+	t0 := time.now()
+	m.hp = gguf.read_hparams(g)
+	if m.hp.arch != "qwen4exp" {
+		fmt.eprintf("[qwen4 ERROR] Expected arch 'qwen4exp', got '%s'\n", m.hp.arch)
+		return m, false
+	}
+
+	nextn := gguf.get_int(g, "qwen4exp.nextn_predict_layers", 0)
+	m.n_layers = m.hp.block_count - nextn
+	m.max_ctx = u32(max_ctx)
+	m.kv_use_f16 = kv_use_f16
+	m.hc_count = u32(max(m.hp.hc_count, 4))
+	m.hc_low_rank = u32(max(m.hp.hc_low_rank, 256))
+	m.idx_kpool = 4
+	m.idx_top_k = u32(max(m.hp.indexer_top_k, 2048))
+
+	m.weight_pool = cvk.slab_init(.VRAM_LOCAL, 512 * 1024 * 1024)
+	m.state_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
+	defer if !ok {
+		qwen4_destroy(ctx, &m)
+	}
+
+	// Pre-compile all pipelines
+	p_ok: bool
+	m.p_hc_norm,     p_ok = cvk.get_pipeline(ctx, "hc_grouped_norm",  3, 2 * size_of(u32), true); if !p_ok do return m, false
+	m.p_silu_in,     p_ok = cvk.get_pipeline(ctx, "silu_inplace",     1, size_of(u32),     true); if !p_ok do return m, false
+	m.p_hc_collapse, p_ok = cvk.get_pipeline(ctx, "hc_gate_collapse", 3, 2 * size_of(u32), true); if !p_ok do return m, false
+	m.p_hc_combine,  p_ok = cvk.get_pipeline(ctx, "hc_combine",       4, 4 * size_of(u32), true); if !p_ok do return m, false
+	m.p_ple_gate,    p_ok = cvk.get_pipeline(ctx, "ple_gate",         4, size_of(u32),     true); if !p_ok do return m, false
+	m.p_ple_conv,    p_ok = cvk.get_pipeline(ctx, "ple_conv_add",     5, size_of(u32),     true); if !p_ok do return m, false
+	m.p_dn_conv,     p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d",  4, size_of(u32),     true); if !p_ok do return m, false
+	m.p_dn_step,     p_ok = cvk.get_pipeline(ctx, "deltanet_step",    9, 7 * size_of(u32), true); if !p_ok do return m, false
+	m.p_qk_rope,     p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",     7, 7 * size_of(u32), true); if !p_ok do return m, false
+	m.p_kv_write,    p_ok = cvk.get_pipeline(ctx, "kv_write",         4, 4 * size_of(u32), true); if !p_ok do return m, false
+	m.p_qsa_pool,    p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  4, 5 * size_of(u32), true); if !p_ok do return m, false
+	m.p_qsa_qnorm,   p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  2, 5 * size_of(u32), true); if !p_ok do return m, false
+	m.p_qsa_index,   p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 3 * size_of(u32), true); if !p_ok do return m, false
+	m.p_qsa_attn,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32), true); if !p_ok do return m, false
+
+	// RAM-resident token_embd (IQ4_NL, 273 MiB -> saves VRAM, 8 KB/tok over ReBAR!)
+	tok_ti, tok_ok := gguf.get_tensor(g, "token_embd.weight")
+	if !tok_ok { fmt.eprintln("[qwen4 ERROR] Missing token_embd.weight"); return m, false }
+	m.tok_embd_ptr = tok_ti.data_ptr
+	m.tok_embd_fmt = tok_ti.format
+	m.tok_embd_stride = quant.row_byte_size(tok_ti.format, tok_ti.dims[0])
+	m.vocab_size = u32(tok_ti.dims[1])
+
+	// Shard 2 lazy per_layer_token_embd (IQ4_NL, 11 GB, MADV_RANDOM)
+	ple_ti, ple_ok := gguf.get_tensor(g, "per_layer_token_embd.weight")
+	if ple_ok {
+		m.ple_embd_ptr = ple_ti.data_ptr
+		m.ple_head_dim = u32(gguf.get_int(g, "qwen4exp.embedding_length_per_layer_input", 128))
+		m.ple_ngram_size = gguf.get_int(g, "qwen4exp.ple.ngram_size", 3)
+		m.ple_heads_per_ng = gguf.get_int(g, "qwen4exp.ple.heads_per_ngram", 8)
+		m.ple_n_heads = (m.ple_ngram_size - 1) * m.ple_heads_per_ng
+		m.ple_eos_id = i32(gguf.get_int(g, "qwen4exp.ple.eos_token_id", 248044))
+		m.ple_multipliers, _ = gguf.get_u64_array(g, "qwen4exp.ple.layer_multipliers")
+		m.ple_head_offsets, _ = gguf.get_u64_array(g, "qwen4exp.ple.head_offsets")
+		m.ple_head_vocabs, _ = gguf.get_u64_array(g, "qwen4exp.ple.head_vocab_sizes")
+	}
+
+	// Upload final head weights
+	u_ok: bool
+	m.out_hc_norm, u_ok = q4_upload_raw(ctx, &m.weight_pool, g, "output_hc_norm.weight"); if !u_ok do return m, false
+	m.out_hc_down, u_ok = q4_upload_tv(ctx, &m.weight_pool, g, "output_hc_down.weight");  if !u_ok do return m, false
+	m.out_hc_up,   u_ok = q4_upload_tv(ctx, &m.weight_pool, g, "output_hc_up.weight");    if !u_ok do return m, false
+	m.output_w,    u_ok = q4_upload_tv(ctx, &m.weight_pool, g, "output.weight");          if !u_ok do return m, false
+
+	rec_arr, has_rec := gguf.get_u64_array(g, "qwen4exp.attention.recurrent_layers", context.temp_allocator)
+	ple_layers, has_ple_l := gguf.get_u64_array(g, "qwen4exp.ple.layers", context.temp_allocator)
+
+	m.layers = make([]Qwen4_Layer, m.n_layers)
+
+	kv_elem_bytes_per_tok := u64(m.hp.head_count_kv) * (
+		u64(m.hp.key_length) * 2 if kv_use_f16 else u64(m.hp.key_length / 32) * 18
+	)
+	kv_cache_bytes := vk.DeviceSize(u64(max_ctx) * kv_elem_bytes_per_tok)
+	max_pools := u64((max_ctx + 3) / 4)
+	idx_dim := u64(max(m.hp.indexer_key_length, 128))
+	idx_pool_bytes := vk.DeviceSize(max_pools * idx_dim * 2) // F16
+	idx_ring_bytes := vk.DeviceSize(4 * idx_dim * size_of(f32))
+
+	conv_channels := u64(m.hp.ssm_group_count * m.hp.ssm_state_size * 2 + m.hp.ssm_inner_size)
+	dn_conv_bytes := vk.DeviceSize(u64(m.hp.ssm_conv_kernel - 1) * conv_channels * size_of(f32))
+	dn_rec_bytes  := vk.DeviceSize(u64(m.hp.ssm_time_step_rank) * u64(m.hp.ssm_state_size) * u64(m.hp.ssm_state_size) * size_of(f32))
+	hc_dim := u64(m.hc_count) * u64(m.hp.embedding_length)
+	ple_conv_st_bytes := vk.DeviceSize(9 * hc_dim * size_of(f32))
+
+	max_exp_gate: u64 = 0
+	max_exp_up: u64 = 0
+	max_exp_down: u64 = 0
+
+	for l in 0 ..< m.n_layers {
+		lyr := &m.layers[l]
+		if has_rec && l < len(rec_arr) {
+			lyr.is_recurrent = (rec_arr[l] != 0)
+		} else {
+			lyr.is_recurrent = ((l + 1) % m.hp.full_attention_interval) != 0
+		}
+		if has_ple_l {
+			for pl in ple_layers {
+				if int(pl) == l { lyr.has_ple = true; break }
+			}
+		}
+
+		tn :: proc(l: int, s: string) -> string {
+			return fmt.tprintf("blk.%d.%s", l, s)
+		}
+
+		// Hyper-Connections
+		lyr.hc_attn_norm,     u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "hc_attn_norm.weight"));        if !u_ok do return m, false
+		lyr.hc_attn_down_inj, u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "hc_attn_down_inject.weight")); if !u_ok do return m, false
+		lyr.hc_attn_up,       u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "hc_attn_up.weight"));          if !u_ok do return m, false
+		lyr.hc_ffn_norm,      u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "hc_ffn_norm.weight"));         if !u_ok do return m, false
+		lyr.hc_ffn_down_inj,  u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "hc_ffn_down_inject.weight"));  if !u_ok do return m, false
+		lyr.hc_ffn_up,        u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "hc_ffn_up.weight"));           if !u_ok do return m, false
+
+		// PLE (blk.1)
+		if lyr.has_ple {
+			lyr.ple_key,        u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "ple_key.weight"));        if !u_ok do return m, false
+			lyr.ple_value,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "ple_value.weight"));      if !u_ok do return m, false
+			lyr.ple_norm_key,   u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ple_norm_key.weight"));   if !u_ok do return m, false
+			lyr.ple_norm_query, u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ple_norm_query.weight")); if !u_ok do return m, false
+			lyr.ple_norm_conv,  u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ple_norm_conv.weight"));  if !u_ok do return m, false
+			lyr.ple_conv1d,     u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ple_conv1d.weight"));     if !u_ok do return m, false
+			lyr.ple_conv_st,    u_ok = cvk.slab_alloc(ctx, &m.state_pool, ple_conv_st_bytes);                 if !u_ok do return m, false
+		}
+
+		if lyr.is_recurrent {
+			lyr.dn_qkv_gate,   u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_qkv_gate.weight"));  if !u_ok do return m, false
+			lyr.dn_beta_alpha, u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "ssm_beta_alpha.weight")); if !u_ok do return m, false
+			lyr.dn_conv1d,     u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ssm_conv1d.weight"));     if !u_ok do return m, false
+			lyr.dn_ssm_a,      u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ssm_a"));                 if !u_ok do return m, false
+			lyr.dn_dt_bias,    u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ssm_dt.bias"));           if !u_ok do return m, false
+			lyr.dn_ssm_norm,   u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ssm_norm.weight"));       if !u_ok do return m, false
+			lyr.dn_ssm_out,    u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "ssm_out.weight"));        if !u_ok do return m, false
+			lyr.dn_conv_st,    u_ok = cvk.slab_alloc(ctx, &m.state_pool, dn_conv_bytes);                     if !u_ok do return m, false
+			lyr.dn_rec_st,     u_ok = cvk.slab_alloc(ctx, &m.state_pool, dn_rec_bytes);                      if !u_ok do return m, false
+		} else {
+			lyr.attn_q,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_q.weight"));      if !u_ok do return m, false
+			lyr.attn_k,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_k.weight"));      if !u_ok do return m, false
+			lyr.attn_v,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_v.weight"));      if !u_ok do return m, false
+			lyr.attn_q_norm, u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "attn_q_norm.weight")); if !u_ok do return m, false
+			lyr.attn_k_norm, u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "attn_k_norm.weight")); if !u_ok do return m, false
+			lyr.attn_output, u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_output.weight")); if !u_ok do return m, false
+
+			lyr.idx_q_proj,  u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "indexer.q_proj.weight")); if !u_ok do return m, false
+			lyr.idx_k_proj,  u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "indexer.k_proj.weight")); if !u_ok do return m, false
+			lyr.idx_q_norm,  u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "indexer.q_norm.weight")); if !u_ok do return m, false
+			lyr.idx_k_norm,  u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "indexer.k_norm.weight")); if !u_ok do return m, false
+
+			lyr.k_cache,        u_ok = cvk.slab_alloc(ctx, &m.state_pool, kv_cache_bytes); if !u_ok do return m, false
+			lyr.v_cache,        u_ok = cvk.slab_alloc(ctx, &m.state_pool, kv_cache_bytes); if !u_ok do return m, false
+			lyr.idx_raw_ring,   u_ok = cvk.slab_alloc(ctx, &m.state_pool, idx_ring_bytes); if !u_ok do return m, false
+			lyr.idx_pool_cache, u_ok = cvk.slab_alloc(ctx, &m.state_pool, idx_pool_bytes); if !u_ok do return m, false
+		}
+
+		// MoE Router + Shared Expert (VRAM pinned)
+		lyr.router_w,       u_ok = q4_upload_tv(ctx, &m.weight_pool, g, tn(l, "ffn_gate_inp.weight"));       if !u_ok do return m, false
+		lyr.shexp_gate_inp, u_ok = q4_upload_tv(ctx, &m.weight_pool, g, tn(l, "ffn_gate_inp_shexp.weight")); if !u_ok do return m, false
+		lyr.shexp_gate,     u_ok = q4_upload_tv(ctx, &m.weight_pool, g, tn(l, "ffn_gate_shexp.weight"));     if !u_ok do return m, false
+		lyr.shexp_up,       u_ok = q4_upload_tv(ctx, &m.weight_pool, g, tn(l, "ffn_up_shexp.weight"));       if !u_ok do return m, false
+		lyr.shexp_down,     u_ok = q4_upload_tv(ctx, &m.weight_pool, g, tn(l, "ffn_down_shexp.weight"));     if !u_ok do return m, false
+
+		// Routed MoE Experts stay zero-copy in Host RAM mmap!
+		g_ti, g_ok := gguf.get_tensor(g, tn(l, "ffn_gate_exps.weight")); if !g_ok do return m, false
+		u_ti, up_ok := gguf.get_tensor(g, tn(l, "ffn_up_exps.weight"));  if !up_ok do return m, false
+		d_ti, d_ok := gguf.get_tensor(g, tn(l, "ffn_down_exps.weight")); if !d_ok do return m, false
+
+		n_exp := m.hp.expert_count
+		eg_bytes := g_ti.byte_size / u64(n_exp)
+		eu_bytes := u_ti.byte_size / u64(n_exp)
+		ed_bytes := d_ti.byte_size / u64(n_exp)
+		if eg_bytes > max_exp_gate do max_exp_gate = eg_bytes
+		if eu_bytes > max_exp_up   do max_exp_up   = eu_bytes
+		if ed_bytes > max_exp_down do max_exp_down = ed_bytes
+
+		lyr.ram_experts = make([]Expert_RAM_Desc, n_exp)
+		for e in 0 ..< n_exp {
+			lyr.ram_experts[e] = Expert_RAM_Desc {
+				gate_ptr   = rawptr(uintptr(g_ti.data_ptr) + uintptr(u64(e) * eg_bytes)),
+				up_ptr     = rawptr(uintptr(u_ti.data_ptr) + uintptr(u64(e) * eu_bytes)),
+				down_ptr   = rawptr(uintptr(d_ti.data_ptr) + uintptr(u64(e) * ed_bytes)),
+				gate_fmt   = g_ti.format,
+				up_fmt     = u_ti.format,
+				down_fmt   = d_ti.format,
+				gate_bytes = eg_bytes,
+				up_bytes   = eu_bytes,
+				down_bytes = ed_bytes,
+			}
+		}
+	}
+
+	// Initialize Hybrid MoE VRAM LRU Cache
+	mc_ok: bool
+	m.moe_cache, mc_ok = moe_cache_init(
+		ctx, moe_cache_mib,
+		u32(m.hp.embedding_length), u32(m.hp.expert_ff_length),
+		max_exp_gate, max_exp_up, max_exp_down,
+		promote_threshold = 2,
+	)
+	if !mc_ok do return m, false
+
+	// Allocate VRAM activation scratch buffers
+	d_model := u64(m.hp.embedding_length)
+	q_dim := u64(m.hp.head_count * m.hp.key_length)
+	kv_dim := u64(m.hp.head_count_kv * m.hp.key_length)
+	idx_q_dim := u64(max(m.hp.indexer_head_count, 4)) * idx_dim
+
+	mk_f32 :: proc(ctx: ^cvk.Context, n: u64) -> (cvk.Buffer, bool) {
+		return cvk.create_buffer(ctx, vk.DeviceSize(n * size_of(f32)), .VRAM_LOCAL)
+	}
+	m.res_hc_buf,        u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.hc_xn_buf,         u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.hc_lo_inj_buf,     u_ok = mk_f32(ctx, u64(m.hc_low_rank + m.hc_count)); if !u_ok do return m, false
+	m.hc_gate_buf,       u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.cur_buf,           u_ok = mk_f32(ctx, d_model);                 if !u_ok do return m, false
+	m.block_out_buf,     u_ok = mk_f32(ctx, d_model);                 if !u_ok do return m, false
+	m.ple_k_buf,         u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.ple_q_buf,         u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.ple_v_buf,         u_ok = mk_f32(ctx, d_model);                 if !u_ok do return m, false
+	m.ple_gated_buf,     u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.ple_cnorm_buf,     u_ok = mk_f32(ctx, hc_dim);                  if !u_ok do return m, false
+	m.qkvz_buf,          u_ok = mk_f32(ctx, conv_channels + u64(m.hp.ssm_inner_size)); if !u_ok do return m, false
+	m.qkv_conv_buf,      u_ok = mk_f32(ctx, conv_channels);           if !u_ok do return m, false
+	m.ba_buf,            u_ok = mk_f32(ctx, u64(m.hp.ssm_time_step_rank * 2)); if !u_ok do return m, false
+	m.dn_out_buf,        u_ok = mk_f32(ctx, u64(m.hp.ssm_inner_size)); if !u_ok do return m, false
+	m.qg_buf,            u_ok = mk_f32(ctx, 2 * q_dim);               if !u_ok do return m, false
+	m.q_buf,             u_ok = mk_f32(ctx, q_dim);                   if !u_ok do return m, false
+	m.gate_buf,          u_ok = mk_f32(ctx, q_dim);                   if !u_ok do return m, false
+	m.k_buf,             u_ok = mk_f32(ctx, kv_dim);                  if !u_ok do return m, false
+	m.v_buf,             u_ok = mk_f32(ctx, kv_dim);                  if !u_ok do return m, false
+	m.attn_out_buf,      u_ok = mk_f32(ctx, q_dim);                   if !u_ok do return m, false
+	m.idx_q_buf,         u_ok = mk_f32(ctx, idx_q_dim);               if !u_ok do return m, false
+	m.idx_k_raw_buf,     u_ok = mk_f32(ctx, idx_dim);                 if !u_ok do return m, false
+	m.idx_scores_buf,    u_ok = mk_f32(ctx, max(max_pools, 64));      if !u_ok do return m, false
+	m.router_logits_buf, u_ok = mk_f32(ctx, u64(m.hp.expert_count));  if !u_ok do return m, false
+	m.shexp_gate_buf,    u_ok = mk_f32(ctx, 4);                       if !u_ok do return m, false
+	m.logits_buf,        u_ok = mk_f32(ctx, u64(m.vocab_size));       if !u_ok do return m, false
+
+	m.emb_host = make([]f32, int(d_model))
+	m.res_init_host = make([]f32, int(hc_dim))
+	m.ple_emb_host = make([]f32, int(m.ple_n_heads) * int(m.ple_head_dim))
+	m.cur_host = make([]f32, int(d_model))
+	m.router_host = make([]f32, m.hp.expert_count)
+	m.idx_scores_host = make([]f32, int(max(max_pools, 64)))
+	m.sel_tokens_host = make([]u32, int(m.idx_top_k + 8))
+	m.logits_host = make([]f32, int(m.vocab_size))
+
+	if !qwen4_reset_state(ctx, &m) do return m, false
+
+	load_ms := time.duration_milliseconds(time.since(t0))
+	total_vram := m.weight_pool.total_used + m.state_pool.total_used + m.moe_cache.slab_alloc.total_used
+	fmt.printf("[qwen4] Loaded %d layers in %.0f ms | VRAM: weights=%.1f MiB, state=%.1f MiB, moe_cache=%.1f MiB (%d slots) -> TOTAL=%.1f MiB | kv=%s ctx=%d\n",
+		m.n_layers, load_ms,
+		f64(m.weight_pool.total_used) / (1024.0 * 1024.0),
+		f64(m.state_pool.total_used) / (1024.0 * 1024.0),
+		f64(m.moe_cache.slab_alloc.total_used) / (1024.0 * 1024.0),
+		m.moe_cache.num_slots,
+		f64(total_vram) / (1024.0 * 1024.0),
+		"F16" if kv_use_f16 else "Q4_0",
+		max_ctx)
+	return m, true
+}
+
+qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
+	if ctx.timeline_val > 0 {
+		cvk.wait_timeline_host(ctx, ctx.timeline_val)
+	}
+	cvk.destroy_buffer(ctx, &m.res_hc_buf)
+	cvk.destroy_buffer(ctx, &m.hc_xn_buf)
+	cvk.destroy_buffer(ctx, &m.hc_lo_inj_buf)
+	cvk.destroy_buffer(ctx, &m.hc_gate_buf)
+	cvk.destroy_buffer(ctx, &m.cur_buf)
+	cvk.destroy_buffer(ctx, &m.block_out_buf)
+	cvk.destroy_buffer(ctx, &m.ple_k_buf)
+	cvk.destroy_buffer(ctx, &m.ple_q_buf)
+	cvk.destroy_buffer(ctx, &m.ple_v_buf)
+	cvk.destroy_buffer(ctx, &m.ple_gated_buf)
+	cvk.destroy_buffer(ctx, &m.ple_cnorm_buf)
+	cvk.destroy_buffer(ctx, &m.qkvz_buf)
+	cvk.destroy_buffer(ctx, &m.qkv_conv_buf)
+	cvk.destroy_buffer(ctx, &m.ba_buf)
+	cvk.destroy_buffer(ctx, &m.dn_out_buf)
+	cvk.destroy_buffer(ctx, &m.qg_buf)
+	cvk.destroy_buffer(ctx, &m.q_buf)
+	cvk.destroy_buffer(ctx, &m.gate_buf)
+	cvk.destroy_buffer(ctx, &m.k_buf)
+	cvk.destroy_buffer(ctx, &m.v_buf)
+	cvk.destroy_buffer(ctx, &m.attn_out_buf)
+	cvk.destroy_buffer(ctx, &m.idx_q_buf)
+	cvk.destroy_buffer(ctx, &m.idx_k_raw_buf)
+	cvk.destroy_buffer(ctx, &m.idx_scores_buf)
+	cvk.destroy_buffer(ctx, &m.router_logits_buf)
+	cvk.destroy_buffer(ctx, &m.shexp_gate_buf)
+	cvk.destroy_buffer(ctx, &m.logits_buf)
+
+	moe_cache_destroy(ctx, &m.moe_cache)
+	for &l in m.layers do delete(l.ram_experts)
+	delete(m.layers)
+	delete(m.ple_multipliers)
+	delete(m.ple_head_offsets)
+	delete(m.ple_head_vocabs)
+	delete(m.emb_host)
+	delete(m.res_init_host)
+	delete(m.ple_emb_host)
+	delete(m.cur_host)
+	delete(m.router_host)
+	delete(m.idx_scores_host)
+	delete(m.sel_tokens_host)
+	delete(m.logits_host)
+	cvk.slab_destroy(ctx, &m.state_pool)
+	cvk.slab_destroy(ctx, &m.weight_pool)
+}
+
+qwen4_reset_state :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) -> bool {
+	m.ple_prev_toks = {-1, -1}
+	cmd, ok := cvk.begin_compute(ctx)
+	if !ok do return false
+	for &s in m.state_pool.slabs {
+		vk.CmdFillBuffer(cmd, s.handle, 0, s.size, 0)
+	}
+	return cvk.end_and_submit_compute(ctx)
+}
+
+// Compute N-gram PLE rows on host from shard 2 mmap (IQ4_NL, MADV_RANDOM) and upload 8 KB directly via ReBAR.
+@(private)
+gather_ple_rebar :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, token_id: u32) -> cvk.Buffer_Slice {
+	t0 := i64(token_id)
+	t1: i64
+	t2: i64
+	cut := false
+	if m.ple_prev_toks[0] < 0 || m.ple_prev_toks[0] == m.ple_eos_id {
+		cut = true
+		t1 = i64(m.ple_eos_id)
+	} else {
+		t1 = i64(m.ple_prev_toks[0])
+	}
+	if cut || m.ple_prev_toks[1] < 0 || m.ple_prev_toks[1] == m.ple_eos_id {
+		t2 = i64(m.ple_eos_id)
+	} else {
+		t2 = i64(m.ple_prev_toks[1])
+	}
+
+	// Update predecessor history for next token
+	m.ple_prev_toks[1] = m.ple_prev_toks[0]
+	m.ple_prev_toks[0] = i32(token_id)
+
+	row_stride := quant.row_byte_size(.IQ4_NL, u64(m.ple_head_dim))
+	m0 := m.ple_multipliers[0]
+	m1 := m.ple_multipliers[1]
+	m2 := m.ple_multipliers[2]
+
+	mix2 := (u64(t0) * m0) ~ (u64(t1) * m1)
+	mix3 := mix2 ~ (u64(t2) * m2)
+
+	for g in 0 ..< m.ple_heads_per_ng {
+		h2 := g
+		r2 := (mix2 % m.ple_head_vocabs[h2]) + m.ple_head_offsets[h2]
+		src2 := rawptr(uintptr(m.ple_embd_ptr) + uintptr(r2 * row_stride))
+		quant.cpu_dequant_row_iq4_nl(src2, m.ple_emb_host[h2 * int(m.ple_head_dim) : (h2 + 1) * int(m.ple_head_dim)])
+
+		h3 := m.ple_heads_per_ng + g
+		r3 := (mix3 % m.ple_head_vocabs[h3]) + m.ple_head_offsets[h3]
+		src3 := rawptr(uintptr(m.ple_embd_ptr) + uintptr(r3 * row_stride))
+		quant.cpu_dequant_row_iq4_nl(src3, m.ple_emb_host[h3 * int(m.ple_head_dim) : (h3 + 1) * int(m.ple_head_dim)])
+	}
+
+	return cvk.rebar_write(ctx, raw_data(m.ple_emb_host), vk.DeviceSize(len(m.ple_emb_host) * size_of(f32)))
+}
+
+// Record hc_mix on `cmd`: res_hc[8192] -> cur_buf[2048] (and injects in hc_lo_inj_buf[256..259] if has_inject).
+@(private)
+cmd_hc_mix :: proc(
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	cmd: vk.CommandBuffer,
+	m: ^Qwen4_Model,
+	w_norm: cvk.Buffer_Slice,
+	w_down: quant.Tensor_View,
+	w_up: quant.Tensor_View,
+) -> bool {
+	d_model := u32(m.hp.embedding_length)
+	res_sl  := cvk.buffer_full_slice(&m.res_hc_buf)
+	xn_sl   := cvk.buffer_full_slice(&m.hc_xn_buf)
+	li_sl   := cvk.buffer_full_slice(&m.hc_lo_inj_buf)
+	gate_sl := cvk.buffer_full_slice(&m.hc_gate_buf)
+	cur_sl  := cvk.buffer_full_slice(&m.cur_buf)
+
+	// 1. Grouped RMSNorm over 4 streams of 2048
+	Gnorm_Push :: struct { stream_dim: u32, eps: f32 }
+	gp := Gnorm_Push{stream_dim = d_model, eps = m.hp.rms_eps}
+	gn_bufs := [3]cvk.Buffer_Slice{res_sl, w_norm, xn_sl}
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_norm, gn_bufs[:], &gp, size_of(Gnorm_Push), m.hc_count) do return false
+	cvk.cmd_compute_barrier(cmd)
+
+	// 2. lo_inject = (w_down @ xn) * (1 / hc)
+	if !quant.gpu_gemv(qb, ctx, cmd, w_down, xn_sl, li_sl, 1, 1.0 / f32(m.hc_count), false) do return false
+	cvk.cmd_compute_barrier(cmd)
+
+	// 3. lo[0..255] = silu(lo[0..255]) (leaving inject[256..259] untouched!)
+	n_lo := m.hc_low_rank
+	si_bufs := [1]cvk.Buffer_Slice{li_sl}
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &n_lo, size_of(u32), (n_lo + 255) / 256) do return false
+	cvk.cmd_compute_barrier(cmd)
+
+	// 4. gate = w_up @ lo[0..255]
+	lo_view := cvk.Buffer_Slice{buf = m.hc_lo_inj_buf.handle, offset = 0, range = vk.DeviceSize(m.hc_low_rank * size_of(f32))}
+	if !quant.gpu_gemv(qb, ctx, cmd, w_up, lo_view, gate_sl, 1, 1.0, false) do return false
+	cvk.cmd_compute_barrier(cmd)
+
+	// 5. cur[i] = (1/hc) * sum_c xn[c, i] * sigmoid(gate[c, i])
+	Col_Push :: struct { stream_dim, hc: u32 }
+	cp := Col_Push{stream_dim = d_model, hc = m.hc_count}
+	col_bufs := [3]cvk.Buffer_Slice{xn_sl, gate_sl, cur_sl}
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_collapse, col_bufs[:], &cp, size_of(Col_Push), (d_model + 255) / 256) do return false
+	cvk.cmd_compute_barrier(cmd)
+	return true
+}
+
+@(private)
+cmd_hc_combine :: proc(
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	m: ^Qwen4_Model,
+	block_sl: cvk.Buffer_Slice,
+	extra_sl: cvk.Buffer_Slice,
+	extra_scale: f32,
+) -> bool {
+	d_model := u32(m.hp.embedding_length)
+	Comb_Push :: struct { stream_dim, hc, inj_off: u32, extra_scale: f32 }
+	cp := Comb_Push {
+		stream_dim  = d_model,
+		hc          = m.hc_count,
+		inj_off     = m.hc_low_rank,
+		extra_scale = extra_scale,
+	}
+	bufs := [4]cvk.Buffer_Slice {
+		cvk.buffer_full_slice(&m.res_hc_buf),
+		block_sl,
+		extra_sl,
+		cvk.buffer_full_slice(&m.hc_lo_inj_buf),
+	}
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_combine, bufs[:], &cp, size_of(Comb_Push), (d_model + 255) / 256, m.hc_count, 1) do return false
+	cvk.cmd_compute_barrier(cmd)
+	return true
+}
+
+// Host softmax + top-K expert selection with probability normalization (norm_top_k_prob = true).
+@(private)
+route_top_k :: proc(logits: []f32, top_k: int, out_ids: []u16, out_wts: []f32) {
+	n := len(logits)
+	max_v := logits[0]
+	for i in 1 ..< n {
+		if logits[i] > max_v do max_v = logits[i]
+	}
+	probs := make([]f32, n, context.temp_allocator)
+	sum_p: f32 = 0
+	for i in 0 ..< n {
+		e := math.exp(logits[i] - max_v)
+		probs[i] = e
+		sum_p += e
+	}
+	inv_sum := 1.0 / sum_p
+	for i in 0 ..< n do probs[i] *= inv_sum
+
+	// Select top_k highest probabilities
+	for k in 0 ..< top_k {
+		best_i := -1
+		best_p: f32 = -1.0
+		for i in 0 ..< n {
+			if probs[i] > best_p {
+				best_p = probs[i]
+				best_i = i
+			}
+		}
+		out_ids[k] = u16(best_i)
+		out_wts[k] = best_p
+		probs[best_i] = -2.0
+	}
+
+	// Normalize top-k weights to sum to 1
+	wsum: f32 = 0
+	for k in 0 ..< top_k do wsum += out_wts[k]
+	if wsum > 0 {
+		for k in 0 ..< top_k do out_wts[k] /= wsum
+	}
+}
+
+// Select top-512 4-token pools + trailing partial pool tokens when seq_len > 2048.
+@(private)
+select_qsa_tokens :: proc(scores: []f32, n_pool: int, seq_len: int, top_pools: int, out_tokens: []u32) -> int {
+	Pool_Pair :: struct { idx: u32, score: f32 }
+	pairs := make([]Pool_Pair, n_pool, context.temp_allocator)
+	for i in 0 ..< n_pool {
+		pairs[i] = Pool_Pair{idx = u32(i), score = scores[i]}
+	}
+	// Sort descending by score (for n_pool <= 32768; fast enough and exact)
+	slice.sort_by(pairs, proc(a, b: Pool_Pair) -> bool {
+		return a.score > b.score
+	})
+	k := min(top_pools, n_pool)
+	n_sel := 0
+	for i in 0 ..< k {
+		base := pairs[i].idx * 4
+		out_tokens[n_sel + 0] = base + 0
+		out_tokens[n_sel + 1] = base + 1
+		out_tokens[n_sel + 2] = base + 2
+		out_tokens[n_sel + 3] = base + 3
+		n_sel += 4
+	}
+	// Append trailing partial pool [n_pool * 4 .. seq_len)
+	for t := n_pool * 4; t < seq_len; t += 1 {
+		out_tokens[n_sel] = u32(t)
+		n_sel += 1
+	}
+	return n_sel
+}
+
+qwen4_forward_token :: proc(
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	pool: ^cpu.Thread_Pool,
+	m: ^Qwen4_Model,
+	token_id: u32,
+	pos: u32,
+	compute_logits: bool,
+) -> bool {
+	if pos >= m.max_ctx {
+		fmt.eprintf("[qwen4 ERROR] Position %d exceeds max_ctx %d\n", pos, m.max_ctx)
+		return false
+	}
+
+	cvk.reset_rebar_ring(ctx)
+	d_model := u32(m.hp.embedding_length)
+	hc_dim := m.hc_count * d_model
+	n_heads := u32(m.hp.head_count)
+	n_kv_heads := u32(m.hp.head_count_kv)
+	head_dim := u32(m.hp.key_length)
+	rope_dim := u32(m.hp.rope_dim_count)
+	conv_ch := u32(m.hp.ssm_group_count * m.hp.ssm_state_size * 2 + m.hp.ssm_inner_size)
+	idx_dim := u32(max(m.hp.indexer_key_length, 128))
+	n_idx_h := u32(max(m.hp.indexer_head_count, 4))
+
+	// 1. CPU dequant of token_embd[token_id] (IQ4_NL) -> 4-stream ReBAR init (32 KB)
+	tok_src := rawptr(uintptr(m.tok_embd_ptr) + uintptr(u64(token_id) * m.tok_embd_stride))
+	if m.tok_embd_fmt == .IQ4_NL {
+		quant.cpu_dequant_row_iq4_nl(tok_src, m.emb_host)
+	} else {
+		quant.ref_dequant_row(m.tok_embd_fmt, tok_src, m.emb_host)
+	}
+	for c in 0 ..< int(m.hc_count) {
+		copy(m.res_init_host[c * int(d_model) : (c + 1) * int(d_model)], m.emb_host)
+	}
+	res_init_rebar := cvk.rebar_write(ctx, raw_data(m.res_init_host), vk.DeviceSize(hc_dim * size_of(f32)))
+
+	// Gather N-gram PLE slice (8 KB) on host from shard 2 mmap -> ReBAR
+	ple_rebar: cvk.Buffer_Slice
+	if m.ple_embd_ptr != nil {
+		ple_rebar = gather_ple_rebar(ctx, m, token_id)
+	}
+
+	res_sl    := cvk.buffer_full_slice(&m.res_hc_buf)
+	cur_sl    := cvk.buffer_full_slice(&m.cur_buf)
+	blk_o_sl  := cvk.buffer_full_slice(&m.block_out_buf)
+	qkvz_sl   := cvk.buffer_full_slice(&m.qkvz_buf)
+	qkv_sub   := cvk.buffer_sub_slice(&m.qkvz_buf, 0, vk.DeviceSize(conv_ch * size_of(f32)))
+	z_sub     := cvk.buffer_sub_slice(&m.qkvz_buf, vk.DeviceSize(conv_ch * size_of(f32)), vk.DeviceSize(u32(m.hp.ssm_inner_size) * size_of(f32)))
+	qkv_c_sl  := cvk.buffer_full_slice(&m.qkv_conv_buf)
+	ba_sl     := cvk.buffer_full_slice(&m.ba_buf)
+	dn_o_sl   := cvk.buffer_full_slice(&m.dn_out_buf)
+	qg_sl     := cvk.buffer_full_slice(&m.qg_buf)
+	q_sl      := cvk.buffer_full_slice(&m.q_buf)
+	gate_sl   := cvk.buffer_full_slice(&m.gate_buf)
+	k_sl      := cvk.buffer_full_slice(&m.k_buf)
+	v_sl      := cvk.buffer_full_slice(&m.v_buf)
+	attn_o_sl := cvk.buffer_full_slice(&m.attn_out_buf)
+	idx_q_sl  := cvk.buffer_full_slice(&m.idx_q_buf)
+	idx_kr_sl := cvk.buffer_full_slice(&m.idx_k_raw_buf)
+	idx_sc_sl := cvk.buffer_full_slice(&m.idx_scores_buf)
+	rtr_sl    := cvk.buffer_full_slice(&m.router_logits_buf)
+	shg_sl    := cvk.buffer_full_slice(&m.shexp_gate_buf)
+	logits_sl := cvk.buffer_full_slice(&m.logits_buf)
+
+	// Track deferred FFN hc_combine from previous layer (so we fuse it into next layer's command buffer!)
+	prev_ffn_pending := false
+	prev_rebar_miss: cvk.Buffer_Slice
+	prev_has_miss := false
+
+	// Readback layout inside ctx.readback_buf: [cur(8192B) | router(1024B) | shexp_gate(4B)]
+	RB_CUR_OFF :: vk.DeviceSize(0)
+	RB_RTR_OFF := vk.DeviceSize(d_model * size_of(f32))
+	RB_SHG_OFF := RB_RTR_OFF + vk.DeviceSize(u32(m.hp.expert_count) * size_of(f32))
+
+	top_k := m.hp.expert_used_count
+	eids: [16]u16
+	ewts: [16]f32
+
+	// 2. 40 Transformer Layers
+	for l in 0 ..< m.n_layers {
+		lyr := &m.layers[l]
+
+		cvk.reset_descriptor_pool(ctx)
+		cmd, c_ok := cvk.begin_compute(ctx)
+		if !c_ok do return false
+
+		if l == 0 {
+			// Copy 4-stream ReBAR init into res_hc_buf
+			copy_reg := vk.BufferCopy{srcOffset = res_init_rebar.offset, dstOffset = 0, size = vk.DeviceSize(hc_dim * size_of(f32))}
+			vk.CmdCopyBuffer(cmd, res_init_rebar.buf, m.res_hc_buf.handle, 1, &copy_reg)
+			cvk.cmd_compute_barrier(cmd)
+		} else if prev_ffn_pending {
+			// Fuse previous layer's CPU-miss ReBAR partial sum + FFN hc_combine right here!
+			extra_sl := prev_rebar_miss if prev_has_miss else blk_o_sl
+			extra_sc: f32 = 1.0 if prev_has_miss else 0.0
+			if !cmd_hc_combine(ctx, cmd, m, blk_o_sl, extra_sl, extra_sc) do return false
+			prev_ffn_pending = false
+		}
+
+		// Optional N-gram PLE injection (blk.1)
+		if lyr.has_ple && m.ple_embd_ptr != nil {
+			ple_k_sl := cvk.buffer_full_slice(&m.ple_k_buf)
+			ple_q_sl := cvk.buffer_full_slice(&m.ple_q_buf)
+			ple_v_sl := cvk.buffer_full_slice(&m.ple_v_buf)
+			ple_g_sl := cvk.buffer_full_slice(&m.ple_gated_buf)
+			ple_c_sl := cvk.buffer_full_slice(&m.ple_cnorm_buf)
+
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.ple_key,   ple_rebar, ple_k_sl, 1, 1.0, false) do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.ple_value, ple_rebar, ple_v_sl, 1, 1.0, false) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			Gnorm_Push :: struct { stream_dim: u32, eps: f32 }
+			gp := Gnorm_Push{stream_dim = d_model, eps = m.hp.rms_eps}
+			ple_kn_sl := cvk.buffer_full_slice(&m.hc_xn_buf)
+			kn_bufs := [3]cvk.Buffer_Slice{ple_k_sl, lyr.ple_norm_key, ple_kn_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_norm, kn_bufs[:], &gp, size_of(Gnorm_Push), m.hc_count) do return false
+			qn_bufs := [3]cvk.Buffer_Slice{res_sl, lyr.ple_norm_query, ple_q_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_norm, qn_bufs[:], &gp, size_of(Gnorm_Push), m.hc_count) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			pg_dim := d_model
+			pg_bufs := [4]cvk.Buffer_Slice{ple_kn_sl, ple_q_sl, ple_v_sl, ple_g_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_ple_gate, pg_bufs[:], &pg_dim, size_of(u32), m.hc_count) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			cn_bufs := [3]cvk.Buffer_Slice{ple_g_sl, lyr.ple_norm_conv, ple_c_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_norm, cn_bufs[:], &gp, size_of(Gnorm_Push), m.hc_count) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			pc_ch := hc_dim
+			pc_bufs := [5]cvk.Buffer_Slice{ple_c_sl, ple_g_sl, lyr.ple_conv1d, lyr.ple_conv_st, res_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_ple_conv, pc_bufs[:], &pc_ch, size_of(u32), (hc_dim + 255) / 256) do return false
+			cvk.cmd_compute_barrier(cmd)
+		}
+
+		// Pre-Attention HC Mix
+		if !cmd_hc_mix(ctx, qb, cmd, m, lyr.hc_attn_norm, lyr.hc_attn_down_inj, lyr.hc_attn_up) do return false
+
+		if lyr.is_recurrent {
+			// --- Gated DeltaNet (fused qkv_gate + beta_alpha, sigmoid output gate) ---
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_qkv_gate,   cur_sl, qkvz_sl, 1, 1.0, false) do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_beta_alpha, cur_sl, ba_sl,   1, 1.0, false) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			c_ch := conv_ch
+			conv_bufs := [4]cvk.Buffer_Slice{qkv_sub, lyr.dn_conv1d, lyr.dn_conv_st, qkv_c_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_dn_conv, conv_bufs[:], &c_ch, size_of(u32), (conv_ch + 255) / 256) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			Delta_Push :: struct { n_qk, n_v, d_head, repeat_mode, gate_is_sigmoid, alpha_offset: u32, eps: f32 }
+			dp := Delta_Push {
+				n_qk            = u32(m.hp.ssm_group_count),
+				n_v             = u32(m.hp.ssm_time_step_rank),
+				d_head          = u32(m.hp.ssm_state_size),
+				repeat_mode     = 0, // GGML tiled
+				gate_is_sigmoid = 1, // Qwen4 sigmoid output gate!
+				alpha_offset    = u32(m.hp.ssm_time_step_rank), // ba = [beta(32), alpha(32)]
+				eps             = m.hp.rms_eps,
+			}
+			dn_bufs := [9]cvk.Buffer_Slice {
+				qkv_c_sl, z_sub, ba_sl, ba_sl,
+				lyr.dn_ssm_a, lyr.dn_dt_bias, lyr.dn_ssm_norm,
+				lyr.dn_rec_st, dn_o_sl,
+			}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_dn_step, dn_bufs[:], &dp, size_of(Delta_Push), dp.n_v) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_ssm_out, dn_o_sl, blk_o_sl, 1, 1.0, false) do return false
+			cvk.cmd_compute_barrier(cmd)
+		} else {
+			// --- Qwen Sparse Attention (QSA) ---
+			// Update compressed block indexer K pool ring
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_k_proj, cur_sl, idx_kr_sl, 1, 1.0, false) do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_q, cur_sl, qg_sl, 1, 1.0, false) do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_k, cur_sl, k_sl,  1, 1.0, false) do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_v, cur_sl, v_sl,  1, 1.0, false) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
+			pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
+			pool_bufs := [4]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_pool, pool_bufs[:], &pp, size_of(Qsa_Pool_Push), 1) do return false
+
+			Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32 }
+			qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
+			qk_bufs := [7]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_qk_rope, qk_bufs[:], &qp, size_of(Qk_Rope_Push), n_heads + n_kv_heads) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			Kv_Write_Push :: struct { n_kv, head_dim, pos, use_f16: u32 }
+			kwp := Kv_Write_Push{n_kv = n_kv_heads, head_dim = head_dim, pos = pos, use_f16 = 1 if m.kv_use_f16 else 0}
+			kw_bufs := [4]cvk.Buffer_Slice{k_sl, v_sl, lyr.k_cache, lyr.v_cache}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_kv_write, kw_bufs[:], &kwp, size_of(Kv_Write_Push), n_kv_heads * (head_dim / 32), 2, 1) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			seq_len := pos + 1
+			n_pool := seq_len / 4
+			top_pools := m.idx_top_k / 4
+			use_sparse := (n_pool > top_pools)
+
+			sel_sl := idx_sc_sl // dummy valid slice when dense
+			n_steps := seq_len
+
+			if use_sparse {
+				// Score all n_pool compressed blocks on GPU, select top-512 pools + tail
+				if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, 1, 1.0, false) do return false
+				cvk.cmd_compute_barrier(cmd)
+
+				iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &pp, size_of(Qsa_Pool_Push), n_idx_h) do return false
+				cvk.cmd_compute_barrier(cmd)
+
+				Qsa_Idx_Push :: struct { n_pool, idx_dim: u32, scale: f32 }
+				ip := Qsa_Idx_Push{n_pool = n_pool, idx_dim = idx_dim, scale = 1.0 / math.sqrt(f32(idx_dim))}
+				ix_bufs := [3]cvk.Buffer_Slice{idx_q_sl, lyr.idx_pool_cache, idx_sc_sl}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool + 3) / 4) do return false
+				cvk.cmd_compute_barrier(cmd)
+
+				// Copy pool scores directly to readback_buf and finish mid-layer submit
+				sc_bytes := vk.DeviceSize(n_pool * size_of(f32))
+				cp_sc := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = sc_bytes}
+				vk.CmdCopyBuffer(cmd, m.idx_scores_buf.handle, ctx.readback_buf.handle, 1, &cp_sc)
+				if !cvk.end_and_submit_compute(ctx) do return false
+
+				mem.copy(raw_data(m.idx_scores_host), ctx.readback_buf.mapped, int(sc_bytes))
+				n_sel := select_qsa_tokens(m.idx_scores_host[:n_pool], int(n_pool), int(seq_len), int(top_pools), m.sel_tokens_host)
+				sel_sl = cvk.rebar_write(ctx, raw_data(m.sel_tokens_host), vk.DeviceSize(n_sel * size_of(u32)))
+				n_steps = u32(n_sel)
+
+				// Resume command buffer for sparse attention + output + hc_ffn_mix
+				cvk.reset_descriptor_pool(ctx)
+				cmd, c_ok = cvk.begin_compute(ctx)
+				if !c_ok do return false
+			}
+
+			Qsa_Attn_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse: u32, scale: f32 }
+			ap := Qsa_Attn_Push {
+				n_h        = n_heads,
+				n_kv       = n_kv_heads,
+				head_dim   = head_dim,
+				n_steps    = n_steps,
+				use_f16    = 1 if m.kv_use_f16 else 0,
+				use_sparse = 1 if use_sparse else 0,
+				scale      = 1.0 / math.sqrt(f32(head_dim)),
+			}
+			at_bufs := [6]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, sel_sl, attn_o_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_attn, at_bufs[:], &ap, size_of(Qsa_Attn_Push), n_heads) do return false
+			cvk.cmd_compute_barrier(cmd)
+
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_output, attn_o_sl, blk_o_sl, 1, 1.0, false) do return false
+			cvk.cmd_compute_barrier(cmd)
+		}
+
+		// Post-Attention HC Combine
+		if !cmd_hc_combine(ctx, cmd, m, blk_o_sl, blk_o_sl, 0.0) do return false
+
+		// Pre-FFN HC Mix -> cur_buf[2048]
+		if !cmd_hc_mix(ctx, qb, cmd, m, lyr.hc_ffn_norm, lyr.hc_ffn_down_inj, lyr.hc_ffn_up) do return false
+
+		// MoE Router logits [256] + Shared Expert Gate [1]
+		if !quant.gpu_gemv(qb, ctx, cmd, lyr.router_w,       cur_sl, rtr_sl, 1, 1.0, false) do return false
+		if !quant.gpu_gemv(qb, ctx, cmd, lyr.shexp_gate_inp, cur_sl, shg_sl, 1, 1.0, false) do return false
+		cvk.cmd_compute_barrier(cmd)
+
+		// Copy cur_buf (8 KB) + router_logits (1 KB) + shexp_gate (4 B) into HOST_CACHED readback_buf in one shot!
+		c_cur := vk.BufferCopy{srcOffset = 0, dstOffset = RB_CUR_OFF, size = vk.DeviceSize(d_model * size_of(f32))}
+		c_rtr := vk.BufferCopy{srcOffset = 0, dstOffset = RB_RTR_OFF, size = vk.DeviceSize(u32(m.hp.expert_count) * size_of(f32))}
+		c_shg := vk.BufferCopy{srcOffset = 0, dstOffset = RB_SHG_OFF, size = size_of(f32)}
+		vk.CmdCopyBuffer(cmd, m.cur_buf.handle, ctx.readback_buf.handle, 1, &c_cur)
+		vk.CmdCopyBuffer(cmd, m.router_logits_buf.handle, ctx.readback_buf.handle, 1, &c_rtr)
+		vk.CmdCopyBuffer(cmd, m.shexp_gate_buf.handle, ctx.readback_buf.handle, 1, &c_shg)
+
+		if !cvk.end_and_submit_compute(ctx) do return false
+
+		// Host reads cur_host, router_host, shexp_gate directly from cached readback memory!
+		rb_base := uintptr(ctx.readback_buf.mapped)
+		mem.copy(raw_data(m.cur_host), rawptr(rb_base + uintptr(RB_CUR_OFF)), int(d_model * size_of(f32)))
+		mem.copy(raw_data(m.router_host), rawptr(rb_base + uintptr(RB_RTR_OFF)), m.hp.expert_count * size_of(f32))
+		shexp_logit := (cast(^f32)(rb_base + uintptr(RB_SHG_OFF)))^
+		shexp_scale := 1.0 / (1.0 + math.exp(-shexp_logit))
+
+		route_top_k(m.router_host, top_k, eids[:top_k], ewts[:top_k])
+
+		shexp_desc := Shared_Expert_GPU {
+			enabled = true,
+			gate    = lyr.shexp_gate,
+			up      = lyr.shexp_up,
+			down    = lyr.shexp_down,
+			scale   = shexp_scale,
+		}
+
+		// Concurrent GPU (shared expert + VRAM cache hits) + 8-thread AVX2 CPU (RAM cache misses)!
+		rebar_miss, has_miss, moe_ok := moe_forward_layer_ext(
+			&m.moe_cache, ctx, qb, pool, u16(l),
+			cur_sl, m.cur_host, blk_o_sl,
+			eids[:top_k], ewts[:top_k], lyr.ram_experts,
+			shexp_desc,
+			add_to_y = false, fuse_rebar_out = true, max_promotions = 2,
+		)
+		if !moe_ok do return false
+
+		prev_ffn_pending = true
+		prev_rebar_miss = rebar_miss
+		prev_has_miss = has_miss
+	}
+
+	// 3. Final layer's FFN hc_combine + output_hc_mix + output.weight (Q6_K) -> logits
+	cvk.reset_descriptor_pool(ctx)
+	cmd, c_ok := cvk.begin_compute(ctx)
+	if !c_ok do return false
+
+	if prev_ffn_pending {
+		extra_sl := prev_rebar_miss if prev_has_miss else blk_o_sl
+		extra_sc: f32 = 1.0 if prev_has_miss else 0.0
+		if !cmd_hc_combine(ctx, cmd, m, blk_o_sl, extra_sl, extra_sc) do return false
+	}
+
+	if compute_logits {
+		if !cmd_hc_mix(ctx, qb, cmd, m, m.out_hc_norm, m.out_hc_down, m.out_hc_up) do return false
+		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, logits_sl, 1, 1.0, false) do return false
+		cvk.cmd_compute_barrier(cmd)
+
+		log_bytes := vk.DeviceSize(m.vocab_size * size_of(f32))
+		cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
+		vk.CmdCopyBuffer(cmd, m.logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
+	}
+
+	if !cvk.end_and_submit_compute(ctx) do return false
+
+	if compute_logits {
+		mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
+	}
+	return true
+}

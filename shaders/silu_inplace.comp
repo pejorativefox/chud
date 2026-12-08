@@ -1,0 +1,16 @@
+#version 460
+// Applies SiLU in-place to the first `n` elements of a buffer (used on hc_lo[0..255]).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DataBuf { float d[]; } D;
+
+layout(push_constant) uniform SiluPush {
+    uint n;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float v = D.d[i];
+    D.d[i] = v / (1.0 + exp(-v));
+}
