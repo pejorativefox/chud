@@ -42,6 +42,7 @@ CLI_Args :: struct {
 	alias:         string,
 	mtp_draft:     int,
 	parity_check:  bool,
+	stats_interval: f64, // seconds; < 0 = default (3 s with --serve, off otherwise)
 }
 
 parse_args :: proc() -> CLI_Args {
@@ -56,6 +57,7 @@ parse_args :: proc() -> CLI_Args {
 		host          = "127.0.0.1",
 		port          = 8095,
 		mtp_draft     = 3,
+		stats_interval = -1,
 	}
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -90,6 +92,8 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.alias = args[i] }
 		case "--mtp":
 			if i + 1 < len(args) { i += 1; a.mtp_draft, _ = strconv.parse_int(args[i]) }
+		case "--stats-interval":
+			if i + 1 < len(args) { i += 1; a.stats_interval, _ = strconv.parse_f64(args[i]) }
 		case "--model":
 			if i + 1 < len(args) { i += 1; a.model_path = args[i] }
 		case "--prompt":
@@ -126,8 +130,8 @@ print_usage :: proc() {
 	fmt.println("  ./chud --test-vk [--vk-validation]")
 	fmt.println("  ./chud --test-quant")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
-	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench]")
-	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8]")
+	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench] [--stats-interval 3]")
+	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8] [--stats-interval 3]")
 }
 
 run_test_vk :: proc(ctx: ^cvk.Context) -> bool {
@@ -433,10 +437,14 @@ run_model_qwen4 :: proc(
 	if !m_ok do return false
 	defer model.qwen4_destroy(ctx, &m)
 
+	stats_s := args.stats_interval
+	if stats_s < 0 do stats_s = 3.0 if args.serve else 0.0
+	m.live.interval = time.Duration(stats_s * f64(time.Second))
+
 	if args.serve {
 		alias := args.alias if len(args.alias) > 0 else "qwen4-35b"
 		st := server.Server_State {
-			cfg         = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = true, mtp_draft = mtp_k if m.mtp_enabled else 0},
+			cfg         = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = true, mtp_draft = mtp_k if m.mtp_enabled else 0, stats_interval_s = stats_s},
 			ctx         = ctx,
 			qb          = qb,
 			tok         = tok,
@@ -484,6 +492,7 @@ run_model_qwen4 :: proc(
 	t_dec := time.now()
 	next_id := model.sample_logits(&sampler, m.logits_host)
 	pos := u32(len(prompt_ids))
+	model.live_stats_begin(&m, .Decode, args.max_tokens)
 
 	for gen_count < args.max_tokens {
 		piece := tokenizer.decode_token(tok, next_id)
@@ -532,6 +541,7 @@ run_model_qwen4 :: proc(
 			pos += 1
 			next_id = model.sample_logits(&sampler, m.logits_host)
 		}
+		model.live_stats_tick(&m, gen_count, int(pos))
 		// Per-step scratch (token pieces, MoE bucketing/group tables) lives in the temp arena; nothing
 		// temp-allocated outlives one step here, so reset it to keep RSS flat during long decodes.
 		free_all(context.temp_allocator)
@@ -558,8 +568,9 @@ run_model_qwen4 :: proc(
 			ms.draft_us / sf, ms.verify_us / sf, ms.rollback_us / sf, ms.catchup_us / sf)
 	}
 	model.qwen4_prof_print(&m)
-	fmt.printf("[moe]  routed=%d | gpu_hits=%d (%.1f%%) | cpu_misses=%d | promotions=%d | evictions=%d | avg_gpu=%.1fms/tok avg_cpu=%.1fms/tok\n",
-		st.total_routed, st.gpu_hits, hit_rate, st.cpu_misses, st.promotions, st.evictions,
+	fmt.printf("[moe]  routed=%d | gpu_hits=%d (%.1f%%) | fetched=%d (%.1f%%) | cpu_misses=%d | promotions=%d | evictions=%d | admit_rej=%d | avg_gpu=%.1fms/tok avg_cpu=%.1fms/tok\n",
+		st.total_routed, st.gpu_hits, hit_rate, st.fetch_hits, 100.0 * f64(st.fetch_hits) / f64(max(st.total_routed, 1)),
+		st.cpu_misses, st.promotions, st.evictions, st.admit_rejects,
 		(st.gpu_time_us / 1000.0) / f64(len(prompt_ids) + dec_toks),
 		(st.cpu_time_us / 1000.0) / f64(len(prompt_ids) + dec_toks))
 	return true

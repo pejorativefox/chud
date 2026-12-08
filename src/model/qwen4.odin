@@ -131,6 +131,7 @@ Qwen4_Model :: struct {
 	mtp_emb_host:           []f32,             // [MTP_PREFILL_CHUNK * 2048]
 	mtp_stats:              MTP_Stats,
 	fwd_prof:               Fwd_Prof,
+	live:                   Live_Stats, // periodic [stats] log (live_stats.odin); interval 0 = off
 
 	// Output Head (VRAM pinned)
 	out_hc_norm:       cvk.Buffer_Slice,
@@ -1409,6 +1410,7 @@ qwen4_prefill :: proc(
 	start_pos: u32 = 0,
 ) -> bool {
 	n := len(prompt_ids)
+	live_stats_begin(m, .Prefill, n)
 	sparse_start := m.idx_top_k + 4 // first pos where (pos+1)/4 > idx_top_k/4
 	sc_cap := len(m.idx_scores_host)
 	i := 0
@@ -1433,6 +1435,7 @@ qwen4_prefill :: proc(
 			return false
 		}
 		i += chunk
+		live_stats_tick(m, i, int(start_pos) + i)
 	}
 	return true
 }

@@ -253,6 +253,17 @@ Quant_Linear_VTable :: struct {
   3. `--mtp 4` (B=5) pays for two gemv4 tiles: add an NB=8 variant if K=4 becomes worthwhile.
   4. Draft 9.3 ms/step and handoff items 3–5 below are still open.
 
+#### Session 4 — leaks, live stats, cache admission
+- Temp-arena leaks fixed (`DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD` per forward/layer, periodic `free_all` in decode loops): prefill RSS 4.76 GB -> 112 MiB.
+- `--stats-interval N` (default 3 s with `--serve`): `src/model/live_stats.odin` prints tok/s, MTP acceptance, `moe hit / fetch / cpu-miss / promo / rej`, CPU% and RSS.
+- `gpu_hits` now counts only experts already resident; experts copied in on demand for the current verify step are `fetch_hits`. The old "hit %" included them, which hid the churn.
+- Cache thrash (pi session: ~1,270 promotions/s with 3,001 slots): `mc.freq` only counted misses and never decayed, B<8 ran two promotion paths, and eviction was pure LRU. Now TinyLFU-style:
+  - every routed expert bumps `freq` (min(cnt,4)), all counts halve every `num_slots*16` bumps;
+  - a full cache only replaces the LRU victim if the candidate is strictly hotter (`moe_admit`);
+  - step-4 post-promotion is skipped when small-B pre-promotion ran.
+  - `CHUD_MOE_ADMIT=0` disables admission.
+- Server A/B (2 turns, ~6k-token code prompts, 2000 gen tokens, temp 0.7): decode 35.2 -> 38.3 tok/s, promotions in decode -85% (2,553 -> 370 per 3 s), prefill 88.8 s -> 80.8 s total. With `--bench` at temp 1.0 it is neutral (34.0 -> 34.7 tok/s).
+
 ### 1. What Is Already Implemented & Verified Working (Uncommitted)
 
 **Modified / New Files:**

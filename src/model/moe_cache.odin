@@ -50,6 +50,8 @@ MoE_Cache_Stats :: struct {
 	cpu_misses:        u64,
 	promotions:        u64,
 	evictions:         u64,
+	fetch_hits:        u64, // routed tokens served by an expert copied to VRAM on demand in the same call (not counted in gpu_hits)
+	admit_rejects:     u64, // promotions skipped because the candidate was not hotter than the LRU victim
 	gpu_time_us:       f64,
 	cpu_time_us:       f64,
 	overlap_wall_us:   f64,
@@ -97,7 +99,11 @@ MoE_Cache :: struct {
 	slab_alloc:        cvk.Slab_Allocator,
 	slots:             []Cache_Slot,
 	lookup:            map[Expert_Key]int,
-	freq:              map[Expert_Key]u8,
+	// TinyLFU-style admission: decayed use counts for every routed expert (hits and misses).
+	// When the cache is full a miss may only evict the LRU victim if it is strictly hotter.
+	freq:              map[Expert_Key]u16,
+	freq_events:       int,
+	freq_window:       int,  // halve all counts after this many bumps (0 = admission disabled)
 	lru_head:          int,
 	lru_tail:          int,
 	free_cursor:       int,
@@ -185,7 +191,12 @@ moe_cache_init :: proc(
 	mc.slab_alloc = cvk.slab_init(slab_pool, slab_sz)
 	mc.slots = make([]Cache_Slot, num_slots)
 	mc.lookup = make(map[Expert_Key]int, num_slots * 2)
-	mc.freq = make(map[Expert_Key]u8, num_slots * 4)
+	mc.freq = make(map[Expert_Key]u16, num_slots * 4)
+	mc.freq_window = num_slots * 16
+	if env, found := os.lookup_env("CHUD_MOE_ADMIT", context.temp_allocator); found && env == "0" {
+		mc.freq_window = 0
+		fmt.println("[moe] LFU admission disabled (CHUD_MOE_ADMIT=0)")
+	}
 	mc.lru_head = -1
 	mc.lru_tail = -1
 
@@ -288,8 +299,36 @@ lru_touch :: proc(mc: ^MoE_Cache, idx: int) {
 }
 
 @(private)
+// Records n uses of key (n is clamped so a large prefill batch cannot swamp the history) and
+// ages every count by half once freq_window uses have accumulated.
+moe_freq_bump :: proc(mc: ^MoE_Cache, key: Expert_Key, n: int) -> u16 {
+	inc := u16(clamp(n, 1, 4))
+	c := mc.freq[key]
+	c = c + inc if c <= 0xFFFF - inc else 0xFFFF
+	mc.freq[key] = c
+	mc.freq_events += int(inc)
+	if mc.freq_window > 0 && mc.freq_events >= mc.freq_window {
+		mc.freq_events = 0
+		for _, &v in mc.freq {
+			v >>= 1
+		}
+		c = mc.freq[key]
+	}
+	return c
+}
+
+// Whether key may take victim_slot's place. Free slots always admit.
+moe_admit :: proc(mc: ^MoE_Cache, key: Expert_Key, victim_slot: int) -> bool {
+	if mc.freq_window == 0 || victim_slot < 0 do return true
+	if !mc.slots[victim_slot].valid do return true
+	if mc.freq[key] > mc.freq[mc.slots[victim_slot].key] do return true
+	mc.stats.admit_rejects += 1
+	return false
+}
+
 promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key, desc: Expert_RAM_Desc, non_blocking := true) -> (promoted: bool, ok: bool) {
 	if _, exists := mc.lookup[key]; exists do return false, true
+	if mc.free_cursor >= mc.num_slots && !moe_admit(mc, key, mc.lru_tail) do return false, true
 	if non_blocking && ctx.timeline_val > 0 && !cvk.is_timeline_complete(ctx, ctx.timeline_val) {
 		return false, true
 	}
@@ -438,6 +477,7 @@ moe_forward_layer_ext :: proc(
 		w := expert_weights[i]
 		key := Expert_Key{layer_idx = layer_idx, expert_id = eid}
 		mc.stats.total_routed += 1
+		moe_freq_bump(mc, key, 1)
 		if slot_idx, found := mc.lookup[key]; found && mc.slots[slot_idx].valid {
 			lru_touch(mc, slot_idx)
 			hits[n_hits] = Hit_Item{slot_idx = slot_idx, weight = w}
@@ -571,19 +611,14 @@ moe_forward_layer_ext :: proc(
 	for m_i in 0 ..< n_misses {
 		eid := misses[m_i].expert_id
 		key := Expert_Key{layer_idx = layer_idx, expert_id = eid}
-		cnt := mc.freq[key]
-		if cnt < 255 {
-			cnt += 1
-			mc.freq[key] = cnt
-		}
-		if cnt >= mc.promote_threshold && promoted < max_promotions {
-			did_promo, p_ok := promote_expert_async(mc, ctx, key, ram_experts[eid], non_blocking = true)
-			if !p_ok do return rebar_partial, has_cpu_miss, false
-			if did_promo {
-				promoted += 1
-			} else {
-				break // Transfer Queue busy; skip blocking and promote next layer!
-			}
+		if mc.freq[key] < u16(mc.promote_threshold) || promoted >= max_promotions do continue
+		if mc.free_cursor >= mc.num_slots && !moe_admit(mc, key, mc.lru_tail) do continue
+		did_promo, p_ok := promote_expert_async(mc, ctx, key, ram_experts[eid], non_blocking = true)
+		if !p_ok do return rebar_partial, has_cpu_miss, false
+		if did_promo {
+			promoted += 1
+		} else {
+			break // Transfer Queue busy; skip blocking and promote next layer!
 		}
 	}
 
@@ -918,6 +953,7 @@ moe_forward_prefill :: proc(
 
 	Miss_Cand :: struct { expert_id: u16, cnt: int }
 	miss_cands := make([dynamic]Miss_Cand, 0, n_exp, context.temp_allocator)
+	is_promoted := make([]bool, n_exp, context.temp_allocator)
 	active_hit_slot := make([]bool, mc.num_slots, context.temp_allocator)
 
 	max_wait_tl: u64 = 0
@@ -926,6 +962,7 @@ moe_forward_prefill :: proc(
 		if cnt == 0 do continue
 		key := Expert_Key{layer_idx = layer_idx, expert_id = u16(e)}
 		mc.stats.total_routed += u64(cnt)
+		moe_freq_bump(mc, key, cnt)
 		if slot_idx, found := mc.lookup[key]; found && mc.slots[slot_idx].valid {
 			lru_touch(mc, slot_idx)
 			active_hit_slot[slot_idx] = true
@@ -995,6 +1032,7 @@ moe_forward_prefill :: proc(
 					evict_cur = mc.slots[evict_cur].lru_prev
 				}
 				if evict_cur == -1 do break
+				if !moe_admit(mc, Expert_Key{layer_idx = layer_idx, expert_id = cand.expert_id}, evict_cur) do continue
 				slot_idx = evict_cur
 				evict_cur = mc.slots[slot_idx].lru_prev
 				old_key := mc.slots[slot_idx].key
@@ -1046,6 +1084,7 @@ moe_forward_prefill :: proc(
 			}
 
 			for it in promo_items {
+				is_promoted[it.expert_id] = true
 				key := Expert_Key{layer_idx = layer_idx, expert_id = it.expert_id}
 				desc := ram_experts[it.expert_id]
 				s := &mc.slots[it.slot_idx]
@@ -1065,7 +1104,7 @@ moe_forward_prefill :: proc(
 				}
 				lru_push_front(mc, it.slot_idx)
 				mc.stats.promotions += 1
-				mc.stats.gpu_hits += u64(it.cnt)
+				mc.stats.fetch_hits += u64(it.cnt)
 
 				e := int(it.expert_id)
 				b_slice := buckets[offsets[e] : offsets[e] + it.cnt]
@@ -1080,49 +1119,22 @@ moe_forward_prefill :: proc(
 					tok_map_cnt[a.tok] = c_t + 1
 				}
 			}
-
-			// Remaining unpromoted candidates go to CPU misses
-			for cand in miss_cands[len(promo_items):] {
-				e := int(cand.expert_id)
-				b_slice := buckets[offsets[e] : offsets[e] + cand.cnt]
-				mc.stats.cpu_misses += u64(cand.cnt)
-				off := len(miss_assigns)
-				append(&miss_groups, Prefill_Miss_Group{expert_id = cand.expert_id, off = off, cnt = cand.cnt})
-				for a in b_slice {
-					src_x := x_cpu[int(a.tok) * d_model : (int(a.tok) + 1) * d_model]
-					dst_x := mc.miss_x_host[len(miss_assigns) * d_model : (len(miss_assigns) + 1) * d_model]
-					copy(dst_x, src_x)
-					append(&miss_assigns, a)
-				}
-			}
-		} else {
-			for cand in miss_cands {
-				e := int(cand.expert_id)
-				b_slice := buckets[offsets[e] : offsets[e] + cand.cnt]
-				mc.stats.cpu_misses += u64(cand.cnt)
-				off := len(miss_assigns)
-				append(&miss_groups, Prefill_Miss_Group{expert_id = cand.expert_id, off = off, cnt = cand.cnt})
-				for a in b_slice {
-					src_x := x_cpu[int(a.tok) * d_model : (int(a.tok) + 1) * d_model]
-					dst_x := mc.miss_x_host[len(miss_assigns) * d_model : (len(miss_assigns) + 1) * d_model]
-					copy(dst_x, src_x)
-					append(&miss_assigns, a)
-				}
-			}
 		}
-	} else {
-		for cand in miss_cands {
-			e := int(cand.expert_id)
-			b_slice := buckets[offsets[e] : offsets[e] + cand.cnt]
-			mc.stats.cpu_misses += u64(cand.cnt)
-			off := len(miss_assigns)
-			append(&miss_groups, Prefill_Miss_Group{expert_id = cand.expert_id, off = off, cnt = cand.cnt})
-			for a in b_slice {
-				src_x := x_cpu[int(a.tok) * d_model : (int(a.tok) + 1) * d_model]
-				dst_x := mc.miss_x_host[len(miss_assigns) * d_model : (len(miss_assigns) + 1) * d_model]
-				copy(dst_x, src_x)
-				append(&miss_assigns, a)
-			}
+	}
+
+	// Every candidate that was not pre-promoted runs on the CPU.
+	for cand in miss_cands {
+		if is_promoted[cand.expert_id] do continue
+		e := int(cand.expert_id)
+		b_slice := buckets[offsets[e] : offsets[e] + cand.cnt]
+		mc.stats.cpu_misses += u64(cand.cnt)
+		off := len(miss_assigns)
+		append(&miss_groups, Prefill_Miss_Group{expert_id = cand.expert_id, off = off, cnt = cand.cnt})
+		for a in b_slice {
+			src_x := x_cpu[int(a.tok) * d_model : (int(a.tok) + 1) * d_model]
+			dst_x := mc.miss_x_host[len(miss_assigns) * d_model : (len(miss_assigns) + 1) * d_model]
+			copy(dst_x, src_x)
+			append(&miss_assigns, a)
 		}
 	}
 
@@ -1302,18 +1314,16 @@ moe_forward_prefill :: proc(
 	}
 
 	// 4. For small microbatches (< 8), update frequency and promote up to 2 frequent misses non-blocking
-	if batch_b < 8 {
+	// (Skipped when small-B pre-promotion already ran this call, so a layer never promotes twice.)
+	if batch_b < 8 && !small_promo {
 		promoted := 0
 		for grp in miss_groups {
+			if promoted >= 2 do break
 			key := Expert_Key{layer_idx = layer_idx, expert_id = grp.expert_id}
-			fc := mc.freq[key]
-			fc = fc + u8(min(grp.cnt, 255 - int(fc)))
-			mc.freq[key] = fc
-			if fc >= mc.promote_threshold && promoted < 2 {
-				did_p, p_ok := promote_expert_async(mc, ctx, key, ram_experts[grp.expert_id], non_blocking = true)
-				if !p_ok do return rebar_partial, has_cpu_miss, false
-				if did_p { promoted += 1 } else { break }
-			}
+			if mc.freq[key] < u16(mc.promote_threshold) do continue
+			did_p, p_ok := promote_expert_async(mc, ctx, key, ram_experts[grp.expert_id], non_blocking = true)
+			if !p_ok do return rebar_partial, has_cpu_miss, false
+			if did_p { promoted += 1 } else if mc.free_cursor < mc.num_slots { break }
 		}
 	}
 

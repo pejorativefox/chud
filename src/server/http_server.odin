@@ -27,6 +27,7 @@ Server_Config :: struct {
 	model_alias: string,
 	is_qwen4:    bool,
 	mtp_draft:   int,
+	stats_interval_s: f64, // periodic [stats] log interval during turns (0 = off)
 }
 
 Server_State :: struct {
@@ -434,6 +435,9 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	t_dec := time.now()
 	logits := st.q4.logits_host if st.cfg.is_qwen4 else st.q35.logits_host
 	pos := u32(len(prompt_ids))
+	if st.cfg.is_qwen4 {
+		model.live_stats_begin(st.q4, .Decode, req.max_tokens)
+	}
 	gen_count := 0
 	last_temp_free := 0
 	max_gen := min(req.max_tokens, max_ctx - int(pos))
@@ -596,6 +600,10 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			}
 			pos += 1
 			next_id = model.sample_logits(&sampler, logits)
+		}
+
+		if st.cfg.is_qwen4 {
+			model.live_stats_tick(st.q4, gen_count, int(pos))
 		}
 
 		// Periodically reset temp allocator during long generations so memory stays flat.
