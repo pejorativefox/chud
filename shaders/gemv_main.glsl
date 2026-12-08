@@ -32,8 +32,11 @@ void main() {
 #if defined(MOE_GU)
     // Workgroup-uniform exit only (barrier below); rows (d_ff) is even.
     if (gl_WorkGroupID.x * 2u >= pc.rows || b0 >= cnt) return;
+    uint safe_row = min(row, pc.rows - 1u);
 #else
-    if (row >= pc.rows || b0 >= cnt) return;
+    if (gl_WorkGroupID.x * 4u >= pc.rows || b0 >= cnt) return;
+    bool valid_row = (row < pc.rows);
+    uint safe_row  = min(row, pc.rows - 1u);
 #endif
     uint nt = min(uint(GEMV_NB), cnt - b0);
 
@@ -44,14 +47,14 @@ void main() {
         acc[t] = 0.0;
     }
 #if defined(MOE_GU)
-    row_dot(is_up ? w1_off : w0_off, row, lane, xo, acc);
+    row_dot(is_up ? w1_off : w0_off, safe_row, lane, xo, acc);
     float red[GEMV_NB];
     for (uint t = 0u; t < uint(GEMV_NB); ++t) red[t] = subgroupAdd(acc[t]);
     if (is_up && lane == 0u) {
         for (uint t = 0u; t < uint(GEMV_NB); ++t) s_up[sg & 1u][t] = red[t];
     }
     barrier();
-    if (!is_up && lane == 0u) {
+    if (!is_up && lane == 0u && row < pc.rows) {
         for (uint t = 0u; t < uint(GEMV_NB); ++t) {
             if (t < nt) {
                 float gv = red[t];
@@ -61,11 +64,13 @@ void main() {
         }
     }
 #else
-    row_dot(w0_off, row, lane, xo, acc);
-    for (uint t = 0u; t < uint(GEMV_NB); ++t) {
-        if (t < nt) {
-            float sum = subgroupAdd(acc[t]);
-            if (lane == 0u) Y.y[(tok_off + b0 + t) * pc.rows + row] = sum;
+    row_dot(w0_off, safe_row, lane, xo, acc);
+    if (valid_row) {
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            if (t < nt) {
+                float sum = subgroupAdd(acc[t]);
+                if (lane == 0u) Y.y[(tok_off + b0 + t) * pc.rows + row] = sum;
+            }
         }
     }
 #endif
@@ -74,7 +79,7 @@ void main() {
 #else
 void main() {
     GEMV_PROLOGUE
-    row_dot(0u, row, lane, xo, acc);
+    row_dot(0u, safe_row, lane, xo, acc);
     GEMV_EPILOGUE
 }
 #endif

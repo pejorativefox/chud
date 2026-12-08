@@ -1,13 +1,21 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
+
+layout(set = 0, binding = 0) readonly buffer WeightVec4 { vec4 v[]; } W4;
+layout(set = 0, binding = 1) readonly buffer InputVec4  { vec4 v[]; } X4;
 
 // Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
-    uint row_off = w_base + row * pc.cols * 4u;
-    for (uint c = lane; c < pc.cols; c += 32u) {
-        float w = uintBitsToFloat(rd_u32(row_off + c * 4u));
-        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[t] += w * X.x[xo[t] + c];
+    uint cols4 = pc.cols >> 2u;
+    uint row4  = (w_base >> 4u) + row * cols4;
+    for (uint c = lane; c < cols4; c += 32u) {
+        vec4 w = W4.v[row4 + c];
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            acc[t] += dot(w, X4.v[(xo[t] >> 2u) + c]);
+        }
     }
 }
 

@@ -158,8 +158,8 @@ void main() {
             OUT.d[idx] = (acc[k] * inv_l) * sig_g;
         }
     } else {
-        // Store partial [m_max, l_sum, acc[0..255]] for (qh, sp_id)
-        uint p_base = (qh * pc.n_splits + sp_id) * 258u;
+        // Store partial [m_max, l_sum, acc[0..255]] for (b, qh, sp_id)
+        uint p_base = ((b * pc.n_heads + qh) * pc.n_splits + sp_id) * 258u;
         if (lane == 0u) {
             PARTIAL.d[p_base + 0u] = m_max;
             PARTIAL.d[p_base + 1u] = l_sum;

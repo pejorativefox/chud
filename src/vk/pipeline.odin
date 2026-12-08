@@ -228,11 +228,28 @@ begin_compute :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
 	return ctx.compute_cmd, true
 }
 
-submit_compute_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool {
-	if !vk_check(vk.ResetFences(ctx.device, 1, &ctx.compute_fence), "ResetFences(compute)") {
+begin_compute2 :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
+	if !vk_check(vk.ResetCommandBuffer(ctx.compute_cmd2, {}), "ResetCommandBuffer(compute2)") {
+		return nil, false
+	}
+	begin := vk.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+		flags = {.ONE_TIME_SUBMIT},
+	}
+	if !vk_check(vk.BeginCommandBuffer(ctx.compute_cmd2, &begin), "BeginCommandBuffer(compute2)") {
+		return nil, false
+	}
+	return ctx.compute_cmd2, true
+}
+
+@(private)
+submit_cmd_with_fence :: proc(ctx: ^Context, cmd: vk.CommandBuffer, fence: vk.Fence, wait_timeline_val: u64 = 0) -> bool {
+	f := fence
+	c := cmd
+	if !vk_check(vk.ResetFences(ctx.device, 1, &f), "ResetFences(compute)") {
 		return false
 	}
-	if wait_timeline_val > 0 {
+	if wait_timeline_val > 0 && !is_timeline_complete(ctx, wait_timeline_val) {
 		wait_val := wait_timeline_val
 		wait_stage: vk.PipelineStageFlags = {.COMPUTE_SHADER}
 		tl_info := vk.TimelineSemaphoreSubmitInfo {
@@ -247,20 +264,33 @@ submit_compute_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool 
 			pWaitSemaphores      = &ctx.timeline_sem,
 			pWaitDstStageMask    = &wait_stage,
 			commandBufferCount   = 1,
-			pCommandBuffers      = &ctx.compute_cmd,
+			pCommandBuffers      = &c,
 		}
-		return vk_check(vk.QueueSubmit(ctx.compute_queue, 1, &submit, ctx.compute_fence), "QueueSubmit(compute+wait)")
+		return vk_check(vk.QueueSubmit(ctx.compute_queue, 1, &submit, f), "QueueSubmit(compute+wait)")
 	}
 	submit := vk.SubmitInfo {
 		sType              = .SUBMIT_INFO,
 		commandBufferCount = 1,
-		pCommandBuffers    = &ctx.compute_cmd,
+		pCommandBuffers    = &c,
 	}
-	return vk_check(vk.QueueSubmit(ctx.compute_queue, 1, &submit, ctx.compute_fence), "QueueSubmit(compute)")
+	return vk_check(vk.QueueSubmit(ctx.compute_queue, 1, &submit, f), "QueueSubmit(compute)")
+}
+
+submit_compute_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool {
+	return submit_cmd_with_fence(ctx, ctx.compute_cmd, ctx.compute_fence, wait_timeline_val)
+}
+
+submit_compute2_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool {
+	return submit_cmd_with_fence(ctx, ctx.compute_cmd2, ctx.compute_fence2, wait_timeline_val)
 }
 
 wait_compute :: proc(ctx: ^Context) -> bool {
 	return vk_check(vk.WaitForFences(ctx.device, 1, &ctx.compute_fence, true, max(u64)), "WaitForFences(compute)")
+}
+
+wait_compute_both :: proc(ctx: ^Context) -> bool {
+	fences := [2]vk.Fence{ctx.compute_fence, ctx.compute_fence2}
+	return vk_check(vk.WaitForFences(ctx.device, 2, &fences[0], true, max(u64)), "WaitForFences(compute+2)")
 }
 
 submit_and_wait_compute :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool {

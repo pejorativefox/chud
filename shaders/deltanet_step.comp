@@ -3,8 +3,7 @@
 
 // Fused Gated DeltaNet recurrent step + Gated RMSNorm for `batch_size` tokens in ONE dispatch!
 // 1 workgroup per V-head (32 WGs x 128x4 = 512 threads). Each thread holds 32 state elements
-// of S_h[128,128] purely in VGPRs across the entire batch: 1 VRAM load + 1 VRAM store total
-// instead of 3*batch_size global memory passes!
+// of S_h[128,128] purely in VGPRs across the entire batch: 1 VRAM load + 1 VRAM store total!
 layout(local_size_x = 128, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QkvBuf    { float d[]; } QKV;
@@ -37,23 +36,11 @@ shared float q_sh[128];
 shared float k_sh[128];
 shared float v_sh[128];
 shared float vp_sh[4][128];
-shared float sg_tmp[4];
-shared float sh_red;
+shared float sg_q[4];
+shared float sg_k[4];
+shared float sg_o[4];
 shared float sh_g;
 shared float sh_beta;
-
-float reduce128_p0(float v, uint j, uint p) {
-    float s = subgroupAdd(v);
-    if (p == 0u && gl_SubgroupInvocationID == 0u) {
-        sg_tmp[gl_SubgroupID] = s;
-    }
-    barrier();
-    if (p == 0u && j == 0u) {
-        sh_red = sg_tmp[0] + sg_tmp[1] + sg_tmp[2] + sg_tmp[3];
-    }
-    barrier();
-    return sh_red;
-}
 
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -80,7 +67,7 @@ void main() {
         s_reg[r] = STATE.s[state_base + (i_base + r) * 128u + j];
     }
 
-    // 2. Process all `batch_size` tokens purely in registers + LDS!
+    // 2. Process all `batch_size` tokens purely in registers + LDS (5 barriers/token instead of 10!)
     for (uint b = 0u; b < pc.batch_size; ++b) {
         float qv = 0.0;
         float kv = 0.0;
@@ -97,29 +84,35 @@ void main() {
             }
         }
 
-        float q_norm2 = reduce128_p0(qv * qv, j, p);
-        float k_norm2 = reduce128_p0(kv * kv, j, p);
+        float q_sg = subgroupAdd(qv * qv);
+        float k_sg = subgroupAdd(kv * kv);
+        if (p == 0u && gl_SubgroupInvocationID == 0u) {
+            sg_q[gl_SubgroupID] = q_sg;
+            sg_k[gl_SubgroupID] = k_sg;
+        }
+        barrier(); // B1: sg_q, sg_k, v_sh, sh_g, sh_beta ready
+
         if (p == 0u) {
+            float q_norm2 = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
+            float k_norm2 = sg_k[0] + sg_k[1] + sg_k[2] + sg_k[3];
             q_sh[j] = qv * inversesqrt(q_norm2 + pc.eps) * inv_sqrt_d;
             k_sh[j] = kv * inversesqrt(k_norm2 + pc.eps);
         }
-        barrier();
+        barrier(); // B2: q_sh, k_sh ready
 
         float g_h = sh_g;
         float beta_h = sh_beta;
 
-        // Partial v_pred over this thread's 32 rows (pure VGPRs!)
         float vp_part = 0.0;
         for (uint r = 0u; r < 32u; ++r) {
             vp_part += s_reg[r] * k_sh[i_base + r];
         }
         vp_sh[p][j] = vp_part;
-        barrier();
+        barrier(); // B3: vp_sh ready
 
         float v_pred = (vp_sh[0][j] + vp_sh[1][j] + vp_sh[2][j] + vp_sh[3][j]) * g_h;
         float delta_j = beta_h * (v_sh[j] - v_pred);
 
-        // Update s_reg in-place and accumulate partial output o_part (pure VGPRs!)
         float o_part = 0.0;
         for (uint r = 0u; r < 32u; ++r) {
             float s_new = s_reg[r] * g_h + k_sh[i_base + r] * delta_j;
@@ -127,24 +120,29 @@ void main() {
             o_part += s_new * q_sh[i_base + r];
         }
         vp_sh[p][j] = o_part;
-        barrier();
-
-        float o_j = (p == 0u) ? (vp_sh[0][j] + vp_sh[1][j] + vp_sh[2][j] + vp_sh[3][j]) : 0.0;
-        float o_sq = reduce128_p0(o_j * o_j, j, p);
-        if (p == 0u) {
-            float inv_rms = inversesqrt(o_sq / float(pc.d_head) + pc.eps);
-            float zv = Z.z[b * pc.z_stride + pc.z_offset + h * pc.d_head + j];
-            float sig_z = 1.0 / (1.0 + exp(-zv));
-            float gate_z = (pc.gate_is_sigmoid != 0u) ? sig_z : (zv * sig_z);
-            OUT.o[b * v_len + h * pc.d_head + j] = (o_j * inv_rms * nw_j) * gate_z;
-        }
         if (pc.save_ckpts != 0u && b + 1u < pc.batch_size) {
             uint ck_base = b * pc.n_v_heads * 128u * 128u + state_base;
             for (uint r = 0u; r < 32u; ++r) {
                 CKPT.c[ck_base + (i_base + r) * 128u + j] = s_reg[r];
             }
         }
-        barrier();
+        barrier(); // B4: o_part in vp_sh ready (and all reads of q_sh/k_sh/v_sh complete)
+
+        float o_j = (p == 0u) ? (vp_sh[0][j] + vp_sh[1][j] + vp_sh[2][j] + vp_sh[3][j]) : 0.0;
+        float o_sg = subgroupAdd(o_j * o_j);
+        if (p == 0u && gl_SubgroupInvocationID == 0u) {
+            sg_o[gl_SubgroupID] = o_sg;
+        }
+        barrier(); // B5: sg_o ready (also guards next token's writes to v_sh/sg_q/sg_k)
+
+        if (p == 0u) {
+            float o_sq = sg_o[0] + sg_o[1] + sg_o[2] + sg_o[3];
+            float inv_rms = inversesqrt(o_sq / float(pc.d_head) + pc.eps);
+            float zv = Z.z[b * pc.z_stride + pc.z_offset + h * pc.d_head + j];
+            float sig_z = 1.0 / (1.0 + exp(-zv));
+            float gate_z = (pc.gate_is_sigmoid != 0u) ? sig_z : (zv * sig_z);
+            OUT.o[b * v_len + h * pc.d_head + j] = (o_j * inv_rms * nw_j) * gate_z;
+        }
     }
 
     // 3. Store updated S_h[128,128] back to VRAM ONCE at end of batch!

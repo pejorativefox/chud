@@ -34,8 +34,10 @@ Context :: struct {
 	compute_cmd_pool:       vk.CommandPool,
 	transfer_cmd_pool:      vk.CommandPool,
 	compute_cmd:            vk.CommandBuffer,
+	compute_cmd2:           vk.CommandBuffer,
 	transfer_cmd:           vk.CommandBuffer,
 	compute_fence:          vk.Fence,
+	compute_fence2:         vk.Fence,
 	transfer_fence:         vk.Fence,
 
 	// Timeline semaphore for async Transfer -> Compute handoffs
@@ -484,6 +486,9 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.compute_cmd), "AllocateCommandBuffers(compute)") {
 		return ctx, false
 	}
+	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.compute_cmd2), "AllocateCommandBuffers(compute2)") {
+		return ctx, false
+	}
 	cb_ai.commandPool = ctx.transfer_cmd_pool
 	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.transfer_cmd), "AllocateCommandBuffers(transfer)") {
 		return ctx, false
@@ -491,6 +496,9 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 
 	fence_ci := vk.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
 	if !vk_check(vk.CreateFence(ctx.device, &fence_ci, nil, &ctx.compute_fence), "CreateFence(compute)") {
+		return ctx, false
+	}
+	if !vk_check(vk.CreateFence(ctx.device, &fence_ci, nil, &ctx.compute_fence2), "CreateFence(compute2)") {
 		return ctx, false
 	}
 	if !vk_check(vk.CreateFence(ctx.device, &fence_ci, nil, &ctx.transfer_fence), "CreateFence(transfer)") {
@@ -553,6 +561,7 @@ destroy_context :: proc(ctx: ^Context) {
 		if ctx.ts_pool != 0 do vk.DestroyQueryPool(ctx.device, ctx.ts_pool, nil)
 		if ctx.timeline_sem != 0 do vk.DestroySemaphore(ctx.device, ctx.timeline_sem, nil)
 		if ctx.compute_fence != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence, nil)
+		if ctx.compute_fence2 != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence2, nil)
 		if ctx.transfer_fence != 0 do vk.DestroyFence(ctx.device, ctx.transfer_fence, nil)
 		if ctx.compute_cmd_pool != 0 do vk.DestroyCommandPool(ctx.device, ctx.compute_cmd_pool, nil)
 		if ctx.transfer_cmd_pool != 0 do vk.DestroyCommandPool(ctx.device, ctx.transfer_cmd_pool, nil)

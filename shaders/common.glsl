@@ -18,8 +18,12 @@ layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 #endif
 
+#ifndef WEIGHT_BUF_CUSTOM
 layout(set = 0, binding = 0) readonly buffer WeightBytes { uint8_t b[]; } W;
+#endif
+#ifndef INPUT_BUF_CUSTOM
 layout(set = 0, binding = 1) readonly buffer InputVec    { float x[]; } X;
+#endif
 layout(set = 0, binding = 2) buffer OutputVec            { float y[]; } Y;
 #ifdef USE_IQ_LUTS
 #if defined(MOE_GU) || defined(MOE_DN)
@@ -37,6 +41,7 @@ layout(push_constant) uniform GemvPush {
     float scale;
 } pc;
 
+#ifndef WEIGHT_BUF_CUSTOM
 uint rd_u16(uint off) {
     return uint(W.b[off]) | (uint(W.b[off + 1u]) << 8u);
 }
@@ -73,6 +78,7 @@ void get_scale_min_k4(uint j, uint sc_off, out float sc_out, out float m_out) {
     sc_out = float(sc);
     m_out  = float(m);
 }
+#endif
 
 void store_gemv_result(uint row, uint batch, uint lane, float acc) {
     float sum = subgroupAdd(acc) * pc.scale;
@@ -100,7 +106,9 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
     uint lane = gl_LocalInvocationID.x;                                            \
     uint row  = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;                    \
     uint b0   = gl_WorkGroupID.z * uint(GEMV_NB);                                  \
-    if (row >= pc.rows || b0 >= pc.batch_size) return;                            \
+    if (gl_WorkGroupID.x * 4u >= pc.rows || b0 >= pc.batch_size) return;           \
+    bool valid_row = (row < pc.rows);                                              \
+    uint safe_row  = min(row, pc.rows - 1u);                                       \
     uint nt = min(uint(GEMV_NB), pc.batch_size - b0);                              \
     uint xo[GEMV_NB];                                                              \
     float acc[GEMV_NB];                                                            \
@@ -110,8 +118,10 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
     }
 
 #define GEMV_EPILOGUE                                                              \
-    for (uint t = 0u; t < uint(GEMV_NB); ++t) {                                    \
-        if (t < nt) store_gemv_result(row, b0 + t, lane, acc[t]);                  \
+    if (valid_row) {                                                               \
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {                                \
+            if (t < nt) store_gemv_result(row, b0 + t, lane, acc[t]);              \
+        }                                                                          \
     }
 
 #ifdef GEMM_LDS_TILED

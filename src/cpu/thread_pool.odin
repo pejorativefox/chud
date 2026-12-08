@@ -6,27 +6,23 @@ import "core:thread"
 Parallel_Fn :: #type proc(ctx: rawptr, start, end: int)
 
 Thread_Pool :: struct {
-	num_threads: int,
-	workers:     []^thread.Thread,
-	mutex:       sync.Mutex,
-	cv_work:     sync.Cond,
-	cv_done:     sync.Cond,
+	num_threads:  int,
+	workers:      []^thread.Thread,
+	mutex:        sync.Mutex,
+	cv_work:      sync.Cond,
+	cv_done:      sync.Cond,
 
-	// Current batch state (protected by atomic generation + mutex for sleep/wake)
-	job_fn:      Parallel_Fn,
-	job_ctx:     rawptr,
-	total_items: int,
-	chunk_size:  int,
-	next_item:   int, // atomic
-	active_left: int, // atomic
-	generation:  u64, // atomic
-	shutdown:    bool,
-}
-
-@(private)
-Worker_Arg :: struct {
-	pool: ^Thread_Pool,
-	id:   int,
+	// Current batch state (lock-free fast path during active decode; mutex+cond fallback when idle)
+	job_fn:       Parallel_Fn,
+	job_ctx:      rawptr,
+	total_items:  int,
+	chunk_size:   int,
+	next_item:    int, // atomic
+	active_left:  int, // atomic
+	sleepers:     int, // atomic: workers currently sleeping or entering sleep under mutex
+	main_waiting: int, // atomic: main thread sleeping in cv_done
+	generation:   u64, // atomic
+	shutdown:     bool,
 }
 
 @(private)
@@ -49,9 +45,10 @@ worker_main :: proc(t: ^thread.Thread) {
 	my_gen: u64 = 0
 
 	for {
-		// Brief spin-wait for low-latency MoE token decode wakeups
+		// Spin-wait ~1-2 ms so workers stay hot across consecutive layers with zero futex latency,
+		// then park cleanly on cv_work when idle between requests.
 		spun := false
-		for _ in 0 ..< 2048 {
+		for _ in 0 ..< 65536 {
 			if sync.atomic_load(&p.generation) != my_gen {
 				spun = true
 				break
@@ -60,9 +57,11 @@ worker_main :: proc(t: ^thread.Thread) {
 		}
 		if !spun {
 			sync.mutex_lock(&p.mutex)
+			sync.atomic_add(&p.sleepers, 1)
 			for sync.atomic_load(&p.generation) == my_gen && !p.shutdown {
 				sync.cond_wait(&p.cv_work, &p.mutex)
 			}
+			sync.atomic_sub(&p.sleepers, 1)
 			shut := p.shutdown
 			sync.mutex_unlock(&p.mutex)
 			if shut do return
@@ -73,9 +72,11 @@ worker_main :: proc(t: ^thread.Thread) {
 		run_work_loop(p)
 
 		if sync.atomic_sub(&p.active_left, 1) == 1 {
-			sync.mutex_lock(&p.mutex)
-			sync.cond_signal(&p.cv_done)
-			sync.mutex_unlock(&p.mutex)
+			if sync.atomic_load(&p.main_waiting) != 0 {
+				sync.mutex_lock(&p.mutex)
+				sync.cond_signal(&p.cv_done)
+				sync.mutex_unlock(&p.mutex)
+			}
 		}
 	}
 }
@@ -129,25 +130,29 @@ parallel_for :: proc(p: ^Thread_Pool, n_items: int, ctx: rawptr, fn: Parallel_Fn
 	sync.atomic_store(&p.next_item, 0)
 	sync.atomic_store(&p.active_left, p.num_threads - 1)
 
-	// Publish new generation and wake sleeping workers
-	sync.mutex_lock(&p.mutex)
+	// Publish new generation; only take mutex/futex if at least one worker parked.
 	sync.atomic_add(&p.generation, 1)
-	sync.cond_broadcast(&p.cv_work)
-	sync.mutex_unlock(&p.mutex)
+	if sync.atomic_load(&p.sleepers) > 0 {
+		sync.mutex_lock(&p.mutex)
+		sync.cond_broadcast(&p.cv_work)
+		sync.mutex_unlock(&p.mutex)
+	}
 
 	// Main thread participates immediately
 	run_work_loop(p)
 
-	// Wait for workers to finish
+	// Spin briefly for workers to finish before parking on cv_done
 	for sync.atomic_load(&p.active_left) > 0 {
-		for _ in 0 ..< 1024 {
+		for _ in 0 ..< 4096 {
 			if sync.atomic_load(&p.active_left) == 0 do return
 			sync.cpu_relax()
 		}
 		sync.mutex_lock(&p.mutex)
+		sync.atomic_store(&p.main_waiting, 1)
 		for sync.atomic_load(&p.active_left) > 0 {
 			sync.cond_wait(&p.cv_done, &p.mutex)
 		}
+		sync.atomic_store(&p.main_waiting, 0)
 		sync.mutex_unlock(&p.mutex)
 	}
 }

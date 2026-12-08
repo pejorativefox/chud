@@ -1,35 +1,37 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
 // Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
+// 8 lanes per Q8_0 block (each lane handles 4 int8 weights + vec4 X) -> 4 blocks (128 elems) per iteration.
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
     uint nb = pc.cols >> 5u; // / 32
-    uint row_off = w_base + row * nb * 34u;
+    uint row16 = (w_base >> 1u) + row * nb * 17u;
 
-    uint b = 0u;
-    for (; b + 3u < nb; b += 4u) {
-        uint blk0 = row_off + (b + 0u) * 34u;
-        uint blk1 = row_off + (b + 1u) * 34u;
-        uint blk2 = row_off + (b + 2u) * 34u;
-        uint blk3 = row_off + (b + 3u) * 34u;
+    uint blk_i = lane >> 3u; // 0..3
+    uint l4    = lane & 7u;  // 0..7 (4 elems per lane)
 
-        float w0 = rd_f16(blk0) * float(rd_i8(blk0 + 2u + lane));
-        float w1 = rd_f16(blk1) * float(rd_i8(blk1 + 2u + lane));
-        float w2 = rd_f16(blk2) * float(rd_i8(blk2 + 2u + lane));
-        float w3 = rd_f16(blk3) * float(rd_i8(blk3 + 2u + lane));
+    for (uint b = blk_i; b < nb; b += 4u) {
+        uint blk16 = row16 + b * 17u;
+        float d = unpackHalf2x16(uint(W16.h[blk16])).x;
+        uint q01 = uint(W16.h[blk16 + 1u + l4 * 2u]);
+        uint q23 = uint(W16.h[blk16 + 2u + l4 * 2u]);
 
-        uint xi = b * 32u + lane;
+        vec4 w = d * vec4(
+            float(bitfieldExtract(int(q01), 0, 8)),
+            float(bitfieldExtract(int(q01), 8, 8)),
+            float(bitfieldExtract(int(q23), 0, 8)),
+            float(bitfieldExtract(int(q23), 8, 8)));
+
+        uint xi4 = b * 8u + l4;
         for (uint t = 0u; t < uint(GEMV_NB); ++t) {
-            uint xb = xo[t] + xi;
-            acc[t] += w0 * X.x[xb + 0u] + w1 * X.x[xb + 32u] + w2 * X.x[xb + 64u] + w3 * X.x[xb + 96u];
+            acc[t] += dot(w, X4.v[(xo[t] >> 2u) + xi4]);
         }
-    }
-    for (; b < nb; ++b) {
-        uint blk = row_off + b * 34u;
-        float w = rd_f16(blk) * float(rd_i8(blk + 2u + lane));
-        uint xi = b * 32u + lane;
-        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[t] += w * X.x[xo[t] + xi];
     }
 }
 

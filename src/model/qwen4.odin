@@ -128,6 +128,7 @@ Qwen4_Model :: struct {
 	mtp_ring_save_buf:      cvk.Buffer,        // [4 * 128] blk.40 idx_raw_ring save before draft step 1
 	mtp_verify_logits_buf:  cvk.Buffer,        // [(MTP_MAX_DRAFT + 1) * vocab_size]
 	mtp_verify_logits_host: []f32,
+	mtp_verify_argmax:      [MTP_MAX_DRAFT + 1]u32,
 	mtp_emb_host:           []f32,             // [MTP_PREFILL_CHUNK * 2048]
 	mtp_stats:              MTP_Stats,
 	fwd_prof:               Fwd_Prof,
@@ -200,6 +201,7 @@ Qwen4_Model :: struct {
 	p_qsa_split:       cvk.Compute_Pipeline,
 	p_qsa_reduce:      cvk.Compute_Pipeline,
 	p_mtp_fuse:        cvk.Compute_Pipeline,
+	p_logits_argmax:   cvk.Compute_Pipeline,
 }
 
 @(private)
@@ -283,8 +285,9 @@ qwen4_load :: proc(
 	m.p_qsa_index,   p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_attn,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_split,   p_ok = cvk.get_pipeline(ctx, "qsa_attn_split",   7, 8 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_reduce,  p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_mtp_fuse,    p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_reduce,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_mtp_fuse,      p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_logits_argmax, p_ok = cvk.get_pipeline(ctx, "logits_argmax",    2, size_of(u32),      true); if !p_ok do return m, false
 
 	// RAM-resident token_embd (IQ4_NL, 273 MiB -> saves VRAM, 8 KB/tok over ReBAR!)
 	tok_ti, tok_ok := gguf.get_tensor(g, "token_embd.weight")
@@ -500,7 +503,7 @@ qwen4_load :: proc(
 	m.k_buf,             u_ok = mk_f32(ctx, BMAX * kv_dim);                                    if !u_ok do return m, false
 	m.v_buf,             u_ok = mk_f32(ctx, BMAX * kv_dim);                                    if !u_ok do return m, false
 	m.attn_out_buf,      u_ok = mk_f32(ctx, BMAX * q_dim);                                     if !u_ok do return m, false
-	m.qsa_split_buf,     u_ok = mk_f32(ctx, u64(m.hp.head_count) * 32 * 258);                  if !u_ok do return m, false
+	m.qsa_split_buf,     u_ok = mk_f32(ctx, u64(MTP_MAX_DRAFT + 1) * u64(m.hp.head_count) * 32 * 258); if !u_ok do return m, false
 	m.idx_q_buf,         u_ok = mk_f32(ctx, BMAX * idx_q_dim);                                 if !u_ok do return m, false
 	m.idx_k_raw_buf,     u_ok = mk_f32(ctx, BMAX * idx_dim);                                   if !u_ok do return m, false
 	idx_sc_cap := min(BMAX * max(max_pools, 64), u64(4 * 1024 * 1024)) // <= 16 MiB (fits readback_buf)
@@ -602,15 +605,38 @@ qwen4_reset_state :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) -> bool {
 	return cvk.end_and_submit_compute(ctx)
 }
 
-// Compute N-gram PLE rows on host for `batch_b` tokens from shard 2 mmap (IQ4_NL, MADV_RANDOM) and upload via ReBAR.
 @(private)
-gather_ple_rebar_batch :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32) -> cvk.Buffer_Slice {
+PLE_Gather_Job :: struct {
+	ple_ptr:    uintptr,
+	row_stride: u64,
+	head_dim:   int,
+	row_ids:    []u64,
+	out_host:   []f32,
+}
+
+@(private)
+ple_gather_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^PLE_Gather_Job)ctx_raw
+	hd := j.head_dim
+	for i in start ..< end {
+		src := rawptr(j.ple_ptr + uintptr(j.row_ids[i] * j.row_stride))
+		quant.cpu_dequant_row_iq4_nl(src, j.out_host[i * hd : (i + 1) * hd])
+	}
+}
+
+// Compute N-gram PLE rows on host for `batch_b` tokens from shard 2 mmap (IQ4_NL, MADV_RANDOM) and upload via ReBAR.
+// Uses thread pool so random NVMe page faults run concurrently (QD=8) instead of serially!
+@(private)
+gather_ple_rebar_batch :: proc(ctx: ^cvk.Context, pool: ^cpu.Thread_Pool, m: ^Qwen4_Model, tokens: []u32) -> cvk.Buffer_Slice {
 	batch_b := len(tokens)
 	row_stride := quant.row_byte_size(.IQ4_NL, u64(m.ple_head_dim))
 	m0 := m.ple_multipliers[0]
 	m1 := m.ple_multipliers[1]
 	m2 := m.ple_multipliers[2]
-	tok_floats := m.ple_n_heads * int(m.ple_head_dim)
+	n_heads := m.ple_n_heads
+	tok_floats := n_heads * int(m.ple_head_dim)
+	total_rows := batch_b * n_heads
+	row_ids := make([]u64, total_rows, context.temp_allocator)
 
 	for b in 0 ..< batch_b {
 		token_id := tokens[b]
@@ -635,19 +661,28 @@ gather_ple_rebar_batch :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32
 
 		mix2 := (u64(t0) * m0) ~ (u64(t1) * m1)
 		mix3 := mix2 ~ (u64(t2) * m2)
-		base_f := b * tok_floats
+		base_h := b * n_heads
 
 		for g in 0 ..< m.ple_heads_per_ng {
 			h2 := g
-			r2 := (mix2 % m.ple_head_vocabs[h2]) + m.ple_head_offsets[h2]
-			src2 := rawptr(uintptr(m.ple_embd_ptr) + uintptr(r2 * row_stride))
-			quant.cpu_dequant_row_iq4_nl(src2, m.ple_emb_host[base_f + h2 * int(m.ple_head_dim) : base_f + (h2 + 1) * int(m.ple_head_dim)])
+			row_ids[base_h + h2] = (mix2 % m.ple_head_vocabs[h2]) + m.ple_head_offsets[h2]
 
 			h3 := m.ple_heads_per_ng + g
-			r3 := (mix3 % m.ple_head_vocabs[h3]) + m.ple_head_offsets[h3]
-			src3 := rawptr(uintptr(m.ple_embd_ptr) + uintptr(r3 * row_stride))
-			quant.cpu_dequant_row_iq4_nl(src3, m.ple_emb_host[base_f + h3 * int(m.ple_head_dim) : base_f + (h3 + 1) * int(m.ple_head_dim)])
+			row_ids[base_h + h3] = (mix3 % m.ple_head_vocabs[h3]) + m.ple_head_offsets[h3]
 		}
+	}
+
+	job := PLE_Gather_Job {
+		ple_ptr    = uintptr(m.ple_embd_ptr),
+		row_stride = row_stride,
+		head_dim   = int(m.ple_head_dim),
+		row_ids    = row_ids,
+		out_host   = m.ple_emb_host,
+	}
+	if pool != nil && total_rows >= 16 {
+		cpu.parallel_for(pool, total_rows, rawptr(&job), ple_gather_worker, min_chunk = 2)
+	} else {
+		ple_gather_worker(rawptr(&job), 0, total_rows)
 	}
 
 	return cvk.rebar_write(ctx, raw_data(m.ple_emb_host), vk.DeviceSize(batch_b * tok_floats * size_of(f32)))
@@ -899,6 +934,7 @@ qwen4_forward_batch_ext :: proc(
 	compute_all_logits := false,
 	save_verify_ckpts := false,
 	run_mtp_sync := true,
+	greedy_argmax := false,
 ) -> bool {
 	batch_b := len(tokens)
 	assert(batch_b >= 1 && batch_b <= MAX_PREFILL_TOKENS)
@@ -948,7 +984,7 @@ qwen4_forward_batch_ext :: proc(
 	// Gather N-gram PLE rows on host for all `batch_b` tokens -> ReBAR
 	ple_rebar: cvk.Buffer_Slice
 	if m.ple_embd_ptr != nil {
-		ple_rebar = gather_ple_rebar_batch(ctx, m, tokens)
+		ple_rebar = gather_ple_rebar_batch(ctx, pool, m, tokens)
 	}
 
 	res_sl    := cvk.buffer_full_slice(&m.res_hc_buf)
@@ -1181,12 +1217,12 @@ qwen4_forward_batch_ext :: proc(
 
 			split_sl := cvk.buffer_full_slice(&m.qsa_split_buf)
 			n_splits: u32 = 1
-			if batch_b == 1 && head_dim == 256 {
+			if batch_b <= MTP_MAX_DRAFT + 1 && head_dim == 256 {
 				eff_steps := m.idx_top_k if use_sparse else seq_len_b0
 				if eff_steps >= 512 {
-					n_splits = 32
+					n_splits = 32 if batch_b == 1 else 16
 				} else if eff_steps >= 128 {
-					n_splits = 16
+					n_splits = 16 if batch_b == 1 else 8
 				}
 			}
 
@@ -1210,7 +1246,7 @@ qwen4_forward_batch_ext :: proc(
 					Qsa_Red_Push :: struct { n_h, n_splits: u32 }
 					rp := Qsa_Red_Push{n_h = n_heads, n_splits = n_splits}
 					rd_bufs := [3]cvk.Buffer_Slice{split_sl, gate_sl, attn_o_sl}
-					if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, 1, 1) do return false
+					if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, bu, 1) do return false
 					cvk.cmd_compute_barrier(cmd)
 				}
 			} else {
@@ -1341,9 +1377,15 @@ qwen4_forward_batch_ext :: proc(
 		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, all_log_sl, bu, 1.0, false) do return false
 		cvk.cmd_compute_barrier(cmd)
 
-		log_bytes := vk.DeviceSize(bu * m.vocab_size * size_of(f32))
-		cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
-		vk.CmdCopyBuffer(cmd, m.mtp_verify_logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
+		if greedy_argmax {
+			vs := m.vocab_size
+			am_bufs := [2]cvk.Buffer_Slice{all_log_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, vk.DeviceSize(bu * 256 * 2 * size_of(u32)))}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_argmax, am_bufs[:], &vs, size_of(u32), 256, bu, 1) do return false
+		} else {
+			log_bytes := vk.DeviceSize(bu * m.vocab_size * size_of(f32))
+			cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
+			vk.CmdCopyBuffer(cmd, m.mtp_verify_logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
+		}
 	} else if compute_last_logits {
 		last_res_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
 		last_res_sl  := cvk.buffer_sub_slice(&m.res_hc_buf, last_res_off, vk.DeviceSize(hc_dim * size_of(f32)))
@@ -1359,8 +1401,14 @@ qwen4_forward_batch_ext :: proc(
 	if !cvk.end_and_submit_compute(ctx) do return false
 
 	if compute_all_logits && m.mtp_enabled {
-		mem.copy(raw_data(m.mtp_verify_logits_host), ctx.readback_buf.mapped, int(bu * m.vocab_size * size_of(f32)))
-		copy(m.logits_host, m.mtp_verify_logits_host[int(bu - 1) * int(m.vocab_size) : int(bu) * int(m.vocab_size)])
+		if greedy_argmax {
+			for b in 0 ..< batch_b {
+				m.mtp_verify_argmax[b] = reduce_argmax_readback(ctx.readback_buf.mapped, b)
+			}
+		} else {
+			mem.copy(raw_data(m.mtp_verify_logits_host), ctx.readback_buf.mapped, int(bu * m.vocab_size * size_of(f32)))
+			copy(m.logits_host, m.mtp_verify_logits_host[int(bu - 1) * int(m.vocab_size) : int(bu) * int(m.vocab_size)])
+		}
 	} else if compute_last_logits {
 		mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
 	}

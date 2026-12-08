@@ -95,6 +95,7 @@ MoE_Cache :: struct {
 	// 0 = disabled (default). Set by the model loader; see moe_cache_set_small_b_promo.
 	small_b_promo:     int,
 	fused_small_b:     bool, // grouped gate/up/down dispatches for B < 8 (env CHUD_FUSED_MOE=0 disables)
+	split_dma:         bool, // submit resident hits before promo copy+DMA on B < 8 (env CHUD_MOE_SPLIT_DMA=0 disables)
 
 	slab_alloc:        cvk.Slab_Allocator,
 	slots:             []Cache_Slot,
@@ -168,6 +169,11 @@ moe_cache_init :: proc(
 	mc.fused_small_b = true
 	if env, found := os.lookup_env("CHUD_FUSED_MOE", context.temp_allocator); found {
 		mc.fused_small_b = env != "0"
+	}
+	mc.split_dma = true
+	if env, found := os.lookup_env("CHUD_MOE_SPLIT_DMA", context.temp_allocator); found {
+		mc.split_dma = env != "0"
+		fmt.printf("[moe] split_dma = %v (CHUD_MOE_SPLIT_DMA)\n", mc.split_dma)
 	}
 
 	budget_bytes := vk.DeviceSize(budget_mib) * 1024 * 1024
@@ -887,9 +893,87 @@ moe_record_grouped :: proc(
 	return true
 }
 
+// Records Gather -> Gate/Up/SwiGLU -> Down -> ScatterAdd into `y_gpu` for a set of hit groups.
+@(private)
+moe_record_hit_groups :: proc(
+	mc: ^MoE_Cache,
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	cmd: vk.CommandBuffer,
+	x_gpu: cvk.Buffer_Slice,
+	y_gpu: cvk.Buffer_Slice,
+	hit_groups: []Hit_Group,
+	hit_tok_idx: []u32,
+	tok_map: []u32,
+	batch_b: int,
+	swiglu_pipe: cvk.Compute_Pipeline,
+	gather_pipe: cvk.Compute_Pipeline,
+	scatter_pipe: cvk.Compute_Pipeline,
+	use_ts: bool,
+) -> bool {
+	total_hits := len(hit_tok_idx)
+	if total_hits == 0 do return true
+	d_model := int(mc.d_model)
+	d_ff := int(mc.d_ff)
+
+	hit_idx_rebar := cvk.rebar_write(ctx, raw_data(hit_tok_idx), vk.DeviceSize(total_hits * size_of(u32)))
+	tok_map_rebar := cvk.rebar_write(ctx, raw_data(tok_map), vk.DeviceSize(len(tok_map) * size_of(u32)))
+
+	dm := mc.d_model
+	hit_x_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, 0, vk.DeviceSize(total_hits * d_model * size_of(f32)))
+	hit_y_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, 0, vk.DeviceSize(total_hits * d_model * size_of(f32)))
+	g_b := [3]cvk.Buffer_Slice{x_gpu, hit_idx_rebar, hit_x_sl}
+	if !cvk.cmd_dispatch(ctx, cmd, gather_pipe, g_b[:], &dm, size_of(u32), (mc.d_model + 255) / 256, u32(total_hits), 1) do return false
+	cvk.cmd_compute_barrier(cmd)
+
+	if moe_use_grouped(mc, qb, hit_groups, batch_b) {
+		if !moe_record_grouped(mc, ctx, qb, cmd, hit_groups, use_ts) do return false
+	} else {
+		for hg in hit_groups {
+			slot := &mc.slots[hg.slot_idx]
+			w_gate := quant.Tensor_View{format = slot.gate_fmt, slice = slot.gate_slice, rows = mc.d_ff, cols = mc.d_model}
+			w_up   := quant.Tensor_View{format = slot.up_fmt,   slice = slot.up_slice,   rows = mc.d_ff, cols = mc.d_model}
+			gx_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
+			gg_sl := cvk.buffer_sub_slice(&mc.tmp_gate,  vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
+			gu_sl := cvk.buffer_sub_slice(&mc.tmp_up,    vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
+			if !quant.gpu_gemv(qb, ctx, cmd, w_gate, gx_sl, gg_sl, u32(hg.cnt), 1.0, false) do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, w_up,   gx_sl, gu_sl, u32(hg.cnt), 1.0, false) do return false
+		}
+		cvk.cmd_compute_barrier(cmd)
+		if use_ts do cvk.cmd_ts(ctx, cmd, 2)
+
+		n_hit_ff := u32(total_hits * d_ff)
+		sw_hit := [3]cvk.Buffer_Slice {
+			cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(n_hit_ff * size_of(f32))),
+			cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(n_hit_ff * size_of(f32))),
+			cvk.buffer_sub_slice(&mc.tmp_act,  0, vk.DeviceSize(n_hit_ff * size_of(f32))),
+		}
+		if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_hit[:], &n_hit_ff, size_of(u32), (n_hit_ff + 255) / 256) do return false
+		cvk.cmd_compute_barrier(cmd)
+		if use_ts do cvk.cmd_ts(ctx, cmd, 3)
+
+		for hg in hit_groups {
+			slot := &mc.slots[hg.slot_idx]
+			w_down := quant.Tensor_View{format = slot.down_fmt, slice = slot.down_slice, rows = mc.d_model, cols = mc.d_ff}
+			ga_sl := cvk.buffer_sub_slice(&mc.tmp_act,   vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
+			gy_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
+			if !quant.gpu_gemv(qb, ctx, cmd, w_down, ga_sl, gy_sl, u32(hg.cnt), 1.0, false) do return false
+		}
+		cvk.cmd_compute_barrier(cmd)
+		if use_ts do cvk.cmd_ts(ctx, cmd, 4)
+	}
+
+	Scatter_Push :: struct { dim, max_k: u32 }
+	sp := Scatter_Push{dim = mc.d_model, max_k = 8}
+	sc_bufs := [3]cvk.Buffer_Slice{y_gpu, hit_y_sl, tok_map_rebar}
+	if !cvk.cmd_dispatch(ctx, cmd, scatter_pipe, sc_bufs[:], &sp, size_of(Scatter_Push), (mc.d_model + 255) / 256, u32(batch_b), 1) do return false
+	cvk.cmd_compute_barrier(cmd)
+	return true
+}
+
 // Expert-grouped batched Hybrid MoE prefill for B tokens (1 <= B <= MAX_PREFILL_TOKENS).
 // Pre-promotes hottest uncached experts in ONE batched async Transfer Queue DMA copy so they execute
-// as GPU 8x16 LDS-tiled GEMM hits, overlapping DMA + GPU compute with 8-thread AVX2 CPU cold misses!
+// as GPU hits, overlapping DMA + GPU compute with 8-thread AVX2 CPU cold misses!
 moe_forward_prefill :: proc(
 	mc: ^MoE_Cache,
 	ctx: ^cvk.Context,
@@ -967,8 +1051,13 @@ moe_forward_prefill :: proc(
 			lru_touch(mc, slot_idx)
 			active_hit_slot[slot_idx] = true
 			mc.stats.gpu_hits += u64(cnt)
-			if mc.slots[slot_idx].ready_timeline > max_wait_tl {
-				max_wait_tl = mc.slots[slot_idx].ready_timeline
+			rt := mc.slots[slot_idx].ready_timeline
+			if rt > 0 {
+				if cvk.is_timeline_complete(ctx, rt) {
+					mc.slots[slot_idx].ready_timeline = 0
+				} else if rt > max_wait_tl {
+					max_wait_tl = rt
+				}
 			}
 			b_slice := buckets[offsets[e] : offsets[e] + cnt]
 			off := len(hit_tok_idx)
@@ -986,7 +1075,15 @@ moe_forward_prefill :: proc(
 		}
 	}
 
-	// 1b. Batch Pre-Promotion of hottest miss experts into VRAM cache -> immediately execute on GPU!
+	// 1b. Select pre-promotion candidates (for small-B split-DMA we defer the staging copy & DMA until AFTER
+	// submitting shexp + already-resident hits, so the GPU runs with ZERO DMA stall!).
+	promo_items := make([dynamic]Prefill_Promo_Item, 0, 16, context.temp_allocator)
+	copy_ops := make([dynamic]cvk.Staging_Copy_Op, 0, 16, context.temp_allocator)
+	promo_hit_groups := make([dynamic]Hit_Group, 0, 8, context.temp_allocator)
+	promo_hit_tok_idx := make([dynamic]u32, 0, batch_b * top_k, context.temp_allocator)
+	promo_tok_map: []u32
+	do_split_dma := false
+
 	small_promo := batch_b < 8 && mc.small_b_promo > 0
 	if len(miss_cands) > 0 && (batch_b >= 8 || small_promo) {
 		slice.sort_by(miss_cands[:], proc(a, b: Miss_Cand) -> bool {
@@ -1000,7 +1097,6 @@ moe_forward_prefill :: proc(
 		max_promo := 0
 		min_cnt := 2
 		if mc.free_cursor < mc.num_slots {
-			// Cap per-layer cold pre-promotion to ~60% of fair quota so GPU+DMA overlaps cleanly with 8-thread AVX2 CPU misses!
 			rem_quota := max(0, layer_quota - cur_layer_cnt)
 			balanced_cap := max(16, (layer_quota * 7) / 10)
 			max_promo = min(min(rem_quota, balanced_cap), min(staging_cap, mc.num_slots - mc.free_cursor))
@@ -1017,10 +1113,7 @@ moe_forward_prefill :: proc(
 			min_cnt = 1
 		}
 
-		promo_items := make([dynamic]Prefill_Promo_Item, 0, max_promo, context.temp_allocator)
-		copy_ops := make([dynamic]cvk.Staging_Copy_Op, 0, max_promo, context.temp_allocator)
 		evict_cur := mc.lru_tail
-
 		for cand in miss_cands {
 			if len(promo_items) >= max_promo || cand.cnt < min_cnt do break
 			slot_idx := -1
@@ -1061,28 +1154,36 @@ moe_forward_prefill :: proc(
 		}
 
 		if len(promo_items) > 0 {
-			t_pc0 := time.now()
-			defer promo_acc_us += time.duration_microseconds(time.since(t_pc0))
 			direct_rebar := (mc.slots[promo_items[0].slot_idx].gate_slice.mapped != nil)
-			if sbp_on {
-				mc.sb_prof.n_promo += u64(len(promo_items))
-				if direct_rebar do mc.sb_prof.direct_rebar += 1
-			}
+			do_split_dma = mc.split_dma && sbp_on && !direct_rebar && (len(hit_groups) > 0 || shexp.enabled)
+
 			tl_promo: u64 = 0
-			if direct_rebar {
-				promo_copy_parallel(mc, pool, ram_experts, promo_items[:], 0)
-			} else {
-				if !cvk.wait_staging_idle(ctx) do return rebar_partial, false, false
-				promo_copy_parallel(mc, pool, ram_experts, promo_items[:], uintptr(ctx.staging_buf.mapped))
-
-				p_ok: bool
-				tl_promo, p_ok = cvk.submit_staging_batch_async(ctx, copy_ops[:])
-				if !p_ok do return rebar_partial, false, false
-				if tl_promo > max_wait_tl {
-					max_wait_tl = tl_promo
+			if !do_split_dma {
+				t_pc0 := time.now()
+				if sbp_on {
+					mc.sb_prof.n_promo += u64(len(promo_items))
+					if direct_rebar do mc.sb_prof.direct_rebar += 1
 				}
+				if direct_rebar {
+					promo_copy_parallel(mc, pool, ram_experts, promo_items[:], 0)
+				} else {
+					if !cvk.wait_staging_idle(ctx) do return rebar_partial, false, false
+					promo_copy_parallel(mc, pool, ram_experts, promo_items[:], uintptr(ctx.staging_buf.mapped))
+
+					p_ok: bool
+					tl_promo, p_ok = cvk.submit_staging_batch_async(ctx, copy_ops[:])
+					if !p_ok do return rebar_partial, false, false
+					if tl_promo > max_wait_tl {
+						max_wait_tl = tl_promo
+					}
+				}
+				promo_acc_us += time.duration_microseconds(time.since(t_pc0))
+			} else {
+				promo_tok_map = make([]u32, batch_b * 16, context.temp_allocator)
+				for i in 0 ..< len(promo_tok_map) do promo_tok_map[i] = 0xFFFFFFFF
 			}
 
+			promo_tok_cnt := make([]int, batch_b, context.temp_allocator)
 			for it in promo_items {
 				is_promoted[it.expert_id] = true
 				key := Expert_Key{layer_idx = layer_idx, expert_id = it.expert_id}
@@ -1108,53 +1209,38 @@ moe_forward_prefill :: proc(
 
 				e := int(it.expert_id)
 				b_slice := buckets[offsets[e] : offsets[e] + it.cnt]
-				off := len(hit_tok_idx)
-				append(&hit_groups, Hit_Group{slot_idx = it.slot_idx, off = off, cnt = it.cnt})
-				for a in b_slice {
-					slot_k := u32(len(hit_tok_idx))
-					append(&hit_tok_idx, u32(a.tok))
-					c_t := tok_map_cnt[a.tok]
-					tok_map[int(a.tok) * 16 + c_t * 2 + 0] = slot_k
-					tok_map[int(a.tok) * 16 + c_t * 2 + 1] = transmute(u32)a.wt
-					tok_map_cnt[a.tok] = c_t + 1
+				if do_split_dma {
+					off := len(promo_hit_tok_idx)
+					append(&promo_hit_groups, Hit_Group{slot_idx = it.slot_idx, off = off, cnt = it.cnt})
+					for a in b_slice {
+						slot_k := u32(len(promo_hit_tok_idx))
+						append(&promo_hit_tok_idx, u32(a.tok))
+						c_t := promo_tok_cnt[a.tok]
+						promo_tok_map[int(a.tok) * 16 + c_t * 2 + 0] = slot_k
+						promo_tok_map[int(a.tok) * 16 + c_t * 2 + 1] = transmute(u32)a.wt
+						promo_tok_cnt[a.tok] = c_t + 1
+					}
+				} else {
+					off := len(hit_tok_idx)
+					append(&hit_groups, Hit_Group{slot_idx = it.slot_idx, off = off, cnt = it.cnt})
+					for a in b_slice {
+						slot_k := u32(len(hit_tok_idx))
+						append(&hit_tok_idx, u32(a.tok))
+						c_t := tok_map_cnt[a.tok]
+						tok_map[int(a.tok) * 16 + c_t * 2 + 0] = slot_k
+						tok_map[int(a.tok) * 16 + c_t * 2 + 1] = transmute(u32)a.wt
+						tok_map_cnt[a.tok] = c_t + 1
+					}
 				}
 			}
 		}
 	}
 
-	// Every candidate that was not pre-promoted runs on the CPU.
-	for cand in miss_cands {
-		if is_promoted[cand.expert_id] do continue
-		e := int(cand.expert_id)
-		b_slice := buckets[offsets[e] : offsets[e] + cand.cnt]
-		mc.stats.cpu_misses += u64(cand.cnt)
-		off := len(miss_assigns)
-		append(&miss_groups, Prefill_Miss_Group{expert_id = cand.expert_id, off = off, cnt = cand.cnt})
-		for a in b_slice {
-			src_x := x_cpu[int(a.tok) * d_model : (int(a.tok) + 1) * d_model]
-			dst_x := mc.miss_x_host[len(miss_assigns) * d_model : (len(miss_assigns) + 1) * d_model]
-			copy(dst_x, src_x)
-			append(&miss_assigns, a)
-		}
-	}
-
-	total_hits := len(hit_tok_idx)
-	total_misses := len(miss_assigns)
-
-	// 2. Record & asynchronously submit Shared Expert + Grouped GPU Hit Experts!
+	// 2. Record & asynchronously submit Shared Expert + Resident GPU Hit Experts IMMEDIATELY!
 	t_gpu_sub := time.now()
 	if sbp_on {
 		mc.sb_prof.calls += 1
-		mc.sb_prof.n_hit_groups += u64(len(hit_groups))
-		mc.sb_prof.n_miss_grps += u64(len(miss_groups))
-		mc.sb_prof.promo_us += promo_acc_us
-		mc.sb_prof.bucket_us += time.duration_microseconds(time.diff(t_start, t_gpu_sub)) - promo_acc_us
-	}
-	hit_idx_rebar: cvk.Buffer_Slice
-	tok_map_rebar: cvk.Buffer_Slice
-	if total_hits > 0 {
-		hit_idx_rebar = cvk.rebar_write(ctx, raw_data(hit_tok_idx), vk.DeviceSize(total_hits * size_of(u32)))
-		tok_map_rebar = cvk.rebar_write(ctx, raw_data(tok_map), vk.DeviceSize(len(tok_map) * size_of(u32)))
+		mc.sb_prof.n_hit_groups += u64(len(hit_groups) + len(promo_hit_groups))
 	}
 
 	cvk.reset_descriptor_pool(ctx)
@@ -1200,58 +1286,16 @@ moe_forward_prefill :: proc(
 	}
 	if use_ts do cvk.cmd_ts(ctx, cmd, 1)
 
-	// 2b. Grouped GPU Hit Experts: Gather -> All Gate/Up GEMMs -> 1 SwiGLU -> All Down GEMMs -> 1 Race-Free Scatter!
+	// 2b. Resident GPU Hit Experts
+	total_hits := len(hit_tok_idx)
 	if total_hits > 0 {
-		dm := mc.d_model
-		hit_x_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, 0, vk.DeviceSize(total_hits * d_model * size_of(f32)))
-		hit_y_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, 0, vk.DeviceSize(total_hits * d_model * size_of(f32)))
-		g_b := [3]cvk.Buffer_Slice{x_gpu, hit_idx_rebar, hit_x_sl}
-		if !cvk.cmd_dispatch(ctx, cmd, gather_pipe, g_b[:], &dm, size_of(u32), (mc.d_model + 255) / 256, u32(total_hits), 1) do return rebar_partial, false, false
-		cvk.cmd_compute_barrier(cmd)
-
-		if moe_use_grouped(mc, qb, hit_groups[:], batch_b) {
-			// Fused: ONE gate+up+SwiGLU dispatch and ONE down dispatch per slab buffer holding hit experts
-			if !moe_record_grouped(mc, ctx, qb, cmd, hit_groups[:], use_ts) do return rebar_partial, false, false
-		} else {
-			for hg in hit_groups {
-				slot := &mc.slots[hg.slot_idx]
-				w_gate := quant.Tensor_View{format = slot.gate_fmt, slice = slot.gate_slice, rows = mc.d_ff, cols = mc.d_model}
-				w_up   := quant.Tensor_View{format = slot.up_fmt,   slice = slot.up_slice,   rows = mc.d_ff, cols = mc.d_model}
-				gx_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
-				gg_sl := cvk.buffer_sub_slice(&mc.tmp_gate,  vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
-				gu_sl := cvk.buffer_sub_slice(&mc.tmp_up,    vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
-				if !quant.gpu_gemv(qb, ctx, cmd, w_gate, gx_sl, gg_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
-				if !quant.gpu_gemv(qb, ctx, cmd, w_up,   gx_sl, gu_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
-			}
-			cvk.cmd_compute_barrier(cmd)
-			if use_ts do cvk.cmd_ts(ctx, cmd, 2)
-
-			n_hit_ff := u32(total_hits * d_ff)
-			sw_hit := [3]cvk.Buffer_Slice {
-				cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(n_hit_ff * size_of(f32))),
-				cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(n_hit_ff * size_of(f32))),
-				cvk.buffer_sub_slice(&mc.tmp_act,  0, vk.DeviceSize(n_hit_ff * size_of(f32))),
-			}
-			if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_hit[:], &n_hit_ff, size_of(u32), (n_hit_ff + 255) / 256) do return rebar_partial, false, false
-			cvk.cmd_compute_barrier(cmd)
-			if use_ts do cvk.cmd_ts(ctx, cmd, 3)
-
-			for hg in hit_groups {
-				slot := &mc.slots[hg.slot_idx]
-				w_down := quant.Tensor_View{format = slot.down_fmt, slice = slot.down_slice, rows = mc.d_model, cols = mc.d_ff}
-				ga_sl := cvk.buffer_sub_slice(&mc.tmp_act,   vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
-				gy_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
-				if !quant.gpu_gemv(qb, ctx, cmd, w_down, ga_sl, gy_sl, u32(hg.cnt), 1.0, false) do return rebar_partial, false, false
-			}
-			cvk.cmd_compute_barrier(cmd)
-			if use_ts do cvk.cmd_ts(ctx, cmd, 4)
+		if !moe_record_hit_groups(
+			mc, ctx, qb, cmd, x_gpu, y_gpu,
+			hit_groups[:], hit_tok_idx[:], tok_map, batch_b,
+			swiglu_pipe, gather_pipe, scatter_pipe, use_ts,
+		) {
+			return rebar_partial, false, false
 		}
-
-		Scatter_Push :: struct { dim, max_k: u32 }
-		sp := Scatter_Push{dim = mc.d_model, max_k = 8}
-		sc_bufs := [3]cvk.Buffer_Slice{y_gpu, hit_y_sl, tok_map_rebar}
-		if !cvk.cmd_dispatch(ctx, cmd, scatter_pipe, sc_bufs[:], &sp, size_of(Scatter_Push), (mc.d_model + 255) / 256, u32(batch_b), 1) do return rebar_partial, false, false
-		cvk.cmd_compute_barrier(cmd)
 	}
 	use_ts = use_ts && total_hits > 0
 	if use_ts do cvk.cmd_ts(ctx, cmd, 5)
@@ -1259,9 +1303,60 @@ moe_forward_prefill :: proc(
 	if !cvk.vk_check(vk.EndCommandBuffer(cmd), "EndCommandBuffer(moe_prefill)") do return rebar_partial, false, false
 	if !cvk.submit_compute_async(ctx, max_wait_tl) do return rebar_partial, false, false
 
-	// 3. CONCURRENTLY evaluate ALL miss expert groups on 8-thread Zen 3 AVX2 pool (lock-free, 1 expert/task!)
+	// 2c. If split-DMA: while GPU is ALREADY chewing through shexp + resident hits, copy promoted experts to
+	// staging, kick async DMA, and submit cmd2 (waiting on tl_promo) so DMA overlaps completely with GPU compute!
+	submitted_cmd2 := false
+	if do_split_dma {
+		t_pc0 := time.now()
+		if sbp_on do mc.sb_prof.n_promo += u64(len(promo_items))
+		if !cvk.wait_staging_idle(ctx) do return rebar_partial, false, false
+		promo_copy_parallel(mc, pool, ram_experts, promo_items[:], uintptr(ctx.staging_buf.mapped))
+		tl_promo, p_ok := cvk.submit_staging_batch_async(ctx, copy_ops[:])
+		if !p_ok do return rebar_partial, false, false
+		for it in promo_items {
+			mc.slots[it.slot_idx].ready_timeline = tl_promo
+		}
+		promo_acc_us += time.duration_microseconds(time.since(t_pc0))
+
+		cmd2, c2_ok := cvk.begin_compute2(ctx)
+		if !c2_ok do return rebar_partial, false, false
+		cvk.cmd_compute_barrier(cmd2) // serialize after cmd's writes to hit_x/tmp_act/hit_y/y_gpu
+		if !moe_record_hit_groups(
+			mc, ctx, qb, cmd2, x_gpu, y_gpu,
+			promo_hit_groups[:], promo_hit_tok_idx[:], promo_tok_map, batch_b,
+			swiglu_pipe, gather_pipe, scatter_pipe, false,
+		) {
+			return rebar_partial, false, false
+		}
+		if !cvk.vk_check(vk.EndCommandBuffer(cmd2), "EndCommandBuffer(moe_promo)") do return rebar_partial, false, false
+		if !cvk.submit_compute2_async(ctx, tl_promo) do return rebar_partial, false, false
+		submitted_cmd2 = true
+	}
+
+	// 3. Pack and CONCURRENTLY evaluate ALL remaining miss expert groups on 8-thread Zen 3 AVX2 pool!
 	t_cpu_start := time.now()
-	if sbp_on do mc.sb_prof.record_us += time.duration_microseconds(time.diff(t_gpu_sub, t_cpu_start))
+	if sbp_on {
+		mc.sb_prof.promo_us += promo_acc_us
+		mc.sb_prof.bucket_us += time.duration_microseconds(time.diff(t_start, t_gpu_sub)) - (0 if do_split_dma else promo_acc_us)
+		mc.sb_prof.record_us += time.duration_microseconds(time.diff(t_gpu_sub, t_cpu_start)) - (promo_acc_us if do_split_dma else 0)
+	}
+	for cand in miss_cands {
+		if is_promoted[cand.expert_id] do continue
+		e := int(cand.expert_id)
+		b_slice := buckets[offsets[e] : offsets[e] + cand.cnt]
+		mc.stats.cpu_misses += u64(cand.cnt)
+		off := len(miss_assigns)
+		append(&miss_groups, Prefill_Miss_Group{expert_id = cand.expert_id, off = off, cnt = cand.cnt})
+		for a in b_slice {
+			src_x := x_cpu[int(a.tok) * d_model : (int(a.tok) + 1) * d_model]
+			dst_x := mc.miss_x_host[len(miss_assigns) * d_model : (len(miss_assigns) + 1) * d_model]
+			copy(dst_x, src_x)
+			append(&miss_assigns, a)
+		}
+	}
+	total_misses := len(miss_assigns)
+	if sbp_on do mc.sb_prof.n_miss_grps += u64(len(miss_groups))
+
 	if total_misses > 0 {
 		job := Prefill_CPU_Job {
 			mc          = mc,
@@ -1292,7 +1387,11 @@ moe_forward_prefill :: proc(
 	t_wait0 := time.now()
 	if sbp_on do mc.sb_prof.cpu_us += time.duration_microseconds(time.diff(t_cpu_start, t_wait0))
 
-	if !cvk.wait_compute(ctx) do return rebar_partial, false, false
+	if submitted_cmd2 {
+		if !cvk.wait_compute_both(ctx) do return rebar_partial, false, false
+	} else {
+		if !cvk.wait_compute(ctx) do return rebar_partial, false, false
+	}
 	mc.stats.gpu_time_us += time.duration_microseconds(time.since(t_gpu_sub))
 	t_tail0 := time.now()
 	if use_ts {

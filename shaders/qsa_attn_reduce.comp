@@ -1,12 +1,12 @@
 #version 460
 
-// FlashDecoding Split-K final reduction + fused sigmoid output gate for B=1 QSA decode.
-// Dispatch: gx = n_heads (16), local_size_x = 256 (1 thread per head_dim element).
+// FlashDecoding Split-K final reduction + fused sigmoid output gate for B<=5 QSA decode/verify.
+// Dispatch: gx = n_heads (16), gy = batch_size (1..5), local_size_x = 256 (1 thread per head_dim element).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer PartBuf  { float d[]; } PARTIAL; // [n_heads * n_splits * 258]
-layout(set = 0, binding = 1) readonly buffer GateBuf  { float d[]; } GATE;    // [n_heads * 256]
-layout(set = 0, binding = 2) writeonly buffer OutBuf  { float d[]; } OUT;     // [n_heads * 256]
+layout(set = 0, binding = 0) readonly buffer PartBuf  { float d[]; } PARTIAL; // [B * n_heads * n_splits * 258]
+layout(set = 0, binding = 1) readonly buffer GateBuf  { float d[]; } GATE;    // [B * n_heads * 256]
+layout(set = 0, binding = 2) writeonly buffer OutBuf  { float d[]; } OUT;     // [B * n_heads * 256]
 
 layout(push_constant) uniform QsaReducePush {
     uint n_heads;
@@ -15,19 +15,22 @@ layout(push_constant) uniform QsaReducePush {
 
 void main() {
     uint qh  = gl_WorkGroupID.x;
+    uint b   = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x; // 0..255
     if (qh >= pc.n_heads) return;
 
+    uint p_off = (b * pc.n_heads + qh) * pc.n_splits;
+
     float m_glob = -1e30;
     for (uint s = 0u; s < pc.n_splits; ++s) {
-        float ms = PARTIAL.d[(qh * pc.n_splits + s) * 258u + 0u];
+        float ms = PARTIAL.d[(p_off + s) * 258u + 0u];
         m_glob = max(m_glob, ms);
     }
 
     float l_glob = 0.0;
     float o_acc  = 0.0;
     for (uint s = 0u; s < pc.n_splits; ++s) {
-        uint base = (qh * pc.n_splits + s) * 258u;
+        uint base = (p_off + s) * 258u;
         float ls = PARTIAL.d[base + 1u];
         if (ls > 0.0) {
             float ms = PARTIAL.d[base + 0u];
@@ -37,7 +40,7 @@ void main() {
         }
     }
 
-    uint out_idx = qh * 256u + tid;
+    uint out_idx = (b * pc.n_heads + qh) * 256u + tid;
     float g = GATE.d[out_idx];
     float sig_g = 1.0 / (1.0 + exp(-g));
     OUT.d[out_idx] = (o_acc / max(l_glob, 1e-12)) * sig_g;

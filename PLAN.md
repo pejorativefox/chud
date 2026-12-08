@@ -264,6 +264,29 @@ Quant_Linear_VTable :: struct {
   - `CHUD_MOE_ADMIT=0` disables admission.
 - Server A/B (2 turns, ~6k-token code prompts, 2000 gen tokens, temp 0.7): decode 35.2 -> 38.3 tok/s, promotions in decode -85% (2,553 -> 370 per 3 s), prefill 88.8 s -> 80.8 s total. With `--bench` at temp 1.0 it is neutral (34.0 -> 34.7 tok/s).
 
+#### Session 5 — Breaking 60+ tok/s (`52.45 -> 70.1–72.0 tok/s` chat, `44.1 -> 57.5 tok/s` raw, `35.2 -> 46.6 tok/s` `--mtp 0`)
+- **Vectorized GPU quant GEMV/GEMV4/MoE shaders (`shaders/common.glsl`, `shaders/gemv_*.comp`):**
+  - Replaced byte-by-byte `uint8_t` weight loads (`rd_u16`/`rd_u32`) and scalar `X.x` loads with coalesced `uint16_t`/`uint32_t`/`vec4` weight loads, `vec4`/`vec2` activation loads, SWAR 5-bit unpacking (`Q5_K`), and branchless bitwise sign-OR (`IQ2_XS/S`, `IQ3_XXS/S`) across all hot formats (`Q6_K`, `Q5_K`, `Q4_K`, `Q8_0`, `F32`, `BF16`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`).
+  - Added 4 KB cooperative LDS `X` tile caching for `gemv4_q6_k`, `gemv4_q5_k`, and `gemv4_q4_k` to eliminate RDNA 1 16 KB L0 cache thrashing at `B=4` (`output.weight` `head`: `3.73 -> 2.13 ms`, `dn_qkv_gate`: `122.9 -> 102.2 us/layer`). Measured and kept LDS off for `Q8_0` and `MOE_GU`/`MOE_DN` where barrier overhead outweighed L0 savings.
+- **MTP submit fusion + GPU argmax (`shaders/logits_argmax.comp`, `src/model/qwen4_mtp.odin`, `src/model/qwen4.odin`):**
+  - Eliminated 5 redundant `vkQueueSubmit` round-trips per MTP step (pass `mtp_pending_h_buf` directly on `d==0`, fuse `idx_raw_ring` save and `mtp_res_hc -> mtp_draft_h` copy into `qwen4_mtp_forward_block`, fuse trunk rollback + `mtp_pending_h` + ring restore into `qwen4_mtp_finish_verify`).
+  - Added `shaders/logits_argmax.comp` writing `2 KB/token` directly into `ctx.readback_buf` (eliminating `7 MB/step` of PCIe logits readbacks and CPU scans under `--greedy`).
+- **Zen 3 AVX2 CPU MoE misses + lock-free thread pool (`src/cpu/avx2_kernels.c`, `src/cpu/thread_pool.odin`):**
+  - Replaced 6-op `apply_8_signs()` with an 8 KB L1D-resident 256-entry `SIGN_MASKS_F32` LUT (1 `vxorps`), direct memory `vpmovzxbd` loads, factored sub-block scales, dual FMA accumulators, and fused in-register `batch_m = 2..4` IQ2/IQ3 kernels (eliminating `float w_row[4096]` stack round-trips).
+  - Upgraded `thread_pool.odin` to a lock-free Dekker spin-wait fast path (~1–2 ms spin before parking), eliminating ~120 mutex/futex wakeups per verify step (`cpu` miss time `16.4 -> 8.8–11.0 ms`).
+- **Split-DMA MoE overlap (`src/vk/context.odin`, `src/vk/pipeline.odin`, `src/model/moe_cache.odin`):**
+  - Added `compute_cmd2`/`compute_fence2` and split small-B MoE into `cmd` (shared expert + already-resident hits submitted immediately with zero DMA wait) overlapped concurrently with `promo_copy_parallel` + async Transfer Queue DMA + `cmd2` (promoted experts) + CPU misses (`CHUD_MOE_SPLIT_DMA=0` disables). Also clears completed `slot.ready_timeline` to skip redundant semaphore waits.
+- **Batched Split-K QSA (`B <= 5`), barrier-reduced `deltanet_step`, and parallel PLE gather (`shaders/qsa_attn_{split,reduce}.comp`, `shaders/deltanet_step.comp`, `src/model/qwen4.odin`):**
+  - Extended FlashDecoding Split-K QSA attention from `B==1` to `B<=5` (`attn`: `4.68 -> 3.45–3.52 ms`; 2,331-tok sparse ctx decode `48.60 tok/s`, prefill `193.07 tok/s`).
+  - Halved `deltanet_step.comp` workgroup barriers from 10 -> 5 per token (`29.6 us/layer`).
+  - Parallelized `gather_ple_rebar_batch` across the 8-thread pool so cold shard-2 NVMe PLE faults issue at QD=8.
+- **Benchmarks (`UD-IQ2_XS`, 131k ctx, 3072 MiB cache, 256 tok):**
+  - Chat quicksort `--mtp 3 --greedy`: **`70.1–72.0 tok/s`** (`verify=35.2 ms`, `draft=6.2 ms`) vs `52.45 tok/s` baseline (+34%).
+  - Chat quicksort `--mtp 3` (sampled `temp=0.7`): **`67.6 tok/s`**.
+  - Chat quicksort `--mtp 0 --greedy`: **`46.6 tok/s`** vs `35.2 tok/s` baseline (+32%).
+  - Raw prose `--mtp 3 --greedy`: **`57.5 tok/s`** (`verify=31.6 ms`, `draft=6.0 ms`) vs `44.1 tok/s` baseline (+30%).
+  - 2,331-tok sparse context `--mtp 3 --greedy`: prefill **`193.1 tok/s`**, decode **`48.6 tok/s`**.
+
 ### 1. What Is Already Implemented & Verified Working (Uncommitted)
 
 **Modified / New Files:**

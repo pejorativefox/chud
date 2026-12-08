@@ -1,37 +1,47 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define USE_IQ_LUTS
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
+
+layout(set = 0, binding = 0) readonly buffer WeightU32 { uint u[]; } W32;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
 
 // Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
     uint nb = pc.cols >> 8u; // / 256
-    uint row_off = w_base + row * nb * 136u;
+    uint row32 = (w_base >> 2u) + row * nb * 34u;
 
-    uint ib     = lane >> 2u;       // 0..7 (32 elems each)
-    uint j_base = (lane & 3u) * 4u; // 0, 4, 8, 12
+    uint ib = lane >> 2u; // 0..7 (32 elems each)
+    uint l4 = lane & 3u;  // 0..3 (4 bytes = 8 nibbles per lane)
+    uint sl_sh = 4u * ib;
+    uint sh_sh = 2u * ib;
 
     for (uint b = 0u; b < nb; ++b) {
-        uint blk = row_off + b * 136u;
-        float d = rd_f16(blk);
-        uint scales_h = rd_u16(blk + 2u);
-        uint sl_byte  = uint(W.b[blk + 4u + (ib >> 1u)]);
-        uint ls = ((sl_byte >> (4u * (ib & 1u))) & 0xFu) | (((scales_h >> (2u * ib)) & 3u) << 4u);
-        float dl = d * float(int(ls) - 32);
+        uint blk32 = row32 + b * 34u;
+        uint hdr   = W32.u[blk32];
+        float d    = unpackHalf2x16(hdr).x;
+        uint sl32  = W32.u[blk32 + 1u];
+        uint ls    = ((sl32 >> sl_sh) & 0xFu) | (((hdr >> (16u + sh_sh)) & 3u) << 4u);
+        float dl   = d * float(int(ls) - 32);
 
-        uint q_off = blk + 8u + 16u * ib + j_base;
-        uint xi    = b * 256u + 32u * ib + j_base;
-        float wv[8];
-        for (uint k = 0u; k < 4u; ++k) {
-            uint qb = uint(W.b[q_off + k]);
-            wv[k]      = float(int(LUT.d[OFF_IQ4NL + (qb & 0xFu)]));
-            wv[k + 4u] = float(int(LUT.d[OFF_IQ4NL + (qb >>  4u)]));
-        }
+        uint qs4 = W32.u[blk32 + 2u + 4u * ib + l4];
+        vec4 w0 = vec4(
+            float(int(LUT.d[OFF_IQ4NL + ( qs4         & 0xFu)])),
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >>  8u) & 0xFu)])),
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >> 16u) & 0xFu)])),
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >> 24u) & 0xFu)])));
+        vec4 w1 = vec4(
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >>  4u) & 0xFu)])),
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >> 12u) & 0xFu)])),
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >> 20u) & 0xFu)])),
+            float(int(LUT.d[OFF_IQ4NL + ((qs4 >> 28u) & 0xFu)])));
+
+        uint xi4 = b * 64u + 8u * ib + l4;
         for (uint t = 0u; t < uint(GEMV_NB); ++t) {
-            uint xb = xo[t] + xi;
-            float sub = 0.0;
-            for (uint k = 0u; k < 4u; ++k) sub += wv[k] * X.x[xb + k] + wv[k + 4u] * X.x[xb + 16u + k];
-            acc[t] += dl * sub;
+            uint xb4 = (xo[t] >> 2u) + xi4;
+            acc[t] += dl * (dot(w0, X4.v[xb4]) + dot(w1, X4.v[xb4 + 4u]));
         }
     }
 }

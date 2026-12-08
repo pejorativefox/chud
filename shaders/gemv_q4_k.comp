@@ -1,40 +1,75 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
+
+layout(set = 0, binding = 0) readonly buffer WeightU32 { uint u[]; } W32;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+#if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
+shared vec4 sx4[4][64];
+#endif
 
 // Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
     uint nb = pc.cols >> 8u; // / 256
-    uint row_off = w_base + row * nb * 144u;
+    uint row32 = (w_base >> 2u) + row * nb * 36u;
 
-    uint chunk  = lane >> 3u;       // 0..3 (each chunk = 64 elems)
-    uint l_base = (lane & 7u) * 4u; // 0, 4, ..., 28
+    uint chunk = lane >> 3u; // 0..3
+    uint l4    = lane & 7u;  // 0..7
+    uint sc_sh = (chunk & 1u) * 16u;
+
+#if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
+    uint tid   = gl_LocalInvocationID.y * 32u + lane;
+    uint ld_t  = tid >> 6u;
+    uint ld_c4 = tid & 63u;
+    uint xi4_l = chunk * 16u + l4;
+#endif
 
     for (uint b = 0u; b < nb; ++b) {
-        uint blk = row_off + b * 144u;
-        float d    = rd_f16(blk);
-        float dmin = rd_f16(blk + 2u);
-        uint sc_off = blk + 4u;
-
-        float sc0, m0, sc1, m1;
-        get_scale_min_k4(chunk * 2u,      sc_off, sc0, m0);
-        get_scale_min_k4(chunk * 2u + 1u, sc_off, sc1, m1);
-
-        float d0 = d * sc0, min0 = dmin * m0;
-        float d1 = d * sc1, min1 = dmin * m1;
-
-        uint q_off = blk + 16u + chunk * 32u + l_base;
-        uint xi    = b * 256u + chunk * 64u + l_base;
-
-        for (uint k = 0u; k < 4u; ++k) {
-            uint qb = uint(W.b[q_off + k]);
-            float w0 = d0 * float(qb & 0xFu) - min0;
-            float w1 = d1 * float(qb >>  4u) - min1;
-            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
-                uint xb = xo[t] + xi + k;
-                acc[t] += w0 * X.x[xb] + w1 * X.x[xb + 32u];
-            }
+#if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
+        sx4[ld_t     ][ld_c4] = X4.v[(xo[ld_t]      >> 2u) + b * 64u + ld_c4];
+        sx4[ld_t + 2u][ld_c4] = X4.v[(xo[ld_t + 2u] >> 2u) + b * 64u + ld_c4];
+        barrier();
+#endif
+        uint blk32 = row32 + b * 36u;
+        vec2 dd = unpackHalf2x16(W32.u[blk32]);
+        uint s0 = W32.u[blk32 + 1u];
+        uint s1 = W32.u[blk32 + 2u];
+        uint sc0, m0, sc1, m1;
+        if (chunk < 2u) {
+            sc0 = (s0 >> sc_sh) & 63u;
+            m0  = (s1 >> sc_sh) & 63u;
+            sc1 = (s0 >> (sc_sh + 8u)) & 63u;
+            m1  = (s1 >> (sc_sh + 8u)) & 63u;
+        } else {
+            uint p0 = W32.u[blk32 + 3u] >> sc_sh;
+            sc0 = (p0 & 0xFu) | (((s0 >> (sc_sh + 6u)) & 3u) << 4u);
+            m0  = ((p0 >> 4u) & 0xFu) | (((s1 >> (sc_sh + 6u)) & 3u) << 4u);
+            sc1 = ((p0 >> 8u) & 0xFu) | (((s0 >> (sc_sh + 14u)) & 3u) << 4u);
+            m1  = ((p0 >> 12u) & 0xFu) | (((s1 >> (sc_sh + 14u)) & 3u) << 4u);
         }
+
+        float d0 = dd.x * float(sc0), min0 = dd.y * float(m0);
+        float d1 = dd.x * float(sc1), min1 = dd.y * float(m1);
+
+        uint qs4 = W32.u[blk32 + 4u + chunk * 8u + l4];
+        vec4 w0 = d0 * vec4(float(qs4 & 0xFu), float((qs4 >> 8u) & 0xFu), float((qs4 >> 16u) & 0xFu), float((qs4 >> 24u) & 0xFu)) - min0;
+        vec4 w1 = d1 * vec4(float((qs4 >> 4u) & 0xFu), float((qs4 >> 12u) & 0xFu), float((qs4 >> 20u) & 0xFu), float((qs4 >> 28u) & 0xFu)) - min1;
+
+#if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
+        for (uint t = 0u; t < 4u; ++t) {
+            acc[t] += dot(w0, sx4[t][xi4_l]) + dot(w1, sx4[t][xi4_l + 8u]);
+        }
+        barrier();
+#else
+        uint xi4 = b * 64u + chunk * 16u + l4;
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            uint xb4 = (xo[t] >> 2u) + xi4;
+            acc[t] += dot(w0, X4.v[xb4]) + dot(w1, X4.v[xb4 + 8u]);
+        }
+#endif
     }
 }
 

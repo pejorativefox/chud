@@ -1,0 +1,58 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Two-stage argmax over logits[batch_b, vocab_size]:
+// Stage 1 (GPU): 256 workgroups x 256 threads per token -> 256 (val_bits, idx) pairs = 2 KB/token.
+// Tie-breaking matches CPU sample_logits: strictly greater value wins; on equal values, smaller index wins.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf { float d[]; } LOGITS;
+layout(set = 0, binding = 1) writeonly buffer OutPairs { uvec2 p[]; } OUT;
+
+layout(push_constant) uniform ArgmaxPush {
+    uint vocab_size;
+} pc;
+
+shared float s_val[8];
+shared uint  s_idx[8];
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint wg   = gl_WorkGroupID.x; // 0..255
+    uint b    = gl_WorkGroupID.y; // 0..batch_b-1
+    uint base = b * pc.vocab_size;
+
+    float best_v = -3.402823466e+38;
+    uint  best_i = 0xFFFFFFFFu;
+
+    for (uint i = wg * 256u + tid; i < pc.vocab_size; i += 65536u) {
+        float v = LOGITS.d[base + i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    float sg_max = subgroupMax(best_v);
+    uint  sg_idx = subgroupMin((best_v == sg_max) ? best_i : 0xFFFFFFFFu);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_val[gl_SubgroupID] = sg_max;
+        s_idx[gl_SubgroupID] = sg_idx;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float bv = s_val[0];
+        uint  bi = s_idx[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            float v = s_val[s];
+            uint  idx = s_idx[s];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        OUT.p[b * 256u + wg] = uvec2(floatBitsToUint(bv), bi);
+    }
+}

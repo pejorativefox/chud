@@ -194,10 +194,28 @@ cmd_hc_combine_into :: proc(
 	return true
 }
 
+@(private)
+reduce_argmax_readback :: proc(mapped: rawptr, batch_idx: int) -> u32 {
+	Pair :: struct { val_bits: u32, idx: u32 }
+	pairs := (cast([^]Pair)mapped)[batch_idx * 256 : (batch_idx + 1) * 256]
+	best_v := transmute(f32)pairs[0].val_bits
+	best_i := pairs[0].idx
+	for i in 1 ..< 256 {
+		v := transmute(f32)pairs[i].val_bits
+		idx := pairs[i].idx
+		if v > best_v || (v == best_v && idx < best_i) {
+			best_v = v
+			best_i = idx
+		}
+	}
+	return best_i
+}
+
 // Run blk.40 MTP layer on `tokens` (len <= MTP_PREFILL_CHUNK) at `start_pos`,
 // using hidden state `h_in_sl` ([len(tokens), 8192] in VRAM).
 // Leaves blk.40 output residual in `m.mtp_res_hc_buf` (never touches trunk `m.res_hc_buf`!).
-// If `compute_logits` is true (B==1 draft), computes nextn.hc_head_mix + output_w -> `m.logits_host`.
+// If `compute_logits` is true (B==1 draft), computes nextn.hc_head_mix + output_w -> `m.logits_host`
+// (or directly into `out_argmax` via GPU argmax when `greedy_argmax` is true).
 @(private)
 qwen4_mtp_forward_block :: proc(
 	ctx: ^cvk.Context,
@@ -208,6 +226,10 @@ qwen4_mtp_forward_block :: proc(
 	start_pos: u32,
 	h_in_sl: cvk.Buffer_Slice,
 	compute_logits: bool,
+	save_ring_after := false,
+	copy_h_to_draft := false,
+	greedy_argmax := false,
+	out_argmax: ^u32 = nil,
 ) -> bool {
 	batch_b := len(tokens)
 	assert(batch_b >= 1 && batch_b <= MTP_PREFILL_CHUNK)
@@ -350,12 +372,12 @@ qwen4_mtp_forward_block :: proc(
 
 	split_sl := cvk.buffer_full_slice(&m.qsa_split_buf)
 	n_splits: u32 = 1
-	if batch_b == 1 && head_dim == 256 {
+	if batch_b <= MTP_MAX_DRAFT + 1 && head_dim == 256 {
 		eff_steps := m.idx_top_k if use_sparse else seq_len_b0
 		if eff_steps >= 512 {
-			n_splits = 32
+			n_splits = 32 if batch_b == 1 else 16
 		} else if eff_steps >= 128 {
-			n_splits = 16
+			n_splits = 16 if batch_b == 1 else 8
 		}
 	}
 	Qsa_Split_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse, n_splits: u32, scale: f32 }
@@ -371,7 +393,7 @@ qwen4_mtp_forward_block :: proc(
 		Qsa_Red_Push :: struct { n_h, n_splits: u32 }
 		rp := Qsa_Red_Push{n_h = n_heads, n_splits = n_splits}
 		rd_bufs := [3]cvk.Buffer_Slice{split_sl, gate_sl, attn_o_sl}
-		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, 1, 1) do return false
+		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, bu, 1) do return false
 		cvk.cmd_compute_barrier(cmd)
 	}
 
@@ -446,6 +468,23 @@ qwen4_mtp_forward_block :: proc(
 	extra_sc: f32 = 1.0 if has_miss else 0.0
 	if !cmd_hc_combine_into(ctx, cmd, m, mtp_res_sl, blk_o_sl, extra_sl, extra_sc, bu) do return false
 
+	if save_ring_after || copy_h_to_draft {
+		mb := vk.MemoryBarrier {
+			sType         = .MEMORY_BARRIER,
+			srcAccessMask = {.SHADER_WRITE},
+			dstAccessMask = {.TRANSFER_READ},
+		}
+		vk.CmdPipelineBarrier(cmd, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &mb, 0, nil, 0, nil)
+		if save_ring_after {
+			cp_rng := vk.BufferCopy{srcOffset = m.mtp_layer.idx_raw_ring.offset, dstOffset = 0, size = m.mtp_layer.idx_raw_ring.range}
+			vk.CmdCopyBuffer(cmd, m.mtp_layer.idx_raw_ring.buf, m.mtp_ring_save_buf.handle, 1, &cp_rng)
+		}
+		if copy_h_to_draft {
+			cp_dh := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = vk.DeviceSize(hc_dim * size_of(f32))}
+			vk.CmdCopyBuffer(cmd, m.mtp_res_hc_buf.handle, m.mtp_draft_h_buf.handle, 1, &cp_dh)
+		}
+	}
+
 	if compute_logits {
 		last_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
 		last_sl  := cvk.buffer_sub_slice(&m.mtp_res_hc_buf, last_off, vk.DeviceSize(hc_dim * size_of(f32)))
@@ -453,14 +492,24 @@ qwen4_mtp_forward_block :: proc(
 		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, logits_sl, 1, 1.0, false) do return false
 		cvk.cmd_compute_barrier(cmd)
 
-		log_bytes := vk.DeviceSize(m.vocab_size * size_of(f32))
-		cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
-		vk.CmdCopyBuffer(cmd, m.logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
+		if greedy_argmax && out_argmax != nil {
+			vs := m.vocab_size
+			am_bufs := [2]cvk.Buffer_Slice{logits_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, vk.DeviceSize(256 * 2 * size_of(u32)))}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_argmax, am_bufs[:], &vs, size_of(u32), 256, 1, 1) do return false
+		} else {
+			log_bytes := vk.DeviceSize(m.vocab_size * size_of(f32))
+			cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
+			vk.CmdCopyBuffer(cmd, m.logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
+		}
 	}
 	if !cvk.end_and_submit_compute(ctx) do return false
 
 	if compute_logits {
-		mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
+		if greedy_argmax && out_argmax != nil {
+			out_argmax^ = reduce_argmax_readback(ctx.readback_buf.mapped, 0)
+		} else {
+			mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
+		}
 	}
 	return true
 }
@@ -519,33 +568,44 @@ qwen4_mtp_sync_trunk_batch :: proc(
 	return cvk.end_and_submit_compute(ctx)
 }
 
-// Fast (~0.2 ms) GPU-to-GPU rollback of trunk recurrent states to verify checkpoint `ckpt_idx` (0 .. actual_k-1).
+// Fast (~0.2 ms) GPU-to-GPU post-verify state finalize in ONE submit:
+//   - Optional trunk recurrent state rollback to verify checkpoint `n_acc` (when need_rollback)
+//   - Update m.mtp_pending_h_buf = trunk res_hc_buf[n_acc]
+//   - Restore blk.40 idx_raw_ring to exact pos+0
 @(private)
-qwen4_restore_verify_ckpt :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, ckpt_idx: int) -> bool {
+qwen4_mtp_finish_verify :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, n_acc: int, need_rollback: bool) -> bool {
 	cmd, c_ok := cvk.begin_compute(ctx)
 	if !c_ok do return false
 
-	for l in 0 ..< m.n_layers {
-		lyr := &m.layers[l]
-		if lyr.has_ple {
-			sz := lyr.ple_conv_st.range
-			cp := vk.BufferCopy{srcOffset = lyr.ple_conv_ckpt.offset + vk.DeviceSize(ckpt_idx) * sz, dstOffset = lyr.ple_conv_st.offset, size = sz}
-			vk.CmdCopyBuffer(cmd, lyr.ple_conv_ckpt.buf, lyr.ple_conv_st.buf, 1, &cp)
-		}
-		if lyr.is_recurrent {
-			csz := lyr.dn_conv_st.range
-			cp1 := vk.BufferCopy{srcOffset = lyr.dn_conv_ckpt.offset + vk.DeviceSize(ckpt_idx) * csz, dstOffset = lyr.dn_conv_st.offset, size = csz}
-			vk.CmdCopyBuffer(cmd, lyr.dn_conv_ckpt.buf, lyr.dn_conv_st.buf, 1, &cp1)
+	if need_rollback {
+		for l in 0 ..< m.n_layers {
+			lyr := &m.layers[l]
+			if lyr.has_ple {
+				sz := lyr.ple_conv_st.range
+				cp := vk.BufferCopy{srcOffset = lyr.ple_conv_ckpt.offset + vk.DeviceSize(n_acc) * sz, dstOffset = lyr.ple_conv_st.offset, size = sz}
+				vk.CmdCopyBuffer(cmd, lyr.ple_conv_ckpt.buf, lyr.ple_conv_st.buf, 1, &cp)
+			}
+			if lyr.is_recurrent {
+				csz := lyr.dn_conv_st.range
+				cp1 := vk.BufferCopy{srcOffset = lyr.dn_conv_ckpt.offset + vk.DeviceSize(n_acc) * csz, dstOffset = lyr.dn_conv_st.offset, size = csz}
+				vk.CmdCopyBuffer(cmd, lyr.dn_conv_ckpt.buf, lyr.dn_conv_st.buf, 1, &cp1)
 
-			rsz := lyr.dn_rec_st.range
-			cp2 := vk.BufferCopy{srcOffset = lyr.dn_rec_ckpt.offset + vk.DeviceSize(ckpt_idx) * rsz, dstOffset = lyr.dn_rec_st.offset, size = rsz}
-			vk.CmdCopyBuffer(cmd, lyr.dn_rec_ckpt.buf, lyr.dn_rec_st.buf, 1, &cp2)
-		} else {
-			isz := lyr.idx_raw_ring.range
-			cp := vk.BufferCopy{srcOffset = lyr.idx_ring_ckpt.offset + vk.DeviceSize(ckpt_idx) * isz, dstOffset = lyr.idx_raw_ring.offset, size = isz}
-			vk.CmdCopyBuffer(cmd, lyr.idx_ring_ckpt.buf, lyr.idx_raw_ring.buf, 1, &cp)
+				rsz := lyr.dn_rec_st.range
+				cp2 := vk.BufferCopy{srcOffset = lyr.dn_rec_ckpt.offset + vk.DeviceSize(n_acc) * rsz, dstOffset = lyr.dn_rec_st.offset, size = rsz}
+				vk.CmdCopyBuffer(cmd, lyr.dn_rec_ckpt.buf, lyr.dn_rec_st.buf, 1, &cp2)
+			} else {
+				isz := lyr.idx_raw_ring.range
+				cp := vk.BufferCopy{srcOffset = lyr.idx_ring_ckpt.offset + vk.DeviceSize(n_acc) * isz, dstOffset = lyr.idx_raw_ring.offset, size = isz}
+				vk.CmdCopyBuffer(cmd, lyr.idx_ring_ckpt.buf, lyr.idx_raw_ring.buf, 1, &cp)
+			}
 		}
 	}
+
+	hc_bytes := vk.DeviceSize(m.hc_count * u32(m.hp.embedding_length) * size_of(f32))
+	cp_ph := vk.BufferCopy{srcOffset = vk.DeviceSize(n_acc) * hc_bytes, dstOffset = 0, size = hc_bytes}
+	vk.CmdCopyBuffer(cmd, m.res_hc_buf.handle, m.mtp_pending_h_buf.handle, 1, &cp_ph)
+	cp_rr := vk.BufferCopy{srcOffset = 0, dstOffset = m.mtp_layer.idx_raw_ring.offset, size = m.mtp_layer.idx_raw_ring.range}
+	vk.CmdCopyBuffer(cmd, m.mtp_ring_save_buf.handle, m.mtp_layer.idx_raw_ring.buf, 1, &cp_rr)
 	return cvk.end_and_submit_compute(ctx)
 }
 
@@ -587,17 +647,10 @@ qwen4_mtp_step :: proc(
 		return res, true
 	}
 
-	hc_bytes := vk.DeviceSize(m.hc_count * u32(m.hp.embedding_length) * size_of(f32))
 	is_greedy := sampler.greedy || sampler.temp <= 0.0
 
-	// 1. Copy m.mtp_pending_h_buf -> m.mtp_draft_h_buf for draft step 0
+	// 1. Draft K tokens via blk.40 (ring save + draft_h carry + greedy argmax all fused!)
 	t_d0 := time.now()
-	cmd0, c0_ok := cvk.begin_compute(ctx)
-	if !c0_ok do return res, false
-	cp_h0 := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = hc_bytes}
-	vk.CmdCopyBuffer(cmd0, m.mtp_pending_h_buf.handle, m.mtp_draft_h_buf.handle, 1, &cp_h0)
-	if !cvk.end_and_submit_compute(ctx) do return res, false
-
 	draft_toks: [MTP_MAX_DRAFT]u32
 	draft_dists: [MTP_MAX_DRAFT]Sampler_Dist
 	actual_k := 0
@@ -605,31 +658,24 @@ qwen4_mtp_step :: proc(
 
 	for d in 0 ..< max_k {
 		in_arr := [1]u32{draft_in}
+		h_in := cvk.buffer_full_slice(&m.mtp_pending_h_buf) if d == 0 else cvk.buffer_full_slice(&m.mtp_draft_h_buf)
+		d_argmax: u32 = 0
 		if !qwen4_mtp_forward_block(
 			ctx, qb, pool, m,
 			in_arr[:], pos + u32(d),
-			cvk.buffer_full_slice(&m.mtp_draft_h_buf),
-			compute_logits = true,
+			h_in,
+			compute_logits  = true,
+			save_ring_after = (d == 0),
+			copy_h_to_draft = (d + 1 < max_k),
+			greedy_argmax   = is_greedy,
+			out_argmax      = &d_argmax,
 		) {
 			return res, false
 		}
 
-		// Save blk.40 idx_raw_ring right after d==0 (exact true-h pos) AND carry mtp_res_hc_buf -> mtp_draft_h_buf
-		cmd_d, cd_ok := cvk.begin_compute(ctx)
-		if !cd_ok do return res, false
-		if d == 0 {
-			cp_rng := vk.BufferCopy{srcOffset = m.mtp_layer.idx_raw_ring.offset, dstOffset = 0, size = m.mtp_layer.idx_raw_ring.range}
-			vk.CmdCopyBuffer(cmd_d, m.mtp_layer.idx_raw_ring.buf, m.mtp_ring_save_buf.handle, 1, &cp_rng)
-		}
-		if d + 1 < max_k {
-			cp_dh := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = hc_bytes}
-			vk.CmdCopyBuffer(cmd_d, m.mtp_res_hc_buf.handle, m.mtp_draft_h_buf.handle, 1, &cp_dh)
-		}
-		if !cvk.end_and_submit_compute(ctx) do return res, false
-
 		d_tok: u32
 		if is_greedy {
-			d_tok = sample_logits(sampler, m.logits_host)
+			d_tok = d_argmax
 		} else {
 			draft_dists[d] = build_sampler_dist(sampler, m.logits_host)
 			d_tok = sample_from_dist(sampler, &draft_dists[d])
@@ -662,6 +708,7 @@ qwen4_mtp_step :: proc(
 		compute_all_logits  = true,
 		save_verify_ckpts   = true,
 		run_mtp_sync        = false,
+		greedy_argmax       = is_greedy,
 	) {
 		return res, false
 	}
@@ -673,9 +720,8 @@ qwen4_mtp_step :: proc(
 	all_accepted := true
 
 	for i in 0 ..< actual_k {
-		t_logits := m.mtp_verify_logits_host[i * vocab : (i + 1) * vocab]
 		if is_greedy {
-			t_tok := sample_logits(sampler, t_logits)
+			t_tok := m.mtp_verify_argmax[i]
 			if t_tok == draft_toks[i] {
 				n_acc += 1
 			} else {
@@ -684,6 +730,7 @@ qwen4_mtp_step :: proc(
 				break
 			}
 		} else {
+			t_logits := m.mtp_verify_logits_host[i * vocab : (i + 1) * vocab]
 			acc, corr := verify_draft_probabilistic(sampler, t_logits, draft_toks[i], &draft_dists[i])
 			if acc {
 				n_acc += 1
@@ -695,15 +742,20 @@ qwen4_mtp_step :: proc(
 		}
 	}
 	if all_accepted {
-		last_logits := m.mtp_verify_logits_host[actual_k * vocab : (actual_k + 1) * vocab]
-		bonus_tok = sample_logits(sampler, last_logits)
+		if is_greedy {
+			bonus_tok = m.mtp_verify_argmax[actual_k]
+		} else {
+			last_logits := m.mtp_verify_logits_host[actual_k * vocab : (actual_k + 1) * vocab]
+			bonus_tok = sample_logits(sampler, last_logits)
+		}
 	}
 	m.mtp_stats.verify_us += time.duration_microseconds(time.since(t_v0))
 
-	// 4. Fast GPU rollback if n_acc < actual_k + restore ple_prev_toks
+	// 4. Fast fused GPU rollback (if n_acc < actual_k) + pending_h update + ring restore in ONE submit!
 	t_r0 := time.now()
-	if n_acc < actual_k {
-		if !qwen4_restore_verify_ckpt(ctx, m, n_acc) do return res, false
+	need_rb := n_acc < actual_k
+	if !qwen4_mtp_finish_verify(ctx, m, n_acc, need_rb) do return res, false
+	if need_rb {
 		// Recompute exact ple_prev_toks for accepted prefix verify_toks[0 .. n_acc]
 		prev := saved_ple_prev
 		for k in 0 ..= n_acc {
@@ -716,15 +768,6 @@ qwen4_mtp_step :: proc(
 		}
 		m.ple_prev_toks = prev
 	}
-
-	// 5. Update m.mtp_pending_h_buf = trunk res_hc_buf[n_acc] AND restore blk.40 idx_raw_ring to exact pos+0
-	cmd_f, cf_ok := cvk.begin_compute(ctx)
-	if !cf_ok do return res, false
-	cp_ph := vk.BufferCopy{srcOffset = vk.DeviceSize(n_acc) * hc_bytes, dstOffset = 0, size = hc_bytes}
-	vk.CmdCopyBuffer(cmd_f, m.res_hc_buf.handle, m.mtp_pending_h_buf.handle, 1, &cp_ph)
-	cp_rr := vk.BufferCopy{srcOffset = 0, dstOffset = m.mtp_layer.idx_raw_ring.offset, size = m.mtp_layer.idx_raw_ring.range}
-	vk.CmdCopyBuffer(cmd_f, m.mtp_ring_save_buf.handle, m.mtp_layer.idx_raw_ring.buf, 1, &cp_rr)
-	if !cvk.end_and_submit_compute(ctx) do return res, false
 	m.mtp_stats.rollback_us += time.duration_microseconds(time.since(t_r0))
 
 	// 6. If n_acc >= 1, catch up blk.40 KV on accepted drafts [d_0 .. d_{n_acc-1}] using TRUE trunk h[0 .. n_acc-1]!

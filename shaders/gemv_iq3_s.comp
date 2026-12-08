@@ -1,43 +1,54 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define USE_IQ_LUTS
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
+
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
 
 // Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
     uint nb = pc.cols >> 8u; // / 256
-    uint row_off = w_base + row * nb * 110u;
-    uint ib32 = lane >> 2u; // 0..7
-    uint l    = lane & 3u;  // 0..3
+    uint row16 = (w_base >> 1u) + row * nb * 55u;
+    uint ib32  = lane >> 2u; // 0..7
+    uint l     = lane & 3u;  // 0..3
+    uint b_sh  = (l & 1u) * 8u;
+    uint ib_sh = (ib32 & 1u) * 8u;
+    uint sc_sh = ((ib32 >> 1u) & 1u) * 8u + (ib32 & 1u) * 4u;
+    uint qh_s1 = 8u - 2u * l;
+    uint qh_s2 = 7u - 2u * l;
 
     for (uint b = 0u; b < nb; ++b) {
-        uint blk = row_off + b * 110u;
-        float d = rd_f16(blk);
-        uint sc_byte = uint(W.b[blk + 106u + (ib32 >> 1u)]);
-        uint sc_nib  = ((ib32 & 1u) == 0u) ? (sc_byte & 0xFu) : (sc_byte >> 4u);
+        uint blk16 = row16 + b * 55u;
+        float d = unpackHalf2x16(uint(W16.h[blk16])).x;
+        uint sc_nib = (uint(W16.h[blk16 + 53u + (ib32 >> 2u)]) >> sc_sh) & 0xFu;
         float db = d * float(1u + 2u * sc_nib);
 
-        uint qhb   = uint(W.b[blk + 66u + ib32]);
-        uint q_off = blk + 2u + 8u * ib32 + 2u * l;
-        uint i1 = uint(W.b[q_off + 0u]) | ((qhb << (8u - 2u * l)) & 256u);
-        uint i2 = uint(W.b[q_off + 1u]) | ((qhb << (7u - 2u * l)) & 256u);
-        uint g_lo = LUT.d[OFF_IQ3S + i1];
-        uint g_hi = LUT.d[OFF_IQ3S + i2];
-        uint signs = uint(W.b[blk + 74u + 4u * ib32 + l]);
-        uint xi = b * 256u + 32u * ib32 + 8u * l;
+        uint qhb   = (uint(W16.h[blk16 + 33u + (ib32 >> 1u)]) >> ib_sh) & 0xFFu;
+        uint q16   = uint(W16.h[blk16 + 1u + 4u * ib32 + l]);
+        uint i1    = (q16 & 0xFFu) | ((qhb << qh_s1) & 256u);
+        uint i2    = (q16 >> 8u)   | ((qhb << qh_s2) & 256u);
+        uint g_lo  = LUT.d[OFF_IQ3S + i1];
+        uint g_hi  = LUT.d[OFF_IQ3S + i2];
+        uint signs = (uint(W16.h[blk16 + 37u + 2u * ib32 + (l >> 1u)]) >> b_sh) & 0xFFu;
 
-        float wv[8];
-        for (uint j = 0u; j < 4u; ++j) {
-            float s1 = ((signs & (1u << j)) != 0u) ? -1.0 : 1.0;
-            float s2 = ((signs & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0;
-            wv[j]      = float((g_lo >> (8u * j)) & 0xFFu) * s1;
-            wv[j + 4u] = float((g_hi >> (8u * j)) & 0xFFu) * s2;
-        }
+        vec4 w_lo = vec4(
+            uintBitsToFloat(floatBitsToUint(float( g_lo         & 0xFFu)) | ((signs << 31u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_lo >>  8u) & 0xFFu)) | ((signs << 30u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_lo >> 16u) & 0xFFu)) | ((signs << 29u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_lo >> 24u) & 0xFFu)) | ((signs << 28u) & 0x80000000u)));
+        vec4 w_hi = vec4(
+            uintBitsToFloat(floatBitsToUint(float( g_hi         & 0xFFu)) | ((signs << 27u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_hi >>  8u) & 0xFFu)) | ((signs << 26u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_hi >> 16u) & 0xFFu)) | ((signs << 25u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_hi >> 24u) & 0xFFu)) | ((signs << 24u) & 0x80000000u)));
+
+        uint xi4 = b * 64u + 8u * ib32 + 2u * l;
         for (uint t = 0u; t < uint(GEMV_NB); ++t) {
-            uint xb = xo[t] + xi;
-            float sub = 0.0;
-            for (uint j = 0u; j < 8u; ++j) sub += wv[j] * X.x[xb + j];
-            acc[t] += db * sub;
+            uint xb4 = (xo[t] >> 2u) + xi4;
+            acc[t] += db * (dot(w_lo, X4.v[xb4]) + dot(w_hi, X4.v[xb4 + 1u]));
         }
     }
 }

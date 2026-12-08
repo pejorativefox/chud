@@ -1,13 +1,26 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
+
+layout(set = 0, binding = 0) readonly buffer WeightUvec2 { uvec2 v[]; } W64;
+layout(set = 0, binding = 1) readonly buffer InputVec4   { vec4  v[]; } X4;
 
 // Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
-    uint row_off = w_base + row * pc.cols * 2u;
-    for (uint c = lane; c < pc.cols; c += 32u) {
-        float w = rd_bf16(row_off + c * 2u);
-        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[t] += w * X.x[xo[t] + c];
+    uint cols4 = pc.cols >> 2u;
+    uint row4  = (w_base >> 3u) + row * cols4;
+    for (uint c = lane; c < cols4; c += 32u) {
+        uvec2 p = W64.v[row4 + c];
+        vec4 w = vec4(
+            uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+            uintBitsToFloat(p.x & 0xFFFF0000u),
+            uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+            uintBitsToFloat(p.y & 0xFFFF0000u));
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            acc[t] += dot(w, X4.v[(xo[t] >> 2u) + c]);
+        }
     }
 }
 
