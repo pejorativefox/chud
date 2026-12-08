@@ -1,0 +1,11 @@
+# Build artifacts
+chud
+*.o
+*.a
+*.so
+shaders/spv/*.spv
+
+# Models & test fixtures
+*.gguf
+*.safetensors
+fixtures/
