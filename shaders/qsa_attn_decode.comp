@@ -19,9 +19,9 @@ layout(push_constant) uniform QsaAttnPush {
     uint n_heads;
     uint n_kv_heads;
     uint head_dim;
-    uint n_steps;    // seq_len_for_b0 if dense (token b attends 0..n_steps+b-1), or n_sel if sparse (batch=1)
+    uint n_steps;    // seq_len_for_b0 if dense (token b attends 0..n_steps+b-1), or sel_stride if sparse
     uint use_f16;
-    uint use_sparse;
+    uint use_sparse; // when 1: SEL.idx[b * n_steps + 0] = count, SEL.idx[b * n_steps + 1 + t] = tok
     float scale;
 } pc;
 
@@ -71,9 +71,10 @@ void main() {
     float l_sum = 0.0;
     float acc   = 0.0;
 
-    uint steps = (pc.use_sparse != 0u) ? pc.n_steps : (pc.n_steps + b);
+    uint sel_base = b * pc.n_steps;
+    uint steps = (pc.use_sparse != 0u) ? SEL.idx[sel_base] : (pc.n_steps + b);
     for (uint t = 0u; t < steps; ++t) {
-        uint tok = (pc.use_sparse != 0u) ? SEL.idx[t] : t;
+        uint tok = (pc.use_sparse != 0u) ? SEL.idx[sel_base + 1u + t] : t;
         float k_val = (pc.use_f16 != 0u) ? read_kv_f16(false, tok, kv_h, tid) : read_kv_q4_0(false, tok, kv_h, tid);
         float prod = q_val * k_val;
 

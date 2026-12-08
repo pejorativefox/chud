@@ -440,9 +440,10 @@ qwen4_load :: proc(
 	m.k_buf,             u_ok = mk_f32(ctx, BMAX * kv_dim);                                    if !u_ok do return m, false
 	m.v_buf,             u_ok = mk_f32(ctx, BMAX * kv_dim);                                    if !u_ok do return m, false
 	m.attn_out_buf,      u_ok = mk_f32(ctx, BMAX * q_dim);                                     if !u_ok do return m, false
-	m.idx_q_buf,         u_ok = mk_f32(ctx, idx_q_dim);                                        if !u_ok do return m, false
+	m.idx_q_buf,         u_ok = mk_f32(ctx, BMAX * idx_q_dim);                                 if !u_ok do return m, false
 	m.idx_k_raw_buf,     u_ok = mk_f32(ctx, BMAX * idx_dim);                                   if !u_ok do return m, false
-	m.idx_scores_buf,    u_ok = mk_f32(ctx, max(max_pools, 64));                               if !u_ok do return m, false
+	idx_sc_cap := min(BMAX * max(max_pools, 64), u64(4 * 1024 * 1024)) // <= 16 MiB (fits readback_buf)
+	m.idx_scores_buf,    u_ok = mk_f32(ctx, idx_sc_cap);                                       if !u_ok do return m, false
 	m.router_logits_buf, u_ok = mk_f32(ctx, BMAX * u64(m.hp.expert_count));                    if !u_ok do return m, false
 	m.shexp_gate_buf,    u_ok = mk_f32(ctx, BMAX);                                             if !u_ok do return m, false
 	m.logits_buf,        u_ok = mk_f32(ctx, u64(m.vocab_size));                                if !u_ok do return m, false
@@ -452,8 +453,8 @@ qwen4_load :: proc(
 	m.ple_emb_host    = make([]f32, int(BMAX) * int(m.ple_n_heads) * int(m.ple_head_dim))
 	m.cur_host        = make([]f32, int(BMAX * d_model))
 	m.router_host     = make([]f32, int(BMAX) * m.hp.expert_count)
-	m.idx_scores_host = make([]f32, int(max(max_pools, 64)))
-	m.sel_tokens_host = make([]u32, int(m.idx_top_k + 8))
+	m.idx_scores_host = make([]f32, int(idx_sc_cap))
+	m.sel_tokens_host = make([]u32, int(BMAX) * int(m.idx_top_k + 8))
 	m.logits_host     = make([]f32, int(m.vocab_size))
 
 	if !qwen4_reset_state(ctx, &m) do return m, false
@@ -704,32 +705,59 @@ route_top_k :: proc(logits: []f32, top_k: int, out_ids: []u16, out_wts: []f32) {
 	}
 }
 
-// Select top-512 4-token pools + trailing partial pool tokens when seq_len > 2048.
 @(private)
-select_qsa_tokens :: proc(scores: []f32, n_pool: int, seq_len: int, top_pools: int, out_tokens: []u32) -> int {
-	Pool_Pair :: struct { idx: u32, score: f32 }
-	pairs := make([]Pool_Pair, n_pool, context.temp_allocator)
+QSA_Pool_Pair :: struct { idx: u32, score: f32 }
+
+// Select top-512 4-token pools + trailing partial pool tokens when seq_len > 2048.
+// Writes [count, tok_0, tok_1, ...] into out_buf (len >= top_pools*4 + 5).
+@(private)
+select_qsa_tokens :: proc(scores: []f32, pairs: []QSA_Pool_Pair, n_pool: int, seq_len: int, top_pools: int, out_buf: []u32) -> int {
 	for i in 0 ..< n_pool {
-		pairs[i] = Pool_Pair{idx = u32(i), score = scores[i]}
+		pairs[i] = QSA_Pool_Pair{idx = u32(i), score = scores[i]}
 	}
-	slice.sort_by(pairs, proc(a, b: Pool_Pair) -> bool {
+	slice.sort_by(pairs[:n_pool], proc(a, b: QSA_Pool_Pair) -> bool {
 		return a.score > b.score
 	})
 	k := min(top_pools, n_pool)
 	n_sel := 0
 	for i in 0 ..< k {
 		base := pairs[i].idx * 4
-		out_tokens[n_sel + 0] = base + 0
-		out_tokens[n_sel + 1] = base + 1
-		out_tokens[n_sel + 2] = base + 2
-		out_tokens[n_sel + 3] = base + 3
+		out_buf[1 + n_sel + 0] = base + 0
+		out_buf[1 + n_sel + 1] = base + 1
+		out_buf[1 + n_sel + 2] = base + 2
+		out_buf[1 + n_sel + 3] = base + 3
 		n_sel += 4
 	}
 	for t := n_pool * 4; t < seq_len; t += 1 {
-		out_tokens[n_sel] = u32(t)
+		out_buf[1 + n_sel] = u32(t)
 		n_sel += 1
 	}
+	out_buf[0] = u32(n_sel)
 	return n_sel
+}
+
+@(private)
+QSA_Select_Job :: struct {
+	scores_all:  []f32,
+	pairs_all:   []QSA_Pool_Pair,
+	sel_all:     []u32,
+	start_pos:   int,
+	n_pool_max:  int,
+	top_pools:   int,
+	sel_stride:  int,
+}
+
+@(private)
+qsa_select_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^QSA_Select_Job)ctx_raw
+	for b in start ..< end {
+		seq_len_b := j.start_pos + b + 1
+		n_pool_b  := seq_len_b / 4
+		sc_sl     := j.scores_all[b * j.n_pool_max : b * j.n_pool_max + n_pool_b]
+		pr_sl     := j.pairs_all[b * j.n_pool_max : (b + 1) * j.n_pool_max]
+		out_sl    := j.sel_all[b * j.sel_stride : (b + 1) * j.sel_stride]
+		select_qsa_tokens(sc_sl, pr_sl, n_pool_b, seq_len_b, j.top_pools, out_sl)
+	}
 }
 
 // Unified forward pass supporting both single-token decode (len(tokens)==1) and batched prefill (len(tokens)<=64).
@@ -942,38 +970,54 @@ qwen4_forward_batch :: proc(
 			cvk.cmd_compute_barrier(cmd)
 
 			seq_len_b0 := start_pos + 1
-			n_pool := seq_len_b0 / 4
+			n_pool_b0 := seq_len_b0 / 4
+			n_pool_max := (start_pos + bu) / 4
 			top_pools := m.idx_top_k / 4
-			use_sparse := (batch_b == 1) && (n_pool > top_pools)
+			use_sparse := (n_pool_b0 > top_pools)
 
 			sel_sl := idx_sc_sl
 			n_steps := seq_len_b0
 
 			if use_sparse {
-				if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, 1, 1.0, false) do return false
+				if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, bu, 1.0, false) do return false
 				cvk.cmd_compute_barrier(cmd)
 
 				Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
 				iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
 				iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
-				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h) do return false
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
 				cvk.cmd_compute_barrier(cmd)
 
 				Qsa_Idx_Push :: struct { n_pool, idx_dim: u32, scale: f32 }
-				ip := Qsa_Idx_Push{n_pool = n_pool, idx_dim = idx_dim, scale = 1.0 / math.sqrt(f32(idx_dim))}
+				ip := Qsa_Idx_Push{n_pool = n_pool_max, idx_dim = idx_dim, scale = 1.0 / math.sqrt(f32(idx_dim))}
 				ix_bufs := [3]cvk.Buffer_Slice{idx_q_sl, lyr.idx_pool_cache, idx_sc_sl}
-				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool + 3) / 4) do return false
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool_max + 3) / 4, bu, 1) do return false
 				cvk.cmd_compute_barrier(cmd)
 
-				sc_bytes := vk.DeviceSize(n_pool * size_of(f32))
+				sc_bytes := vk.DeviceSize(bu * n_pool_max * size_of(f32))
 				cp_sc := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = sc_bytes}
 				vk.CmdCopyBuffer(cmd, m.idx_scores_buf.handle, ctx.readback_buf.handle, 1, &cp_sc)
 				if !cvk.end_and_submit_compute(ctx) do return false
 
 				mem.copy(raw_data(m.idx_scores_host), ctx.readback_buf.mapped, int(sc_bytes))
-				n_sel := select_qsa_tokens(m.idx_scores_host[:n_pool], int(n_pool), int(seq_len_b0), int(top_pools), m.sel_tokens_host)
-				sel_sl = cvk.rebar_write(ctx, raw_data(m.sel_tokens_host), vk.DeviceSize(n_sel * size_of(u32)))
-				n_steps = u32(n_sel)
+				sel_stride := int(m.idx_top_k + 8)
+				pairs_all := make([]QSA_Pool_Pair, batch_b * int(n_pool_max), context.temp_allocator)
+				if batch_b == 1 {
+					select_qsa_tokens(m.idx_scores_host[:n_pool_max], pairs_all, int(n_pool_b0), int(seq_len_b0), int(top_pools), m.sel_tokens_host[:sel_stride])
+				} else {
+					sjob := QSA_Select_Job {
+						scores_all = m.idx_scores_host,
+						pairs_all  = pairs_all,
+						sel_all    = m.sel_tokens_host,
+						start_pos  = int(start_pos),
+						n_pool_max = int(n_pool_max),
+						top_pools  = int(top_pools),
+						sel_stride = sel_stride,
+					}
+					cpu.parallel_for(pool, batch_b, rawptr(&sjob), qsa_select_worker, min_chunk = 1)
+				}
+				sel_sl = cvk.rebar_write(ctx, raw_data(m.sel_tokens_host), vk.DeviceSize(batch_b * sel_stride * size_of(u32)))
+				n_steps = u32(sel_stride)
 
 				cvk.reset_descriptor_pool(ctx)
 				cmd, c_ok = cvk.begin_compute(ctx)
@@ -1121,7 +1165,7 @@ qwen4_forward_token :: proc(
 	return qwen4_forward_batch(ctx, qb, pool, m, toks[:], pos, compute_logits)
 }
 
-// Prefill an arbitrary-length prompt using B=256 microbatches (and sparse per-token past idx_top_k=2048).
+// Prefill an arbitrary-length prompt using B<=256 microbatches (both dense <=2052 and batched QSA sparse >2052!).
 qwen4_prefill :: proc(
 	ctx: ^cvk.Context,
 	qb: ^quant.Quant_Backend,
@@ -1131,23 +1175,117 @@ qwen4_prefill :: proc(
 	start_pos: u32 = 0,
 ) -> bool {
 	n := len(prompt_ids)
+	sparse_start := m.idx_top_k + 4 // first pos where (pos+1)/4 > idx_top_k/4
+	sc_cap := len(m.idx_scores_host)
 	i := 0
 	for i < n {
 		pos := start_pos + u32(i)
 		rem := n - i
 		chunk: int
-		if pos >= m.idx_top_k {
-			// Past QSA top_k=2048 window: run sparse per-token to honor exact QSA block selection
-			chunk = 1
-		} else {
-			max_dense := int(m.idx_top_k - pos)
+		if pos < sparse_start {
+			max_dense := int(sparse_start - pos)
 			chunk = min(rem, min(MAX_PREFILL_TOKENS, max_dense))
+		} else {
+			// Batched QSA sparse prefill: keep batch * n_pool_max within 16 MiB readback/scores buffer
+			chunk = min(rem, MAX_PREFILL_TOKENS)
+			for chunk > 1 {
+				n_pool_max := int((pos + u32(chunk)) / 4)
+				if chunk * n_pool_max <= sc_cap do break
+				chunk = max(1, sc_cap / max(n_pool_max, 1))
+			}
 		}
 		is_last := (i + chunk == n)
 		if !qwen4_forward_batch(ctx, qb, pool, m, prompt_ids[i : i + chunk], pos, is_last) {
 			return false
 		}
 		i += chunk
+	}
+	return true
+}
+
+// Lightweight host snapshot of mutable recurrent state (~63 MiB: PLE conv + 30x DeltaNet + 10x QSA raw ring).
+// KV cache and QSA pool cache are purely append-only by `pos`, so rewinding `pos` requires zero KV copying!
+Qwen4_State_Snapshot :: struct {
+	valid:         bool,
+	tokens:        [dynamic]u32,
+	ple_prev_toks: [2]i32,
+	ple_conv_st:   []u8,
+	dn_conv_st:    [][]u8,
+	dn_rec_st:     [][]u8,
+	idx_raw_ring:  [][]u8,
+	logits_last:   []f32,
+}
+
+qwen4_snapshot_destroy :: proc(snap: ^Qwen4_State_Snapshot) {
+	delete(snap.tokens)
+	delete(snap.ple_conv_st)
+	for s in snap.dn_conv_st do delete(s)
+	delete(snap.dn_conv_st)
+	for s in snap.dn_rec_st do delete(s)
+	delete(snap.dn_rec_st)
+	for s in snap.idx_raw_ring do delete(s)
+	delete(snap.idx_raw_ring)
+	delete(snap.logits_last)
+	snap.valid = false
+}
+
+qwen4_save_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32, snap: ^Qwen4_State_Snapshot) -> bool {
+	if snap.valid {
+		clear(&snap.tokens)
+	} else {
+		snap.tokens = make([dynamic]u32, 0, len(tokens))
+		snap.dn_conv_st = make([][]u8, m.n_layers)
+		snap.dn_rec_st = make([][]u8, m.n_layers)
+		snap.idx_raw_ring = make([][]u8, m.n_layers)
+		snap.logits_last = make([]f32, len(m.logits_host))
+		for l in 0 ..< m.n_layers {
+			lyr := &m.layers[l]
+			if lyr.has_ple && len(snap.ple_conv_st) == 0 {
+				snap.ple_conv_st = make([]u8, int(lyr.ple_conv_st.range))
+			}
+			if lyr.is_recurrent {
+				snap.dn_conv_st[l] = make([]u8, int(lyr.dn_conv_st.range))
+				snap.dn_rec_st[l]  = make([]u8, int(lyr.dn_rec_st.range))
+			} else {
+				snap.idx_raw_ring[l] = make([]u8, int(lyr.idx_raw_ring.range))
+			}
+		}
+	}
+	append(&snap.tokens, ..tokens)
+	snap.ple_prev_toks = m.ple_prev_toks
+	copy(snap.logits_last, m.logits_host)
+
+	for l in 0 ..< m.n_layers {
+		lyr := &m.layers[l]
+		if lyr.has_ple {
+			if !cvk.download_bytes(ctx, lyr.ple_conv_st, raw_data(snap.ple_conv_st), lyr.ple_conv_st.range) do return false
+		}
+		if lyr.is_recurrent {
+			if !cvk.download_bytes(ctx, lyr.dn_conv_st, raw_data(snap.dn_conv_st[l]), lyr.dn_conv_st.range) do return false
+			if !cvk.download_bytes(ctx, lyr.dn_rec_st,  raw_data(snap.dn_rec_st[l]),  lyr.dn_rec_st.range)  do return false
+		} else {
+			if !cvk.download_bytes(ctx, lyr.idx_raw_ring, raw_data(snap.idx_raw_ring[l]), lyr.idx_raw_ring.range) do return false
+		}
+	}
+	snap.valid = true
+	return true
+}
+
+qwen4_restore_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, snap: ^Qwen4_State_Snapshot) -> bool {
+	if !snap.valid do return false
+	m.ple_prev_toks = snap.ple_prev_toks
+	copy(m.logits_host, snap.logits_last)
+	for l in 0 ..< m.n_layers {
+		lyr := &m.layers[l]
+		if lyr.has_ple {
+			if !cvk.upload_bytes(ctx, lyr.ple_conv_st, raw_data(snap.ple_conv_st), lyr.ple_conv_st.range) do return false
+		}
+		if lyr.is_recurrent {
+			if !cvk.upload_bytes(ctx, lyr.dn_conv_st, raw_data(snap.dn_conv_st[l]), lyr.dn_conv_st.range) do return false
+			if !cvk.upload_bytes(ctx, lyr.dn_rec_st,  raw_data(snap.dn_rec_st[l]),  lyr.dn_rec_st.range)  do return false
+		} else {
+			if !cvk.upload_bytes(ctx, lyr.idx_raw_ring, raw_data(snap.idx_raw_ring[l]), lyr.idx_raw_ring.range) do return false
+		}
 	}
 	return true
 }

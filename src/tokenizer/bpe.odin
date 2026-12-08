@@ -333,11 +333,18 @@ encode_piece_bpe :: proc(tok: ^Tokenizer, piece: string, out_ids: ^[dynamic]u32)
 	}
 }
 
-encode :: proc(tok: ^Tokenizer, text: string, allocator := context.allocator) -> []u32 {
-	ids := make([dynamic]u32, allocator)
+encode_into :: proc(tok: ^Tokenizer, text: string, out_ids: ^[dynamic]u32, allow_special := true) {
+	if len(text) == 0 do return
+	if !allow_special {
+		pieces := pretokenize_qwen(text)
+		for p in pieces {
+			encode_piece_bpe(tok, p, out_ids)
+		}
+		return
+	}
+
 	i := 0
 	seg_start := 0
-
 	for i < len(text) {
 		matched_sp := false
 		if text[i] == '<' {
@@ -346,10 +353,10 @@ encode :: proc(tok: ^Tokenizer, text: string, allocator := context.allocator) ->
 					if i > seg_start {
 						pieces := pretokenize_qwen(text[seg_start:i])
 						for p in pieces {
-							encode_piece_bpe(tok, p, &ids)
+							encode_piece_bpe(tok, p, out_ids)
 						}
 					}
-					append(&ids, sp.id)
+					append(out_ids, sp.id)
 					i += len(sp.text)
 					seg_start = i
 					matched_sp = true
@@ -364,9 +371,22 @@ encode :: proc(tok: ^Tokenizer, text: string, allocator := context.allocator) ->
 	if seg_start < len(text) {
 		pieces := pretokenize_qwen(text[seg_start:])
 		for p in pieces {
-			encode_piece_bpe(tok, p, &ids)
+			encode_piece_bpe(tok, p, out_ids)
 		}
 	}
+}
+
+encode_special :: proc(tok: ^Tokenizer, name: string, out_ids: ^[dynamic]u32) {
+	if id, ok := tok.token_to_id[name]; ok {
+		append(out_ids, id)
+	} else {
+		encode_into(tok, name, out_ids, allow_special = true)
+	}
+}
+
+encode :: proc(tok: ^Tokenizer, text: string, allocator := context.allocator, allow_special := true) -> []u32 {
+	ids := make([dynamic]u32, allocator)
+	encode_into(tok, text, &ids, allow_special)
 	return ids[:]
 }
 

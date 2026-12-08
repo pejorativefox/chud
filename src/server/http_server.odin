@@ -1,0 +1,673 @@
+package chud_server
+
+import "core:fmt"
+import "core:net"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+
+import "../cpu"
+import "../model"
+import "../quant"
+import "../tokenizer"
+import cvk "../vk"
+
+foreign import libc "system:c"
+@(default_calling_convention = "c")
+foreign libc {
+	signal :: proc(sig: i32, handler: rawptr) -> rawptr ---
+}
+
+SIGPIPE :: i32(13)
+SIG_IGN :: rawptr(uintptr(1))
+
+Server_Config :: struct {
+	host:        string,
+	port:        int,
+	model_alias: string,
+	is_qwen4:    bool,
+}
+
+Server_State :: struct {
+	cfg:         Server_Config,
+	ctx:         ^cvk.Context,
+	qb:          ^quant.Quant_Backend,
+	tok:         ^tokenizer.Tokenizer,
+	pool:        ^cpu.Thread_Pool,
+	q4:          ^model.Qwen4_Model,
+	q35:         ^model.Qwen35_Model,
+
+	// 3-level prefix cache for Qwen4 multi-turn agent sessions:
+	//   L1: live_tokens (0 ms, append-only exact match)
+	//   L2: prev_prompt_snap (~4 ms, end of previous turn's prefill -> immune to assistant re-encoding drift!)
+	//   L3: sys_snap (~4 ms, static system + tools header -> fast /new or branch!)
+	live_tokens:      [dynamic]u32,
+	prev_prompt_snap: model.Qwen4_State_Snapshot,
+	sys_snap:         model.Qwen4_State_Snapshot,
+	req_counter:      u64,
+}
+
+HTTP_Request :: struct {
+	method: string,
+	path:   string,
+	body:   []u8,
+}
+
+@(private)
+send_all :: proc(sock: net.TCP_Socket, data: []u8) -> bool {
+	sent := 0
+	for sent < len(data) {
+		n, err := net.send_tcp(sock, data[sent:])
+		if err != nil || n <= 0 {
+			return false
+		}
+		sent += n
+	}
+	return true
+}
+
+@(private)
+send_str :: proc(sock: net.TCP_Socket, s: string) -> bool {
+	return send_all(sock, transmute([]u8)s)
+}
+
+@(private)
+send_json_response :: proc(sock: net.TCP_Socket, status_code: int, status_text: string, body: string) {
+	hdr := fmt.tprintf(
+		"HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n",
+		status_code, status_text, len(body),
+	)
+	if send_str(sock, hdr) {
+		_ = send_str(sock, body)
+	}
+}
+
+@(private)
+send_error_json :: proc(sock: net.TCP_Socket, status_code: int, status_text: string, msg: string) {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"error":{"message":`)
+	write_json_string(&b, msg)
+	strings.write_string(&b, `,"type":"invalid_request_error"}}`)
+	send_json_response(sock, status_code, status_text, strings.to_string(b))
+}
+
+@(private)
+decode_chunked_body :: proc(raw: []u8, allocator := context.allocator) -> (out: []u8, complete: bool) {
+	res := make([dynamic]u8, 0, len(raw), allocator)
+	i := 0
+	for {
+		nl := -1
+		for k := i; k + 1 < len(raw); k += 1 {
+			if raw[k] == '\r' && raw[k + 1] == '\n' {
+				nl = k
+				break
+			}
+		}
+		if nl < 0 {
+			delete(res)
+			return nil, false
+		}
+		len_str := strings.trim_space(string(raw[i:nl]))
+		if semi := strings.index_byte(len_str, ';'); semi >= 0 {
+			len_str = strings.trim_space(len_str[:semi])
+		}
+		chunk_sz, ok := strconv.parse_uint(len_str, 16)
+		if !ok {
+			delete(res)
+			return nil, false
+		}
+		i = nl + 2
+		if chunk_sz == 0 {
+			// Verify trailing CRLF
+			if i + 2 <= len(raw) {
+				return res[:], true
+			}
+			delete(res)
+			return nil, false
+		}
+		if i + int(chunk_sz) + 2 > len(raw) {
+			delete(res)
+			return nil, false
+		}
+		append(&res, ..raw[i : i + int(chunk_sz)])
+		i += int(chunk_sz) + 2
+	}
+}
+
+@(private)
+read_http_request :: proc(sock: net.TCP_Socket) -> (req: HTTP_Request, ok: bool) {
+	raw := make([dynamic]u8, 0, 16384)
+	defer delete(raw)
+	tmp: [16384]u8
+
+	hdr_end := -1
+	content_len := -1
+	is_chunked := false
+
+	for {
+		if hdr_end >= 0 {
+			body_have := len(raw) - hdr_end
+			if !is_chunked {
+				need := max(content_len, 0)
+				if body_have >= need do break
+			} else {
+				decoded, done := decode_chunked_body(raw[hdr_end:])
+				if done {
+					req.body = decoded
+					return req, true
+				}
+			}
+		}
+
+		n, err := net.recv_tcp(sock, tmp[:])
+		if err != nil || n <= 0 {
+			break
+		}
+		append(&raw, ..tmp[:n])
+
+		if hdr_end < 0 {
+			s := string(raw[:])
+			if idx := strings.index(s, "\r\n\r\n"); idx >= 0 {
+				hdr_end = idx + 4
+				hdr_text := s[:idx]
+				lines := strings.split(hdr_text, "\r\n", context.temp_allocator)
+				if len(lines) == 0 do return req, false
+				parts := strings.split(lines[0], " ", context.temp_allocator)
+				if len(parts) < 2 do return req, false
+				req.method = strings.clone(parts[0])
+				path := parts[1]
+				if q := strings.index_byte(path, '?'); q >= 0 do path = path[:q]
+				req.path = strings.clone(path)
+
+				for line in lines[1:] {
+					colon := strings.index_byte(line, ':')
+					if colon < 0 do continue
+					k := strings.to_lower(strings.trim_space(line[:colon]), context.temp_allocator)
+					v := strings.trim_space(line[colon + 1:])
+					if k == "content-length" {
+						cl, cl_ok := strconv.parse_int(v)
+						if cl_ok do content_len = cl
+					} else if k == "transfer-encoding" {
+						if strings.contains(strings.to_lower(v, context.temp_allocator), "chunked") {
+							is_chunked = true
+						}
+					}
+				}
+			}
+		}
+
+		// Safety cap: 64 MiB request body
+		if len(raw) > 64 * 1024 * 1024 {
+			return req, false
+		}
+	}
+
+	if hdr_end < 0 do return req, false
+	if is_chunked {
+		decoded, done := decode_chunked_body(raw[hdr_end:])
+		if !done do return req, false
+		req.body = decoded
+		return req, true
+	}
+
+	if content_len > 0 && hdr_end + content_len <= len(raw) {
+		body_copy := make([]u8, content_len)
+		copy(body_copy, raw[hdr_end : hdr_end + content_len])
+		req.body = body_copy
+	} else if hdr_end < len(raw) {
+		body_copy := make([]u8, len(raw) - hdr_end)
+		copy(body_copy, raw[hdr_end:])
+		req.body = body_copy
+	}
+	return req, true
+}
+
+@(private)
+slices_equal_u32 :: proc(a, b: []u32) -> bool {
+	if len(a) != len(b) do return false
+	for i in 0 ..< len(a) {
+		if a[i] != b[i] do return false
+	}
+	return true
+}
+
+@(private)
+send_sse_chunk :: proc(sock: net.TCP_Socket, id_str: string, created: i64, model_name: string, delta_json: string, finish_reason: string, usage_json := "") -> bool {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `data: {"id":`)
+	write_json_string(&b, id_str)
+	fmt.sbprintf(&b, `,"object":"chat.completion.chunk","created":%d,"model":`, created)
+	write_json_string(&b, model_name)
+	strings.write_string(&b, `,"choices":[{"index":0,"delta":`)
+	strings.write_string(&b, delta_json)
+	strings.write_string(&b, `,"finish_reason":`)
+	if len(finish_reason) == 0 {
+		strings.write_string(&b, "null")
+	} else {
+		write_json_string(&b, finish_reason)
+	}
+	strings.write_string(&b, "}]")
+	if len(usage_json) > 0 {
+		strings.write_string(&b, `,"usage":`)
+		strings.write_string(&b, usage_json)
+	}
+	strings.write_string(&b, "}\n\n")
+	return send_str(sock, strings.to_string(b))
+}
+
+@(private)
+emit_sse_event :: proc(sock: net.TCP_Socket, id_str: string, created: i64, model_name: string, ev: Stream_Event) -> bool {
+	db := strings.builder_make(context.temp_allocator)
+	switch ev.kind {
+	case .REASONING:
+		strings.write_string(&db, `{"reasoning_content":`)
+		write_json_string(&db, ev.text)
+		strings.write_byte(&db, '}')
+	case .CONTENT:
+		strings.write_string(&db, `{"content":`)
+		write_json_string(&db, ev.text)
+		strings.write_byte(&db, '}')
+	case .TOOL_CALL:
+		strings.write_string(&db, `{"tool_calls":[{"index":`)
+		fmt.sbprintf(&db, "%d", ev.tool_idx)
+		strings.write_string(&db, `,"id":`)
+		write_json_string(&db, ev.tool_call.id)
+		strings.write_string(&db, `,"type":"function","function":{"name":`)
+		write_json_string(&db, ev.tool_call.name)
+		strings.write_string(&db, `,"arguments":`)
+		write_json_string(&db, ev.tool_call.arguments)
+		strings.write_string(&db, `}}]}`)
+	}
+	return send_sse_chunk(sock, id_str, created, model_name, strings.to_string(db), "")
+}
+
+@(private)
+handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: []u8) {
+	req, perr, ok := parse_chat_request(body)
+	if !ok {
+		send_error_json(sock, 400, "Bad Request", perr)
+		return
+	}
+	defer chat_request_destroy(&req)
+
+	model_name := req.model if len(req.model) > 0 else st.cfg.model_alias
+	prompt_ids, sys_prefix_len, thinking_open := encode_qwen_chat_prompt(st.tok, &req, st.cfg.is_qwen4)
+	defer delete(prompt_ids)
+
+	if len(prompt_ids) == 0 {
+		send_error_json(sock, 400, "Bad Request", "Prompt tokenized to 0 tokens")
+		return
+	}
+
+	max_ctx := int(st.q4.max_ctx) if st.cfg.is_qwen4 else int(st.q35.max_ctx)
+	if len(prompt_ids) >= max_ctx {
+		send_error_json(sock, 400, "Bad Request", fmt.tprintf("Prompt length %d exceeds max context %d", len(prompt_ids), max_ctx))
+		return
+	}
+
+	// 1. Prefill with 3-level Prefix Cache (L1 live -> L2 prev_prompt_snap -> L3 sys_snap -> Cold reset)
+	t_pre := time.now()
+	cached_prefix := 0
+	new_prefill_toks := 0
+
+	if st.cfg.is_qwen4 {
+		q4 := st.q4
+		if len(st.live_tokens) > 0 && len(prompt_ids) > len(st.live_tokens) && slices_equal_u32(prompt_ids[:len(st.live_tokens)], st.live_tokens[:]) {
+			// L1 hit: exact append-only continuation (0 ms restore)
+			cached_prefix = len(st.live_tokens)
+			new_prefill_toks = len(prompt_ids) - cached_prefix
+			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cached_prefix:], u32(cached_prefix)) {
+				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				return
+			}
+			append(&st.live_tokens, ..prompt_ids[cached_prefix:])
+		} else if st.prev_prompt_snap.valid && len(prompt_ids) > len(st.prev_prompt_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.prev_prompt_snap.tokens)], st.prev_prompt_snap.tokens[:]) {
+			// L2 hit: restore previous turn's end-of-prefill checkpoint (~4 ms)
+			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.prev_prompt_snap) {
+				send_error_json(sock, 500, "Internal Server Error", "Prev snapshot restore failed")
+				return
+			}
+			clear(&st.live_tokens)
+			append(&st.live_tokens, ..st.prev_prompt_snap.tokens[:])
+			cached_prefix = len(st.live_tokens)
+			new_prefill_toks = len(prompt_ids) - cached_prefix
+			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cached_prefix:], u32(cached_prefix)) {
+				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				return
+			}
+			append(&st.live_tokens, ..prompt_ids[cached_prefix:])
+		} else if st.sys_snap.valid && len(prompt_ids) > len(st.sys_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.sys_snap.tokens)], st.sys_snap.tokens[:]) {
+			// L3 hit: restore system+tools snapshot (~4 ms)
+			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.sys_snap) {
+				send_error_json(sock, 500, "Internal Server Error", "System snapshot restore failed")
+				return
+			}
+			clear(&st.live_tokens)
+			append(&st.live_tokens, ..st.sys_snap.tokens[:])
+			cached_prefix = len(st.live_tokens)
+			new_prefill_toks = len(prompt_ids) - cached_prefix
+			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cached_prefix:], u32(cached_prefix)) {
+				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				return
+			}
+			append(&st.live_tokens, ..prompt_ids[cached_prefix:])
+		} else {
+			// Cold reset
+			if !model.qwen4_reset_state(st.ctx, q4) {
+				send_error_json(sock, 500, "Internal Server Error", "State reset failed")
+				return
+			}
+			clear(&st.live_tokens)
+			new_prefill_toks = len(prompt_ids)
+			if sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids) {
+				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[:sys_prefix_len], 0) {
+					send_error_json(sock, 500, "Internal Server Error", "System prefix prefill failed")
+					return
+				}
+				_ = model.qwen4_save_snapshot(st.ctx, q4, prompt_ids[:sys_prefix_len], &st.sys_snap)
+				append(&st.live_tokens, ..prompt_ids[:sys_prefix_len])
+				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[sys_prefix_len:], u32(sys_prefix_len)) {
+					send_error_json(sock, 500, "Internal Server Error", "Prompt prefill failed")
+					return
+				}
+				append(&st.live_tokens, ..prompt_ids[sys_prefix_len:])
+			} else {
+				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids, 0) {
+					send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+					return
+				}
+				append(&st.live_tokens, ..prompt_ids)
+			}
+		}
+		// Always snapshot end-of-prefill state (~4 ms) so next turn hits L2 even if assistant formatting shifts 1 token!
+		_ = model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &st.prev_prompt_snap)
+	} else {
+		// Qwen3.5 fallback
+		if !model.qwen35_reset_state(st.ctx, st.q35) {
+			send_error_json(sock, 500, "Internal Server Error", "State reset failed")
+			return
+		}
+		new_prefill_toks = len(prompt_ids)
+		for i in 0 ..< len(prompt_ids) {
+			is_last := (i == len(prompt_ids) - 1)
+			if !model.qwen35_forward_token(st.ctx, st.qb, st.q35, prompt_ids[i], u32(i), is_last) {
+				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				return
+			}
+		}
+	}
+	pre_ms := time.duration_milliseconds(time.since(t_pre))
+
+	// 2. Prepare streaming or non-streaming generation
+	st.req_counter += 1
+	now_s := time.to_unix_seconds(time.now())
+	cmpl_id := fmt.aprintf("chatcmpl-chud-%d-%d", now_s, st.req_counter)
+	defer delete(cmpl_id)
+	seed := req.seed if req.has_seed else u64(time.now()._nsec ~ i64(st.req_counter * 0x9E3779B97F4A7C15))
+	sampler := model.sampler_init(req.temperature <= 0.0, req.temperature, req.top_p, req.top_k, seed)
+
+	parser := stream_parser_init(thinking_open, &req.tool_param_types)
+	defer stream_parser_destroy(&parser)
+
+	// Non-streaming accumulators
+	acc_reasoning := strings.builder_make()
+	defer strings.builder_destroy(&acc_reasoning)
+	acc_content := strings.builder_make()
+	defer strings.builder_destroy(&acc_content)
+	acc_tools := make([dynamic]Tool_Call_Info)
+	defer {
+		for &tc in acc_tools {
+			delete(tc.id)
+			delete(tc.name)
+			delete(tc.arguments)
+		}
+		delete(acc_tools)
+	}
+
+	if req.stream {
+		sse_hdr := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+		if !send_str(sock, sse_hdr) do return
+		if !send_sse_chunk(sock, cmpl_id, now_s, model_name, `{"role":"assistant"}`, "") do return
+	}
+
+	t_dec := time.now()
+	logits := st.q4.logits_host if st.cfg.is_qwen4 else st.q35.logits_host
+	pos := u32(len(prompt_ids))
+	gen_count := 0
+	max_gen := min(req.max_tokens, max_ctx - int(pos))
+	finish_reason := "stop"
+	client_alive := true
+
+	events := make([dynamic]Stream_Event, 0, 8, context.temp_allocator)
+
+	// Rolling text tail for optional user stop sequences
+	stop_tail := make([dynamic]u8, 0, 128)
+	defer delete(stop_tail)
+	max_stop_len := 0
+	for s in req.stop {
+		if len(s) > max_stop_len do max_stop_len = len(s)
+	}
+
+	next_id := model.sample_logits(&sampler, logits)
+	for gen_count < max_gen {
+		if next_id == st.tok.eos_id || (st.tok.has_im_tokens && next_id == st.tok.im_end_id) {
+			finish_reason = "stop"
+			break
+		}
+
+		piece := tokenizer.decode_token(st.tok, next_id, context.temp_allocator)
+		gen_count += 1
+
+		// Check user stop strings (if provided)
+		hit_stop := false
+		if max_stop_len > 0 {
+			for i in 0 ..< len(piece) do append(&stop_tail, piece[i])
+			ts := string(stop_tail[:])
+			for stp in req.stop {
+				if strings.contains(ts, stp) {
+					hit_stop = true
+					break
+				}
+			}
+			if len(stop_tail) > max_stop_len * 2 {
+				shift_buf(&stop_tail, len(stop_tail) - max_stop_len * 2)
+			}
+		}
+
+		clear(&events)
+		if !hit_stop {
+			stream_parser_feed(&parser, piece, &events)
+		}
+		for ev in events {
+			if req.stream {
+				if !emit_sse_event(sock, cmpl_id, now_s, model_name, ev) {
+					client_alive = false
+					break
+				}
+			} else {
+				switch ev.kind {
+				case .REASONING: strings.write_string(&acc_reasoning, ev.text)
+				case .CONTENT:   strings.write_string(&acc_content, ev.text)
+				case .TOOL_CALL:
+					append(&acc_tools, Tool_Call_Info {
+						id        = strings.clone(ev.tool_call.id),
+						name      = strings.clone(ev.tool_call.name),
+						arguments = strings.clone(ev.tool_call.arguments),
+					})
+				}
+			}
+		}
+		if !client_alive || hit_stop {
+			break
+		}
+		if gen_count >= max_gen {
+			finish_reason = "length"
+			break
+		}
+
+		// Advance model state by 1 token (keeping live_tokens in exact sync for next-turn prefix reuse!)
+		if st.cfg.is_qwen4 {
+			if !model.qwen4_forward_token(st.ctx, st.qb, st.pool, st.q4, next_id, pos, true) {
+				break
+			}
+			append(&st.live_tokens, next_id)
+		} else {
+			if !model.qwen35_forward_token(st.ctx, st.qb, st.q35, next_id, pos, true) {
+				break
+			}
+		}
+		pos += 1
+		next_id = model.sample_logits(&sampler, logits)
+
+		// Periodically reset temp allocator during long generations so memory stays flat
+		if (gen_count & 63) == 0 {
+			free_all(context.temp_allocator)
+			events = make([dynamic]Stream_Event, 0, 8, context.temp_allocator)
+		}
+	}
+
+	// Flush any buffered parser tail
+	clear(&events)
+	stream_parser_flush(&parser, &events)
+	if client_alive {
+		for ev in events {
+			if req.stream {
+				if !emit_sse_event(sock, cmpl_id, now_s, model_name, ev) {
+					client_alive = false
+					break
+				}
+			} else {
+				switch ev.kind {
+				case .REASONING: strings.write_string(&acc_reasoning, ev.text)
+				case .CONTENT:   strings.write_string(&acc_content, ev.text)
+				case .TOOL_CALL:
+					append(&acc_tools, Tool_Call_Info {
+						id        = strings.clone(ev.tool_call.id),
+						name      = strings.clone(ev.tool_call.name),
+						arguments = strings.clone(ev.tool_call.arguments),
+					})
+				}
+			}
+		}
+	}
+
+	if parser.tool_count > 0 && finish_reason == "stop" {
+		finish_reason = "tool_calls"
+	}
+
+	dec_ms := time.duration_milliseconds(time.since(t_dec))
+	ub := strings.builder_make(context.temp_allocator)
+	strings.write_string(&ub, `{"prompt_tokens":`)
+	fmt.sbprintf(&ub, "%d", len(prompt_ids))
+	strings.write_string(&ub, `,"completion_tokens":`)
+	fmt.sbprintf(&ub, "%d", gen_count)
+	strings.write_string(&ub, `,"total_tokens":`)
+	fmt.sbprintf(&ub, "%d", len(prompt_ids) + gen_count)
+	strings.write_byte(&ub, '}')
+	usage_json := strings.to_string(ub)
+
+	if req.stream {
+		if client_alive {
+			_ = send_sse_chunk(sock, cmpl_id, now_s, model_name, "{}", finish_reason, usage_json)
+			_ = send_str(sock, "data: [DONE]\n\n")
+		}
+	} else {
+		rb := strings.builder_make(context.temp_allocator)
+		strings.write_string(&rb, `{"id":`)
+		write_json_string(&rb, cmpl_id)
+		fmt.sbprintf(&rb, `,"object":"chat.completion","created":%d,"model":`, now_s)
+		write_json_string(&rb, model_name)
+		strings.write_string(&rb, `,"choices":[{"index":0,"message":{"role":"assistant","content":`)
+		c_str := strings.to_string(acc_content)
+		if len(c_str) == 0 && len(acc_tools) > 0 {
+			strings.write_string(&rb, "null")
+		} else {
+			write_json_string(&rb, c_str)
+		}
+		r_str := strings.to_string(acc_reasoning)
+		if len(r_str) > 0 {
+			strings.write_string(&rb, `,"reasoning_content":`)
+			write_json_string(&rb, r_str)
+		}
+		if len(acc_tools) > 0 {
+			strings.write_string(&rb, `,"tool_calls":[`)
+			for tc, idx in acc_tools {
+				if idx > 0 do strings.write_byte(&rb, ',')
+				strings.write_string(&rb, `{"id":`)
+				write_json_string(&rb, tc.id)
+				strings.write_string(&rb, `,"type":"function","function":{"name":`)
+				write_json_string(&rb, tc.name)
+				strings.write_string(&rb, `,"arguments":`)
+				write_json_string(&rb, tc.arguments)
+				strings.write_string(&rb, `}}`)
+			}
+			strings.write_byte(&rb, ']')
+		}
+		strings.write_string(&rb, `},"finish_reason":`)
+		write_json_string(&rb, finish_reason)
+		strings.write_string(&rb, `}],"usage":`)
+		strings.write_string(&rb, usage_json)
+		strings.write_byte(&rb, '}')
+		send_json_response(sock, 200, "OK", strings.to_string(rb))
+	}
+
+	pre_tps := f64(new_prefill_toks) / max(pre_ms / 1000.0, 1e-6)
+	dec_tps := f64(max(gen_count - 1, 1)) / max(dec_ms / 1000.0, 1e-6)
+	fmt.printf("[server] POST /v1/chat/completions | prompt=%d (cached=%d, new=%d in %.0fms, %.1f tok/s) | gen=%d in %.0fms (%.1f tok/s) | tools=%d finish=%s%s\n",
+		len(prompt_ids), cached_prefix, new_prefill_toks, pre_ms, pre_tps,
+		gen_count, dec_ms, dec_tps, parser.tool_count, finish_reason,
+		"" if client_alive else " [ABORTED]")
+}
+
+run_http_server :: proc(st: ^Server_State) -> bool {
+	signal(SIGPIPE, SIG_IGN)
+
+	addr, a_ok := net.parse_ip4_address(st.cfg.host)
+	if !a_ok {
+		addr = net.IP4_Loopback
+	}
+	ep := net.Endpoint{address = addr, port = st.cfg.port}
+	listen_sock, lerr := net.listen_tcp(ep)
+	if lerr != nil {
+		fmt.eprintf("[server ERROR] Failed to listen on %s:%d: %v\n", st.cfg.host, st.cfg.port, lerr)
+		return false
+	}
+	defer net.close(listen_sock)
+
+	fmt.printf("[server] Listening on http://%s:%d/v1 (model=%s, arch=%s, ctx=%d)\n",
+		st.cfg.host, st.cfg.port, st.cfg.model_alias,
+		"qwen4exp" if st.cfg.is_qwen4 else "qwen35",
+		st.q4.max_ctx if st.cfg.is_qwen4 else st.q35.max_ctx)
+
+	for {
+		client, _, aerr := net.accept_tcp(listen_sock)
+		if aerr != nil {
+			continue
+		}
+
+		free_all(context.temp_allocator)
+		req, rok := read_http_request(client)
+		if rok {
+			if req.method == "OPTIONS" {
+				send_json_response(client, 200, "OK", "")
+			} else if req.method == "GET" && (req.path == "/health" || req.path == "/v1/health") {
+				send_json_response(client, 200, "OK", `{"status":"ok"}`)
+			} else if req.method == "GET" && req.path == "/v1/models" {
+				mb := strings.builder_make(context.temp_allocator)
+				strings.write_string(&mb, `{"object":"list","data":[{"id":`)
+				write_json_string(&mb, st.cfg.model_alias)
+				strings.write_string(&mb, `,"object":"model","owned_by":"chud"}]}`)
+				send_json_response(client, 200, "OK", strings.to_string(mb))
+			} else if req.method == "POST" && req.path == "/v1/chat/completions" {
+				handle_chat_completions(st, client, req.body)
+			} else {
+				send_error_json(client, 404, "Not Found", fmt.tprintf("Unknown endpoint %s %s", req.method, req.path))
+			}
+			delete(req.method)
+			delete(req.path)
+			delete(req.body)
+		}
+		net.close(client)
+		free_all(context.temp_allocator)
+	}
+}

@@ -12,6 +12,7 @@ import "cpu"
 import "gguf"
 import "model"
 import "quant"
+import "server"
 import "tokenizer"
 import cvk "vk"
 
@@ -35,6 +36,10 @@ CLI_Args :: struct {
 	temp:          f32,
 	top_p:         f32,
 	top_k:         int,
+	serve:         bool,
+	host:          string,
+	port:          int,
+	alias:         string,
 }
 
 parse_args :: proc() -> CLI_Args {
@@ -46,6 +51,8 @@ parse_args :: proc() -> CLI_Args {
 		temp          = 0.7,
 		top_p         = 0.95,
 		top_k         = 20,
+		host          = "127.0.0.1",
+		port          = 8095,
 	}
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -68,6 +75,14 @@ parse_args :: proc() -> CLI_Args {
 			a.chat = true
 		case "--bench":
 			a.bench = true
+		case "--serve":
+			a.serve = true
+		case "--host":
+			if i + 1 < len(args) { i += 1; a.host = args[i] }
+		case "--port":
+			if i + 1 < len(args) { i += 1; a.port, _ = strconv.parse_int(args[i]) }
+		case "--alias":
+			if i + 1 < len(args) { i += 1; a.alias = args[i] }
 		case "--model":
 			if i + 1 < len(args) { i += 1; a.model_path = args[i] }
 		case "--prompt":
@@ -105,6 +120,7 @@ print_usage :: proc() {
 	fmt.println("  ./chud --test-quant")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
 	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--kv-f16] [--ctx-size 4096] [--chat] [--bench]")
+	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--threads 8]")
 }
 
 run_test_vk :: proc(ctx: ^cvk.Context) -> bool {
@@ -235,6 +251,18 @@ run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
 	if !m_ok do return false
 	defer model.qwen35_destroy(ctx, &m)
 
+	if args.serve {
+		alias := args.alias if len(args.alias) > 0 else "qwen35-4b"
+		st := server.Server_State {
+			cfg      = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = false},
+			ctx      = ctx,
+			qb       = &qb,
+			tok      = &tok,
+			q35      = &m,
+		}
+		return server.run_http_server(&st)
+	}
+
 	prompt_text := args.prompt if len(args.prompt) > 0 else "The capital of France is"
 	if args.chat {
 		prompt_text = fmt.tprintf("<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", prompt_text)
@@ -312,6 +340,25 @@ run_model_qwen4 :: proc(
 	m, m_ok := model.qwen4_load(ctx, g, args.ctx_size, cache_mib, args.kv_f16)
 	if !m_ok do return false
 	defer model.qwen4_destroy(ctx, &m)
+
+	if args.serve {
+		alias := args.alias if len(args.alias) > 0 else "qwen4-35b"
+		st := server.Server_State {
+			cfg         = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = true},
+			ctx         = ctx,
+			qb          = qb,
+			tok         = tok,
+			pool        = pool,
+			q4          = &m,
+			live_tokens = make([dynamic]u32, 0, 8192),
+		}
+		defer {
+			delete(st.live_tokens)
+			model.qwen4_snapshot_destroy(&st.prev_prompt_snap)
+			model.qwen4_snapshot_destroy(&st.sys_snap)
+		}
+		return server.run_http_server(&st)
+	}
 
 	prompt_text := args.prompt if len(args.prompt) > 0 else "The capital of France is"
 	if args.chat {

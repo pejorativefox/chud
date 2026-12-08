@@ -4,14 +4,14 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
 
-// Lightning Indexer pool scorer: scores each completed 4-token pool p in [0..n_pool):
-//   score[p] = (1/sqrt(128)) * sum_{h=0..3} max(0.0, dot(q_idx[h], pool_k[p]))
-// Dispatch gx = (n_pool + 3) / 4, local_size_x = 32, local_size_y = 4 (1 Wave32 per pool).
+// Lightning Indexer pool scorer: scores each completed 4-token pool p in [0..n_pool) for each token b in [0..batch_size):
+//   score[b, p] = (1/sqrt(128)) * sum_{h=0..3} max(0.0, dot(q_idx[b, h], pool_k[p]))
+// Dispatch gx = (n_pool + 3) / 4, gy = batch_size (1..256), local_size_x = 32, local_size_y = 4 (1 Wave32 per pool).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer QIdxBuf   { float q[]; } Q_IDX;   // [4 * 128]
+layout(set = 0, binding = 0) readonly buffer QIdxBuf   { float q[]; } Q_IDX;    // [B * 4 * 128]
 layout(set = 0, binding = 1) readonly buffer PoolKBuf  { uint8_t b[]; } POOL_K; // F16 [n_pool * 128]
-layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float s[]; } SCORES;
+layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float s[]; } SCORES;   // [B * n_pool]
 
 layout(push_constant) uniform QsaIndexPush {
     uint n_pool;
@@ -27,16 +27,18 @@ float rd_f16(uint off) {
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint p    = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint b    = gl_WorkGroupID.y;
     if (p >= pc.n_pool) return;
 
     float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
     uint p_base = p * pc.idx_dim;
+    uint q_base = b * 4u * pc.idx_dim;
     for (uint i = lane; i < pc.idx_dim; i += 32u) {
         float kv = rd_f16((p_base + i) * 2u);
-        d0 += Q_IDX.q[0u * pc.idx_dim + i] * kv;
-        d1 += Q_IDX.q[1u * pc.idx_dim + i] * kv;
-        d2 += Q_IDX.q[2u * pc.idx_dim + i] * kv;
-        d3 += Q_IDX.q[3u * pc.idx_dim + i] * kv;
+        d0 += Q_IDX.q[q_base + 0u * pc.idx_dim + i] * kv;
+        d1 += Q_IDX.q[q_base + 1u * pc.idx_dim + i] * kv;
+        d2 += Q_IDX.q[q_base + 2u * pc.idx_dim + i] * kv;
+        d3 += Q_IDX.q[q_base + 3u * pc.idx_dim + i] * kv;
     }
     d0 = subgroupAdd(d0);
     d1 = subgroupAdd(d1);
@@ -45,6 +47,6 @@ void main() {
 
     if (lane == 0u) {
         float score = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * pc.scale;
-        SCORES.s[p] = score;
+        SCORES.s[b * pc.n_pool + p] = score;
     }
 }
