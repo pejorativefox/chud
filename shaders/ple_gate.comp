@@ -1,11 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// PLE per-stream signed-sqrt-gated value broadcast:
-//   s[c] = dot(K_norm[c], Q_norm[c]) / sqrt(dim)
-//   gate[c] = sigmoid(sign(s[c]) * sqrt(max(|s[c]|, 1e-6)))
-//   gated[c*dim + i] = V[i] * gate[c]
-// Dispatch gx = hc (4), local_size_x = 256.
+// PLE per-stream signed-sqrt-gated value broadcast for `batch_size` tokens.
+// Dispatch gx = hc (4), gy = batch_size, local_size_x = 256.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer KeyBuf   { float k[]; } K;
@@ -15,6 +12,7 @@ layout(set = 0, binding = 3) writeonly buffer OutBuf  { float g[]; } G;
 
 layout(push_constant) uniform PleGatePush {
     uint stream_dim; // 2048
+    uint hc;         // 4
 } pc;
 
 shared float sg_sums[8];
@@ -22,8 +20,10 @@ shared float sh_gate;
 
 void main() {
     uint c    = gl_WorkGroupID.x;
+    uint b    = gl_WorkGroupID.y;
     uint tid  = gl_LocalInvocationID.x;
-    uint base = c * pc.stream_dim;
+    uint base = (b * pc.hc + c) * pc.stream_dim;
+    uint vbase = b * pc.stream_dim;
 
     float acc = 0.0;
     for (uint i = tid; i < pc.stream_dim; i += 256u) {
@@ -45,6 +45,6 @@ void main() {
 
     float gate = sh_gate;
     for (uint i = tid; i < pc.stream_dim; i += 256u) {
-        G.g[base + i] = V.v[i] * gate;
+        G.g[base + i] = V.v[vbase + i] * gate;
     }
 }

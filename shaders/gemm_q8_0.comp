@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GEMM_LDS_TILED
+#include "common.glsl"
+
+// 4 Q8_0 blocks (128 cols) per LDS tile -> 8 KB LDS (high CU occupancy) + 4x fewer barriers + zero bank conflicts!
+shared float x_tile[16][4][32];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.x * 8u + sy;
+    uint b0   = gl_WorkGroupID.z * 16u;
+    if (b0 >= pc.batch_size) return;
+    uint m_rem = min(16u, pc.batch_size - b0);
+    bool active_row = (row < pc.rows);
+
+    uint nb = pc.cols >> 5u;
+    uint row_off = row * nb * 34u;
+    float acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    // Split the 8 waves (sy=0..7) as 4 sub-blocks x 2 token-halves for 2x faster cooperative load!
+    uint ld_s  = sy & 3u;
+    uint ld_t0 = (sy >> 2u) * 8u;
+
+    for (uint b_base = 0u; b_base < nb; b_base += 4u) {
+        uint n_sub = min(4u, nb - b_base);
+        if (ld_s < n_sub) {
+            uint col = (b_base + ld_s) * 32u + lane;
+            uint t_end = min(ld_t0 + 8u, m_rem);
+            for (uint t = ld_t0; t < t_end; ++t) {
+                x_tile[t][ld_s][lane] = X.x[(b0 + t) * pc.cols + col];
+            }
+        }
+        barrier();
+
+        if (active_row) {
+            if (m_rem == 16u) {
+                for (uint s = 0u; s < n_sub; ++s) {
+                    uint blk = row_off + (b_base + s) * 34u;
+                    float w = rd_f16(blk) * float(rd_i8(blk + 2u + lane));
+                    for (uint t = 0u; t < 16u; ++t) {
+                        acc[t] += w * x_tile[t][s][lane];
+                    }
+                }
+            } else {
+                for (uint s = 0u; s < n_sub; ++s) {
+                    uint blk = row_off + (b_base + s) * 34u;
+                    float w = rd_f16(blk) * float(rd_i8(blk + 2u + lane));
+                    for (uint t = 0u; t < m_rem; ++t) {
+                        acc[t] += w * x_tile[t][s][lane];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    store_gemm16_result(row, b0, m_rem, lane, acc);
+}

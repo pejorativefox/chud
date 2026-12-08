@@ -144,8 +144,8 @@ qwen35_load :: proc(
 	p_ok: bool
 	m.p_rmsnorm,  p_ok = cvk.get_pipeline(ctx, "rmsnorm",         3, 2 * size_of(u32), true); if !p_ok do return m, false
 	m.p_embed,    p_ok = cvk.get_pipeline(ctx, "embed_q6_k",      2, 2 * size_of(u32), true); if !p_ok do return m, false
-	m.p_conv1d,   p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d", 4, size_of(u32),     true); if !p_ok do return m, false
-	m.p_deltanet, p_ok = cvk.get_pipeline(ctx, "deltanet_step",   9, 7 * size_of(u32), true); if !p_ok do return m, false
+	m.p_conv1d,   p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d", 4, 3 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_deltanet, p_ok = cvk.get_pipeline(ctx, "deltanet_step",   9, 11 * size_of(u32), true); if !p_ok do return m, false
 	m.p_qk_rope,  p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",    7, 7 * size_of(u32), true); if !p_ok do return m, false
 	m.p_kv_write, p_ok = cvk.get_pipeline(ctx, "kv_write",        4, 4 * size_of(u32), true); if !p_ok do return m, false
 	m.p_attn,     p_ok = cvk.get_pipeline(ctx, "attn_decode",     5, 6 * size_of(u32), true); if !p_ok do return m, false
@@ -366,13 +366,18 @@ qwen35_forward_token :: proc(
 			cvk.cmd_compute_barrier(cmd)
 
 			// Causal depthwise Conv1D (k=4) + SiLU
-			c_ch := conv_ch
+			Conv_Push :: struct { channels, batch_size, x_stride: u32 }
+			cp_dn := Conv_Push{channels = conv_ch, batch_size = 1, x_stride = conv_ch}
 			conv_bufs := [4]cvk.Buffer_Slice{qkv_sl, lyr.dn_conv1d, lyr.dn_conv_st, qkv_c_sl}
-			if !cvk.cmd_dispatch(ctx, cmd, m.p_conv1d, conv_bufs[:], &c_ch, size_of(u32), (conv_ch + 255) / 256) do return false
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_conv1d, conv_bufs[:], &cp_dn, size_of(Conv_Push), (conv_ch + 255) / 256) do return false
 			cvk.cmd_compute_barrier(cmd)
 
 			// Fused DeltaNet recurrent step + Gated RMSNorm
-			Delta_Push :: struct { n_qk, n_v, d_head, repeat_mode, gate_is_sigmoid, alpha_offset: u32, eps: f32 }
+			Delta_Push :: struct {
+				n_qk, n_v, d_head, repeat_mode, gate_is_sigmoid, alpha_offset: u32,
+				batch_size, z_stride, z_offset, ba_stride: u32,
+				eps: f32,
+			}
 			dp := Delta_Push {
 				n_qk            = u32(m.hp.ssm_group_count),
 				n_v             = u32(m.hp.ssm_time_step_rank),
@@ -380,6 +385,10 @@ qwen35_forward_token :: proc(
 				repeat_mode     = m.repeat_mode,
 				gate_is_sigmoid = 0,
 				alpha_offset    = 0,
+				batch_size      = 1,
+				z_stride        = u32(m.hp.ssm_inner_size),
+				z_offset        = 0,
+				ba_stride       = u32(m.hp.ssm_time_step_rank),
 				eps             = m.hp.rms_eps,
 			}
 			dn_bufs := [9]cvk.Buffer_Slice {

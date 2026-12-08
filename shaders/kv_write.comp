@@ -5,8 +5,8 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
 
-// Writes K and V vectors for the current token position into the KV cache (supports F16 or Q4_0).
-// Dispatch gx = n_kv_heads * (head_dim / 32) = 4 * 8 = 32 workgroups, gy = 2 (0=K, 1=V), local_size_x = 32.
+// Writes K and V vectors for `batch_size` tokens into KV cache (F16 or GGML Q4_0).
+// Dispatch gx = blocks_per_tok, gy = 2 (0=K, 1=V), gz = batch_size, local_size_x = 32.
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer KIn     { float d[]; } K_IN;
@@ -16,27 +16,30 @@ layout(set = 0, binding = 3) writeonly buffer VCache { uint8_t b[]; } V_CACHE;
 
 layout(push_constant) uniform KvWritePush {
     uint n_kv_heads;
-    uint head_dim;    // 256
-    uint pos;
-    uint use_f16;     // 1 = F16 (64B/32 elems), 0 = Q4_0 (18B/32 elems)
+    uint head_dim;
+    uint pos;     // starting position for batch[0]
+    uint use_f16;
 } pc;
 
 shared uint q_nib[32];
 
 void main() {
-    uint blk_global = gl_WorkGroupID.x; // 0 .. n_kv_heads * (head_dim/32) - 1
-    uint is_v       = gl_WorkGroupID.y; // 0 = K, 1 = V
-    uint lane       = gl_LocalInvocationID.x; // 0..31
+    uint blk_global = gl_WorkGroupID.x;
+    uint is_v       = gl_WorkGroupID.y;
+    uint b          = gl_WorkGroupID.z;
+    uint lane       = gl_LocalInvocationID.x;
 
     uint blocks_per_tok = pc.n_kv_heads * (pc.head_dim >> 5u);
     if (blk_global >= blocks_per_tok) return;
 
-    uint elem_idx = blk_global * 32u + lane;
-    float v = (is_v == 0u) ? K_IN.d[elem_idx] : V_IN.d[elem_idx];
+    uint cur_pos  = pc.pos + b;
+    uint tok_dim  = blocks_per_tok * 32u;
+    uint in_idx   = b * tok_dim + blk_global * 32u + lane;
+    float v = (is_v == 0u) ? K_IN.d[in_idx] : V_IN.d[in_idx];
 
     if (pc.use_f16 != 0u) {
         uint hbits = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
-        uint off = (pc.pos * blocks_per_tok * 32u + elem_idx) * 2u;
+        uint off = (cur_pos * tok_dim + blk_global * 32u + lane) * 2u;
         if (is_v == 0u) {
             K_CACHE.b[off + 0u] = uint8_t(hbits & 0xFFu);
             K_CACHE.b[off + 1u] = uint8_t(hbits >> 8u);
@@ -45,9 +48,7 @@ void main() {
             V_CACHE.b[off + 1u] = uint8_t(hbits >> 8u);
         }
     } else {
-        // Exact GGML Q4_0 quantization per 32-element block (uses signed max-abs element / -8.0)
         float amax = subgroupMax(abs(v));
-        // Find the signed value whose abs == amax (lowest lane wins on tie)
         uint winner = subgroupBallotFindLSB(subgroupBallot(abs(v) == amax));
         float max_signed = subgroupBroadcast(v, winner);
         float d = max_signed / -8.0;
@@ -56,7 +57,7 @@ void main() {
         q_nib[lane] = uint(qi);
         barrier();
 
-        uint blk_off = (pc.pos * blocks_per_tok + blk_global) * 18u;
+        uint blk_off = (cur_pos * blocks_per_tok + blk_global) * 18u;
         if (lane == 0u) {
             uint dbits = packHalf2x16(vec2(d, 0.0)) & 0xFFFFu;
             if (is_v == 0u) {

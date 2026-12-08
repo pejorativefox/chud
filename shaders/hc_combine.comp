@@ -1,6 +1,6 @@
 #version 460
-// Hyper-Connections post-block combine: res_hc[c*dim + i] += (2 * sigmoid(inject[inj_off + c])) * (block_out[i] + extra_scale * extra[i]).
-// Dispatch gx = (stream_dim + 255) / 256, gy = hc (4).
+// Hyper-Connections post-block combine for `batch_size` tokens.
+// Dispatch gx = (stream_dim + 255) / 256, gy = hc (4), gz = batch_size.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) buffer ResHcBuf          { float r[]; } RES;
@@ -9,21 +9,24 @@ layout(set = 0, binding = 2) readonly buffer ExtraBuf { float e[]; } EXT;
 layout(set = 0, binding = 3) readonly buffer InjBuf   { float v[]; } INJ;
 
 layout(push_constant) uniform HcCombinePush {
-    uint stream_dim;  // 2048
-    uint hc;          // 4
-    uint inj_offset;  // 256 (after lo[0..255] in lo_inject[260])
-    float extra_scale; // 0.0 normally, 1.0 when fusing ReBAR CPU-miss partial sum!
+    uint stream_dim;   // 2048
+    uint hc;           // 4
+    uint inj_offset;   // 256
+    uint inj_stride;   // 260
+    float extra_scale; // 0.0 or 1.0
 } pc;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint c = gl_WorkGroupID.y;
+    uint b = gl_WorkGroupID.z;
     if (i >= pc.stream_dim || c >= pc.hc) return;
 
-    float w = 2.0 / (1.0 + exp(-INJ.v[pc.inj_offset + c]));
-    float val = BLK.b[i];
+    float w = 2.0 / (1.0 + exp(-INJ.v[b * pc.inj_stride + pc.inj_offset + c]));
+    uint bi = b * pc.stream_dim + i;
+    float val = BLK.b[bi];
     if (pc.extra_scale != 0.0) {
-        val += pc.extra_scale * EXT.e[i];
+        val += pc.extra_scale * EXT.e[bi];
     }
-    RES.r[c * pc.stream_dim + i] += w * val;
+    RES.r[(b * pc.hc + c) * pc.stream_dim + i] += w * val;
 }

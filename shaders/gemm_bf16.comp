@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GEMM_LDS_TILED
+#include "common.glsl"
+
+shared float x_tile[16][4][32];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.x * 8u + sy;
+    uint b0   = gl_WorkGroupID.z * 16u;
+    if (b0 >= pc.batch_size) return;
+    uint m_rem = min(16u, pc.batch_size - b0);
+    bool active_row = (row < pc.rows);
+
+    uint row_off = row * pc.cols * 2u;
+    float acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    uint ld_s  = sy & 3u;
+    uint ld_t0 = (sy >> 2u) * 8u;
+
+    for (uint c_base = 0u; c_base < pc.cols; c_base += 128u) {
+        uint col_ld = c_base + ld_s * 32u + lane;
+        uint t_end = min(ld_t0 + 8u, m_rem);
+        if (col_ld < pc.cols) {
+            for (uint t = ld_t0; t < t_end; ++t) {
+                x_tile[t][ld_s][lane] = X.x[(b0 + t) * pc.cols + col_ld];
+            }
+        } else {
+            for (uint t = ld_t0; t < t_end; ++t) {
+                x_tile[t][ld_s][lane] = 0.0;
+            }
+        }
+        barrier();
+
+        if (active_row) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint col = c_base + s * 32u + lane;
+                if (col >= pc.cols) break;
+                float w = rd_bf16(row_off + col * 2u);
+                for (uint t = 0u; t < m_rem; ++t) {
+                    acc[t] += w * x_tile[t][s][lane];
+                }
+            }
+        }
+        barrier();
+    }
+    store_gemm16_result(row, b0, m_rem, lane, acc);
+}

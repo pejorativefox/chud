@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GEMM_LDS_TILED
+#include "common.glsl"
+
+shared float x_tile[16][32];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y; // 0..7
+    uint row  = gl_WorkGroupID.x * 8u + sy;
+    uint b0   = gl_WorkGroupID.z * 16u;
+    if (b0 >= pc.batch_size) return;
+    uint m_rem = min(16u, pc.batch_size - b0);
+    bool active_row = (row < pc.rows);
+
+    uint row_off = row * pc.cols * 4u;
+    float acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    uint t0 = sy * 2u;
+    uint t1 = t0 + 1u;
+
+    for (uint c0 = 0u; c0 < pc.cols; c0 += 32u) {
+        uint col = c0 + lane;
+        if (col < pc.cols) {
+            if (t0 < m_rem) x_tile[t0][lane] = X.x[(b0 + t0) * pc.cols + col];
+            if (t1 < m_rem) x_tile[t1][lane] = X.x[(b0 + t1) * pc.cols + col];
+        } else {
+            if (t0 < m_rem) x_tile[t0][lane] = 0.0;
+            if (t1 < m_rem) x_tile[t1][lane] = 0.0;
+        }
+        barrier();
+
+        if (active_row && col < pc.cols) {
+            float w = uintBitsToFloat(rd_u32(row_off + col * 4u));
+            for (uint t = 0u; t < m_rem; ++t) {
+                acc[t] += w * x_tile[t][lane];
+            }
+        }
+        barrier();
+    }
+    store_gemm16_result(row, b0, m_rem, lane, acc);
+}

@@ -3,9 +3,7 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
 
-// PLE dilated depthwise causal conv1d (kernel=4, dilation=3, hist=9) with F16 weights + SiLU + fused add to res_hc:
-//   conv_out[c] = silu(st[c*9+0]*w[c*4+0] + st[c*9+3]*w[c*4+1] + st[c*9+6]*w[c*4+2] + norm[c]*w[c*4+3])
-//   res_hc[c] += gated[c] + conv_out[c]
+// PLE dilated depthwise causal conv1d (kernel=4, dilation=3, hist=9) for `batch_size` tokens in registers!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer NormBuf  { float x[]; } X;
@@ -15,7 +13,8 @@ layout(set = 0, binding = 3) buffer ConvState         { float s[]; } S;   // [hc
 layout(set = 0, binding = 4) buffer ResHcBuf          { float r[]; } RES;
 
 layout(push_constant) uniform PleConvPush {
-    uint channels; // 8192
+    uint channels;   // 8192
+    uint batch_size; // 1..64
 } pc;
 
 float rd_f16(uint idx) {
@@ -28,23 +27,26 @@ void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= pc.channels) return;
 
+    float w0 = rd_f16(c * 4u + 0u);
+    float w1 = rd_f16(c * 4u + 1u);
+    float w2 = rd_f16(c * 4u + 2u);
+    float w3 = rd_f16(c * 4u + 3u);
+
     uint sb = c * 9u;
-    float s0 = S.s[sb + 0u];
-    float s3 = S.s[sb + 3u];
-    float s6 = S.s[sb + 6u];
-    float x0 = X.x[c];
+    float st[9];
+    for (uint k = 0u; k < 9u; ++k) st[k] = S.s[sb + k];
 
-    float sum = s0 * rd_f16(c * 4u + 0u)
-              + s3 * rd_f16(c * 4u + 1u)
-              + s6 * rd_f16(c * 4u + 2u)
-              + x0 * rd_f16(c * 4u + 3u);
+    for (uint b = 0u; b < pc.batch_size; ++b) {
+        uint idx = b * pc.channels + c;
+        float x0 = X.x[idx];
+        float sum = st[0] * w0 + st[3] * w1 + st[6] * w2 + x0 * w3;
 
-    // Shift rolling 9-step history
-    for (uint k = 0u; k < 8u; ++k) {
-        S.s[sb + k] = S.s[sb + k + 1u];
+        for (uint k = 0u; k < 8u; ++k) st[k] = st[k + 1u];
+        st[8] = x0;
+
+        float conv_out = sum / (1.0 + exp(-sum));
+        RES.r[idx] += G.g[idx] + conv_out;
     }
-    S.s[sb + 8u] = x0;
 
-    float conv_out = sum / (1.0 + exp(-sum));
-    RES.r[c] += G.g[c] + conv_out;
+    for (uint k = 0u; k < 9u; ++k) S.s[sb + k] = st[k];
 }

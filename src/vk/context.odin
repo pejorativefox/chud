@@ -9,8 +9,8 @@ import vk "vendor:vulkan"
 
 MAX_DESC_SETS_PER_POOL :: 16384
 MAX_STORAGE_BUFS_PER_POOL :: 65536
-STAGING_BUF_BYTES :: 64 * 1024 * 1024   // 64 MiB host staging buffer
-REBAR_RING_BYTES :: 16 * 1024 * 1024    // 16 MiB direct CPU->VRAM ReBAR ring
+STAGING_BUF_BYTES :: 96 * 1024 * 1024   // 96 MiB host staging buffer (fits full-layer prefill MoE batch promo)
+REBAR_RING_BYTES :: 32 * 1024 * 1024    // 32 MiB direct CPU->VRAM ReBAR ring
 READBACK_BUF_BYTES :: 16 * 1024 * 1024  // 16 MiB cached host readback buffer
 
 Context :: struct {

@@ -27,14 +27,16 @@ Buffer_Slice :: struct {
 	buf:    vk.Buffer,
 	offset: vk.DeviceSize,
 	range:  vk.DeviceSize,
+	mapped: rawptr,
 }
 
 buffer_full_slice :: proc(b: ^Buffer) -> Buffer_Slice {
-	return Buffer_Slice{buf = b.handle, offset = 0, range = b.size}
+	return Buffer_Slice{buf = b.handle, offset = 0, range = b.size, mapped = b.mapped}
 }
 
 buffer_sub_slice :: proc(b: ^Buffer, offset: vk.DeviceSize, size: vk.DeviceSize) -> Buffer_Slice {
-	return Buffer_Slice{buf = b.handle, offset = offset, range = size}
+	m := rawptr(uintptr(b.mapped) + uintptr(offset)) if b.mapped != nil else nil
+	return Buffer_Slice{buf = b.handle, offset = offset, range = size, mapped = m}
 }
 
 create_buffer :: proc(ctx: ^Context, size: vk.DeviceSize, pool: Memory_Pool) -> (buf: Buffer, ok: bool) {
@@ -165,7 +167,8 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 			off := a.cursors[i]
 			a.cursors[i] += aligned
 			a.total_used += aligned
-			return Buffer_Slice{buf = a.slabs[i].handle, offset = off, range = req}, true
+			m := rawptr(uintptr(a.slabs[i].mapped) + uintptr(off)) if a.slabs[i].mapped != nil else nil
+			return Buffer_Slice{buf = a.slabs[i].handle, offset = off, range = req, mapped = m}, true
 		}
 	}
 
@@ -177,7 +180,7 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 	append(&a.slabs, buf)
 	append(&a.cursors, aligned)
 	a.total_used += aligned
-	return Buffer_Slice{buf = buf.handle, offset = 0, range = req}, true
+	return Buffer_Slice{buf = buf.handle, offset = 0, range = req, mapped = buf.mapped}, true
 }
 
 // Synchronous upload from host memory to any GPU Buffer_Slice via chunked staging DMA.
@@ -333,6 +336,73 @@ try_upload_async_timeline :: proc(ctx: ^Context, dst: Buffer_Slice, src: rawptr,
 	}
 	sig, up_ok := upload_async_timeline(ctx, dst, src, size)
 	return sig, up_ok, up_ok
+}
+
+Staging_Copy_Op :: struct {
+	dst_buf:    vk.Buffer,
+	dst_offset: vk.DeviceSize,
+	src_offset: vk.DeviceSize,
+	size:       vk.DeviceSize,
+}
+
+// Wait until any previous async transfer has finished reading ctx.staging_buf.
+wait_staging_idle :: proc(ctx: ^Context) -> bool {
+	if ctx.timeline_val > 0 {
+		return wait_timeline_host(ctx, ctx.timeline_val)
+	}
+	return true
+}
+
+// Submit a batch of staging->VRAM DMA copies in ONE transfer command buffer signaling timeline_sem.
+// Caller must call wait_staging_idle(ctx) before writing into ctx.staging_buf.mapped.
+submit_staging_batch_async :: proc(ctx: ^Context, ops: []Staging_Copy_Op) -> (signal_val: u64, ok: bool) {
+	if len(ops) == 0 do return ctx.timeline_val, true
+	if !vk_check(vk.ResetCommandBuffer(ctx.transfer_cmd, {}), "ResetCommandBuffer(batch_up)") do return 0, false
+	begin := vk.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+		flags = {.ONE_TIME_SUBMIT},
+	}
+	if !vk_check(vk.BeginCommandBuffer(ctx.transfer_cmd, &begin), "BeginCommandBuffer(batch_up)") do return 0, false
+
+	// Group consecutive ops targeting the same VkBuffer into one vkCmdCopyBuffer call
+	regions := make([dynamic]vk.BufferCopy, 0, len(ops), context.temp_allocator)
+	i := 0
+	for i < len(ops) {
+		target_buf := ops[i].dst_buf
+		clear(&regions)
+		for i < len(ops) && ops[i].dst_buf == target_buf {
+			append(&regions, vk.BufferCopy {
+				srcOffset = ops[i].src_offset,
+				dstOffset = ops[i].dst_offset,
+				size      = ops[i].size,
+			})
+			i += 1
+		}
+		vk.CmdCopyBuffer(ctx.transfer_cmd, ctx.staging_buf.handle, target_buf, u32(len(regions)), raw_data(regions))
+	}
+
+	if !vk_check(vk.EndCommandBuffer(ctx.transfer_cmd), "EndCommandBuffer(batch_up)") do return 0, false
+
+	ctx.timeline_val += 1
+	sig := ctx.timeline_val
+
+	tl_info := vk.TimelineSemaphoreSubmitInfo {
+		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		signalSemaphoreValueCount = 1,
+		pSignalSemaphoreValues    = &sig,
+	}
+	submit := vk.SubmitInfo {
+		sType                = .SUBMIT_INFO,
+		pNext                = &tl_info,
+		commandBufferCount   = 1,
+		pCommandBuffers      = &ctx.transfer_cmd,
+		signalSemaphoreCount = 1,
+		pSignalSemaphores    = &ctx.timeline_sem,
+	}
+	if !vk_check(vk.QueueSubmit(ctx.transfer_queue, 1, &submit, 0), "QueueSubmit(batch_up)") {
+		return 0, false
+	}
+	return sig, true
 }
 
 wait_timeline_host :: proc(ctx: ^Context, value: u64) -> bool {

@@ -22,6 +22,15 @@ foreign avx2 {
 		accumulate: u32,
 	) ---
 	chud_avx2_dequant_row_iq4_nl :: proc(src: rawptr, dst: [^]f32, cols: u32) ---
+	chud_avx2_gemm_packed :: proc(
+		format_id: u32,
+		w_base: rawptr,
+		X: [^]f32,
+		Y: [^]f32,
+		rows: u32,
+		cols: u32,
+		batch_m: u32,
+	) ---
 }
 
 Gemv_Push :: struct {
@@ -42,6 +51,7 @@ Tensor_View :: struct {
 Quant_Linear_VTable :: struct {
 	format:       Quant_Format,
 	shader_name:  string,
+	gemm_shader:  string, // M_TILE=8 batched GEMM shader when batch_size > 1
 	uses_iq_luts: bool,
 	gpu_gemv:     proc(
 		qb: ^Quant_Backend,
@@ -127,7 +137,9 @@ default_gpu_gemv :: proc(
 		return false
 	}
 	num_bindings: u32 = 4 if vt.uses_iq_luts else 3
-	pipe, ok := cvk.get_pipeline(ctx, vt.shader_name, num_bindings, size_of(Gemv_Push), true)
+	use_gemm := (batch_size > 1) && (len(vt.gemm_shader) > 0)
+	sname := vt.gemm_shader if use_gemm else vt.shader_name
+	pipe, ok := cvk.get_pipeline(ctx, sname, num_bindings, size_of(Gemv_Push), true)
 	if !ok do return false
 
 	pc := Gemv_Push {
@@ -137,13 +149,14 @@ default_gpu_gemv :: proc(
 		add_to_y   = 1 if add_to_y else 0,
 		scale      = scale,
 	}
-	gx := (w.rows + 3) / 4
+	gx := ((w.rows + 7) / 8) if use_gemm else ((w.rows + 3) / 4)
+	gz := ((batch_size + 15) / 16) if use_gemm else batch_size
 	if vt.uses_iq_luts {
 		bufs := [4]cvk.Buffer_Slice{w.slice, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
-		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, batch_size)
+		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
 	}
 	bufs := [3]cvk.Buffer_Slice{w.slice, x, y}
-	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, batch_size)
+	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
 }
 
 backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
@@ -189,29 +202,30 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 	qb.iq_lut_buf = buf
 	qb.vtables = make(map[Quant_Format]Quant_Linear_VTable)
 
-	reg :: proc(qb: ^Quant_Backend, f: Quant_Format, shader: string, iq: bool) {
+	reg :: proc(qb: ^Quant_Backend, f: Quant_Format, shader: string, gemm: string, iq: bool) {
 		qb.vtables[f] = Quant_Linear_VTable {
 			format       = f,
 			shader_name  = shader,
+			gemm_shader  = gemm,
 			uses_iq_luts = iq,
 			gpu_gemv     = default_gpu_gemv,
 			cpu_gemv     = default_cpu_gemv,
 		}
 	}
-	reg(&qb, .F32,     "gemv_f32",     false)
-	reg(&qb, .F16,     "gemv_f16",     false)
-	reg(&qb, .BF16,    "gemv_bf16",    false)
-	reg(&qb, .Q4_0,    "gemv_q4_0",    false)
-	reg(&qb, .Q8_0,    "gemv_q8_0",    false)
-	reg(&qb, .Q4_K,    "gemv_q4_k",    false)
-	reg(&qb, .Q5_K,    "gemv_q5_k",    false)
-	reg(&qb, .Q6_K,    "gemv_q6_k",    false)
-	reg(&qb, .IQ4_NL,  "gemv_iq4_nl",  true)
-	reg(&qb, .IQ4_XS,  "gemv_iq4_xs",  true)
-	reg(&qb, .IQ3_XXS, "gemv_iq3_xxs", true)
-	reg(&qb, .IQ3_S,   "gemv_iq3_s",   true)
-	reg(&qb, .IQ2_XS,  "gemv_iq2_xs",  true)
-	reg(&qb, .IQ2_S,   "gemv_iq2_s",   true)
+	reg(&qb, .F32,     "gemv_f32",     "gemm_f32",     false)
+	reg(&qb, .F16,     "gemv_f16",     "",             false)
+	reg(&qb, .BF16,    "gemv_bf16",    "gemm_bf16",    false)
+	reg(&qb, .Q4_0,    "gemv_q4_0",    "",             false)
+	reg(&qb, .Q8_0,    "gemv_q8_0",    "gemm_q8_0",    false)
+	reg(&qb, .Q4_K,    "gemv_q4_k",    "gemm_q4_k",    false)
+	reg(&qb, .Q5_K,    "gemv_q5_k",    "gemm_q5_k",    false)
+	reg(&qb, .Q6_K,    "gemv_q6_k",    "gemm_q6_k",    false)
+	reg(&qb, .IQ4_NL,  "gemv_iq4_nl",  "",             true)
+	reg(&qb, .IQ4_XS,  "gemv_iq4_xs",  "gemm_iq4_xs",  true)
+	reg(&qb, .IQ3_XXS, "gemv_iq3_xxs", "gemm_iq3_xxs", true)
+	reg(&qb, .IQ3_S,   "gemv_iq3_s",   "gemm_iq3_s",   true)
+	reg(&qb, .IQ2_XS,  "gemv_iq2_xs",  "gemm_iq2_xs",  true)
+	reg(&qb, .IQ2_S,   "gemv_iq2_s",   "gemm_iq2_s",   true)
 
 	return qb, true
 }
@@ -260,6 +274,16 @@ cpu_gemv :: proc(
 
 cpu_dequant_row_iq4_nl :: proc(src: rawptr, dst: []f32) {
 	chud_avx2_dequant_row_iq4_nl(src, raw_data(dst), u32(len(dst)))
+}
+
+avx2_gemm_packed :: proc(
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x: []f32,
+	y: []f32,
+	rows, cols, batch_m: int,
+) {
+	chud_avx2_gemm_packed(u32(format), w_ptr, raw_data(x), raw_data(y), u32(rows), u32(cols), u32(batch_m))
 }
 
 avx2_gemv_row_range :: proc(

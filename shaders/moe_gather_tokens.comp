@@ -1,0 +1,20 @@
+#version 460
+// Gathers `count` token vectors from X[B, dim] into packed X_out[count, dim] using TOK_IDX[count].
+// Dispatch gx = (dim + 255) / 256, gy = count.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX    { float x[]; } X;
+layout(set = 0, binding = 1) readonly buffer IdxBuf { uint idx[]; } IDX;
+layout(set = 0, binding = 2) writeonly buffer OutX  { float o[]; } O;
+
+layout(push_constant) uniform GatherPush {
+    uint dim;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint k = gl_WorkGroupID.y;
+    if (i >= pc.dim) return;
+    uint tok = IDX.idx[k];
+    O.o[k * pc.dim + i] = X.x[tok * pc.dim + i];
+}

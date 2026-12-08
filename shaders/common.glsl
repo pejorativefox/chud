@@ -12,7 +12,11 @@ const uint OFF_IQ3S   = 400u;  // 512 uint32 entries
 const uint OFF_IQ2XS  = 912u;  // 512 * 2 uint32 entries (u64 lo/hi)
 const uint OFF_IQ2S   = 1936u; // 1024 * 2 uint32 entries (u64 lo/hi)
 
+#ifdef GEMM_LDS_TILED
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+#else
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+#endif
 
 layout(set = 0, binding = 0) readonly buffer WeightBytes { uint8_t b[]; } W;
 layout(set = 0, binding = 1) readonly buffer InputVec    { float x[]; } X;
@@ -77,3 +81,20 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
         }
     }
 }
+
+#ifdef GEMM_LDS_TILED
+void store_gemm16_result(uint row, uint b0, uint m_rem, uint lane, float acc[16]) {
+    if (row >= pc.rows) return;
+    for (uint t = 0u; t < m_rem; ++t) {
+        float sum = subgroupAdd(acc[t]) * pc.scale;
+        if (lane == 0u) {
+            uint out_idx = (b0 + t) * pc.rows + row;
+            if (pc.add_to_y != 0u) {
+                Y.y[out_idx] += sum;
+            } else {
+                Y.y[out_idx] = sum;
+            }
+        }
+    }
+}
+#endif

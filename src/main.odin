@@ -326,13 +326,10 @@ run_model_qwen4 :: proc(
 
 	sampler := model.sampler_init(args.greedy, args.temp, args.top_p, args.top_k)
 
-	// Prefill prompt tokens
+	// Prefill prompt tokens (batched B=64 microbatches!)
 	t_pre := time.now()
-	for i in 0 ..< len(prompt_ids) {
-		is_last := (i == len(prompt_ids) - 1)
-		if !model.qwen4_forward_token(ctx, qb, pool, &m, prompt_ids[i], u32(i), is_last) {
-			return false
-		}
+	if !model.qwen4_prefill(ctx, qb, pool, &m, prompt_ids) {
+		return false
 	}
 	pre_ms := time.duration_milliseconds(time.since(t_pre))
 

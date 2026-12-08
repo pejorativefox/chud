@@ -1,8 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Grouped RMSNorm over `hc` streams of `stream_dim` floats, scaled by per-stream weight `w[hc * stream_dim]`.
-// Dispatch gx = hc (4), local_size_x = 256.
+// Grouped RMSNorm over `hc` streams of `stream_dim` floats for `batch_size` tokens.
+// Dispatch gx = hc (4), gy = batch_size (B), local_size_x = 256.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InBuf  { float x[]; } X;
@@ -11,6 +11,7 @@ layout(set = 0, binding = 2) writeonly buffer OutBuf { float y[]; } Y;
 
 layout(push_constant) uniform GroupedNormPush {
     uint stream_dim; // 2048
+    uint hc;         // 4
     float eps;       // 1e-6
 } pc;
 
@@ -18,9 +19,11 @@ shared float sg_sums[8];
 shared float sh_inv_rms;
 
 void main() {
-    uint c    = gl_WorkGroupID.x;
-    uint tid  = gl_LocalInvocationID.x;
-    uint base = c * pc.stream_dim;
+    uint c     = gl_WorkGroupID.x;
+    uint b     = gl_WorkGroupID.y;
+    uint tid   = gl_LocalInvocationID.x;
+    uint wbase = c * pc.stream_dim;
+    uint base  = (b * pc.hc + c) * pc.stream_dim;
 
     float sq = 0.0;
     for (uint i = tid; i < pc.stream_dim; i += 256u) {
@@ -38,6 +41,6 @@ void main() {
 
     float inv_rms = sh_inv_rms;
     for (uint i = tid; i < pc.stream_dim; i += 256u) {
-        Y.y[base + i] = X.x[base + i] * inv_rms * W.w[base + i];
+        Y.y[base + i] = X.x[base + i] * inv_rms * W.w[wbase + i];
     }
 }

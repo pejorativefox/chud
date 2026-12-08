@@ -103,7 +103,7 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 
 	ROWS :: 256
 	COLS :: 1024
-	BATCH :: 3
+	BATCH :: 23
 
 	st: u32 = 0x12345678
 	x_host := make([]f32, BATCH * COLS)

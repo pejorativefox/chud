@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GEMM_LDS_TILED
+#include "common.glsl"
+
+shared float x_tile[16][256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y;
+    uint tid  = sy * 32u + lane; // 0..255
+    uint row  = gl_WorkGroupID.x * 8u + sy;
+    uint b0   = gl_WorkGroupID.z * 16u;
+    if (b0 >= pc.batch_size) return;
+    uint m_rem = min(16u, pc.batch_size - b0);
+    bool active_row = (row < pc.rows);
+
+    uint nb = pc.cols >> 8u;
+    uint row_off = row * nb * 144u;
+    uint chunk  = lane >> 3u;
+    uint l_base = (lane & 7u) * 4u;
+    uint st_ch  = tid >> 6u;
+    uint st_idx = (st_ch << 6u) + ((tid & 63u) ^ st_ch);
+
+    float acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint col_base = b * 256u;
+        for (uint t = 0u; t < m_rem; ++t) {
+            x_tile[t][st_idx] = X.x[(b0 + t) * pc.cols + col_base + tid];
+        }
+        barrier();
+
+        if (active_row) {
+            uint blk = row_off + b * 144u;
+            float d    = rd_f16(blk);
+            float dmin = rd_f16(blk + 2u);
+            uint sc_off = blk + 4u;
+
+            float sc0, m0, sc1, m1;
+            get_scale_min_k4(chunk * 2u,      sc_off, sc0, m0);
+            get_scale_min_k4(chunk * 2u + 1u, sc_off, sc1, m1);
+
+            float d0 = d * sc0, min0 = dmin * m0;
+            float d1 = d * sc1, min1 = dmin * m1;
+
+            uint q_off = blk + 16u + chunk * 32u + l_base;
+            uint ch64  = chunk << 6u;
+
+            for (uint u = 0u; u < 4u; ++u) {
+                uint qb = uint(W.b[q_off + u]);
+                float w0 = d0 * float(qb & 0xFu) - min0;
+                float w1 = d1 * float(qb >>  4u) - min1;
+                uint j0 = ch64 + ((l_base + u) ^ chunk);
+                uint j1 = ch64 + ((l_base + u + 32u) ^ chunk);
+                for (uint t = 0u; t < m_rem; ++t) {
+                    acc[t] += w0 * x_tile[t][j0] + w1 * x_tile[t][j1];
+                }
+            }
+        }
+        barrier();
+    }
+    store_gemm16_result(row, b0, m_rem, lane, acc);
+}

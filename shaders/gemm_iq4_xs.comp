@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GEMM_LDS_TILED
+#define USE_IQ_LUTS
+#include "common.glsl"
+
+shared float x_tile[16][256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.x * 8u + sy;
+    uint b0   = gl_WorkGroupID.z * 16u;
+    if (b0 >= pc.batch_size) return;
+    uint m_rem = min(16u, pc.batch_size - b0);
+    bool active_row = (row < pc.rows);
+
+    uint nb = pc.cols >> 8u;
+    uint row_off = row * nb * 136u;
+    uint ib     = lane >> 2u;
+    uint j_base = (lane & 3u) * 4u;
+    uint st_swz = (sy & 3u) | ((sy & 4u) << 2u);
+    uint st_idx = sy * 32u + (lane ^ st_swz);
+    uint ld_swz = (ib & 3u) | ((ib & 4u) << 2u);
+
+    float acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint col_ld = b * 256u + sy * 32u + lane;
+        for (uint t = 0u; t < m_rem; ++t) {
+            x_tile[t][st_idx] = X.x[(b0 + t) * pc.cols + col_ld];
+        }
+        barrier();
+
+        if (active_row) {
+            uint blk = row_off + b * 136u;
+            float d = rd_f16(blk);
+            uint scales_h = rd_u16(blk + 2u);
+            uint sl_byte  = uint(W.b[blk + 4u + (ib >> 1u)]);
+            uint ls = ((sl_byte >> (4u * (ib & 1u))) & 0xFu) | (((scales_h >> (2u * ib)) & 3u) << 4u);
+            float dl = d * float(int(ls) - 32);
+
+            uint q_off = blk + 8u + 16u * ib + j_base;
+            uint ib32  = ib * 32u;
+
+            for (uint u = 0u; u < 4u; ++u) {
+                uint qb = uint(W.b[q_off + u]);
+                float w0 = dl * float(int(LUT.d[OFF_IQ4NL + (qb & 0xFu)]));
+                float w1 = dl * float(int(LUT.d[OFF_IQ4NL + (qb >>  4u)]));
+                uint j0 = ib32 + ((j_base + u) ^ ld_swz);
+                uint j1 = ib32 + ((j_base + u + 16u) ^ ld_swz);
+                for (uint t = 0u; t < m_rem; ++t) {
+                    acc[t] += w0 * x_tile[t][j0] + w1 * x_tile[t][j1];
+                }
+            }
+        }
+        barrier();
+    }
+    store_gemm16_result(row, b0, m_rem, lane, acc);
+}

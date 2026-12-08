@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GEMM_LDS_TILED
+#define USE_IQ_LUTS
+#include "common.glsl"
+
+shared float x_tile[16][256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.x * 8u + sy;
+    uint b0   = gl_WorkGroupID.z * 16u;
+    if (b0 >= pc.batch_size) return;
+    uint m_rem = min(16u, pc.batch_size - b0);
+    bool active_row = (row < pc.rows);
+
+    uint nb = pc.cols >> 8u;
+    uint row_off = row * nb * 98u;
+    uint ib32 = lane >> 2u;
+    uint l    = lane & 3u;
+    uint st_idx = sy * 32u + (lane ^ sy);
+
+    float acc[16];
+    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint col_ld = b * 256u + sy * 32u + lane;
+        for (uint t = 0u; t < m_rem; ++t) {
+            x_tile[t][st_idx] = X.x[(b0 + t) * pc.cols + col_ld];
+        }
+        barrier();
+
+        if (active_row) {
+            uint blk = row_off + b * 98u;
+            float d = rd_f16(blk);
+            uint aux32 = rd_u32(blk + 66u + 4u * ib32);
+            float db = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+            uint signs = LUT.d[OFF_KSIGNS + ((aux32 >> (7u * l)) & 127u)];
+
+            uint q_off = blk + 2u + 8u * ib32 + 2u * l;
+            uint g1 = LUT.d[OFF_IQ3XXS + uint(W.b[q_off + 0u])];
+            uint g2 = LUT.d[OFF_IQ3XXS + uint(W.b[q_off + 1u])];
+
+            float wv[8];
+            for (uint j = 0u; j < 4u; ++j) {
+                float v1 = float((g1 >> (8u * j)) & 0xFFu);
+                float v2 = float((g2 >> (8u * j)) & 0xFFu);
+                float s1 = ((signs & (1u << j)) != 0u) ? -db : db;
+                float s2 = ((signs & (1u << (j + 4u))) != 0u) ? -db : db;
+                wv[j]      = v1 * s1;
+                wv[j + 4u] = v2 * s2;
+            }
+
+            uint base_c = 32u * ib32 + 8u * l;
+            uint c0 = base_c + (0u ^ ib32); uint c1 = base_c + (1u ^ ib32);
+            uint c2 = base_c + (2u ^ ib32); uint c3 = base_c + (3u ^ ib32);
+            uint c4 = base_c + (4u ^ ib32); uint c5 = base_c + (5u ^ ib32);
+            uint c6 = base_c + (6u ^ ib32); uint c7 = base_c + (7u ^ ib32);
+            for (uint t = 0u; t < m_rem; ++t) {
+                acc[t] += wv[0] * x_tile[t][c0] + wv[1] * x_tile[t][c1]
+                        + wv[2] * x_tile[t][c2] + wv[3] * x_tile[t][c3]
+                        + wv[4] * x_tile[t][c4] + wv[5] * x_tile[t][c5]
+                        + wv[6] * x_tile[t][c6] + wv[7] * x_tile[t][c7];
+            }
+        }
+        barrier();
+    }
+    store_gemm16_result(row, b0, m_rem, lane, acc);
+}

@@ -1,101 +1,146 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Fused Gated DeltaNet single-token step + Gated RMSNorm (1 workgroup per V-head, 128 threads = d_v = d_k).
-// State S_h layout: S[h * 128 * 128 + i * 128 + j] where i=k_dim, j=v_dim (coalesced across j=tid!).
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+// Fused Gated DeltaNet recurrent step + Gated RMSNorm for `batch_size` tokens in ONE dispatch!
+// 1 workgroup per V-head (32 WGs x 128x4 = 512 threads). Each thread holds 32 state elements
+// of S_h[128,128] purely in VGPRs across the entire batch: 1 VRAM load + 1 VRAM store total
+// instead of 3*batch_size global memory passes!
+layout(local_size_x = 128, local_size_y = 4, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer QkvBuf    { float d[]; } QKV;    // [Q(n_qk*128), K(n_qk*128), V(n_v*128)]
-layout(set = 0, binding = 1) readonly buffer GateBuf   { float z[]; } Z;      // [n_v * 128]
-layout(set = 0, binding = 2) readonly buffer AlphaBuf  { float a[]; } ALPHA;  // [n_v]
-layout(set = 0, binding = 3) readonly buffer BetaBuf   { float b[]; } BETA;   // [n_v]
-layout(set = 0, binding = 4) readonly buffer SsmABuf   { float a[]; } SSM_A;  // [n_v] (already negated)
-layout(set = 0, binding = 5) readonly buffer DtBiasBuf { float b[]; } DT_B;   // [n_v]
-layout(set = 0, binding = 6) readonly buffer NormWBuf  { float w[]; } NORM_W; // [128]
-layout(set = 0, binding = 7) buffer StateBuf           { float s[]; } STATE;  // [n_v * 128 * 128]
-layout(set = 0, binding = 8) writeonly buffer OutBuf   { float o[]; } OUT;    // [n_v * 128]
+layout(set = 0, binding = 0) readonly buffer QkvBuf    { float d[]; } QKV;
+layout(set = 0, binding = 1) readonly buffer GateBuf   { float z[]; } Z;
+layout(set = 0, binding = 2) readonly buffer AlphaBuf  { float a[]; } ALPHA;
+layout(set = 0, binding = 3) readonly buffer BetaBuf   { float b[]; } BETA;
+layout(set = 0, binding = 4) readonly buffer SsmABuf   { float a[]; } SSM_A;
+layout(set = 0, binding = 5) readonly buffer DtBiasBuf { float b[]; } DT_B;
+layout(set = 0, binding = 6) readonly buffer NormWBuf  { float w[]; } NORM_W;
+layout(set = 0, binding = 7) buffer StateBuf           { float s[]; } STATE;
+layout(set = 0, binding = 8) writeonly buffer OutBuf   { float o[]; } OUT;
 
 layout(push_constant) uniform DeltaPush {
     uint n_qk_heads;
     uint n_v_heads;
     uint d_head;          // 128
-    uint repeat_mode;     // 0 = tiled (h % n_qk_heads), 1 = interleaved (h / ratio)
+    uint repeat_mode;     // 0 = tiled (h % n_qk_heads), 1 = interleaved
     uint gate_is_sigmoid; // 0 = SiLU (Qwen3.5), 1 = Sigmoid (Qwen4)
-    uint alpha_offset;    // 0 for separate alpha buf, n_v_heads for fused [beta, alpha]
+    uint alpha_offset;    // 0 or n_v_heads (32)
+    uint batch_size;      // 1..256
+    uint z_stride;        // 4096 (Qwen3.5) or 12288 (Qwen4 fused qkvz)
+    uint z_offset;        // 0 (Qwen3.5) or 8192 (Qwen4)
+    uint ba_stride;       // 32 (Qwen3.5) or 64 (Qwen4)
     float eps;
 } pc;
 
 shared float q_sh[128];
 shared float k_sh[128];
+shared float v_sh[128];
+shared float vp_sh[4][128];
 shared float sg_tmp[4];
 shared float sh_red;
+shared float sh_g;
+shared float sh_beta;
 
-float reduce128(float v, uint tid) {
+float reduce128_p0(float v, uint j, uint p) {
     float s = subgroupAdd(v);
-    if (gl_SubgroupInvocationID == 0u) {
+    if (p == 0u && gl_SubgroupInvocationID == 0u) {
         sg_tmp[gl_SubgroupID] = s;
     }
     barrier();
-    float tot = (tid < 4u) ? sg_tmp[tid] : 0.0;
-    tot = subgroupAdd(tot);
-    if (tid == 0u) sh_red = tot;
+    if (p == 0u && j == 0u) {
+        sh_red = sg_tmp[0] + sg_tmp[1] + sg_tmp[2] + sg_tmp[3];
+    }
     barrier();
-    float res = sh_red;
-    barrier();
-    return res;
+    return sh_red;
 }
 
 void main() {
-    uint h   = gl_WorkGroupID.x;
-    uint j   = gl_LocalInvocationID.x; // 0..127 (v_dim column owned by this thread)
+    uint h = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    uint p = gl_LocalInvocationID.y;
     if (h >= pc.n_v_heads) return;
 
-    uint qk_len = pc.n_qk_heads * pc.d_head;
-    uint ratio  = pc.n_v_heads / pc.n_qk_heads;
-    uint qk_h   = (pc.repeat_mode == 0u) ? (h % pc.n_qk_heads) : (h / ratio);
-
-    float qv = QKV.d[qk_h * pc.d_head + j];
-    float kv = QKV.d[qk_len + qk_h * pc.d_head + j];
-    float vv = QKV.d[2u * qk_len + h * pc.d_head + j];
-
-    // L2 normalize Q and K per head; scale Q by 1/sqrt(d_head)
-    float q_norm2 = reduce128(qv * qv, j);
-    float k_norm2 = reduce128(kv * kv, j);
-    q_sh[j] = qv * inversesqrt(q_norm2 + pc.eps) * inversesqrt(float(pc.d_head));
-    k_sh[j] = kv * inversesqrt(k_norm2 + pc.eps);
-    barrier();
-
-    // Decay g_h = exp(ssm_a[h] * softplus(alpha[h] + dt_bias[h])) and beta_h = sigmoid(beta[h])
-    float ab = ALPHA.a[pc.alpha_offset + h] + DT_B.b[h];
-    float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
-    float g_h = exp(SSM_A.a[h] * sp);
-    float beta_h = 1.0 / (1.0 + exp(-BETA.b[h]));
-
+    uint qk_len     = pc.n_qk_heads * pc.d_head;
+    uint v_len      = pc.n_v_heads * pc.d_head;
+    uint qkv_stride = 2u * qk_len + v_len; // 8192
+    uint ratio      = pc.n_v_heads / pc.n_qk_heads;
+    uint qk_h       = (pc.repeat_mode == 0u) ? (h % pc.n_qk_heads) : (h / ratio);
     uint state_base = h * 128u * 128u;
+    uint i_base     = p * 32u;
 
-    // Pass 1: predict v_pred[j] = g_h * sum_i S[i, j] * k[i]
-    float v_pred = 0.0;
-    for (uint i = 0u; i < 128u; ++i) {
-        v_pred += STATE.s[state_base + i * 128u + j] * k_sh[i];
-    }
-    v_pred *= g_h;
+    float ssm_a_h    = SSM_A.a[h];
+    float dt_b_h     = DT_B.b[h];
+    float nw_j       = (p == 0u) ? NORM_W.w[j] : 0.0;
+    float inv_sqrt_d = inversesqrt(float(pc.d_head));
 
-    float delta_j = beta_h * (vv - v_pred);
-
-    // Pass 2: decay + delta update S[i, j] = g_h * S[i, j] + k[i] * delta_j, and read out o[j] = sum_i S[i, j] * q[i]
-    float o_j = 0.0;
-    for (uint i = 0u; i < 128u; ++i) {
-        uint idx = state_base + i * 128u + j;
-        float s_new = STATE.s[idx] * g_h + k_sh[i] * delta_j;
-        STATE.s[idx] = s_new;
-        o_j += s_new * q_sh[i];
+    // 1. Load 32 rows of column `j` from S_h[128,128] ONCE into VGPRs (100% coalesced across j=0..127)
+    float s_reg[32];
+    for (uint r = 0u; r < 32u; ++r) {
+        s_reg[r] = STATE.s[state_base + (i_base + r) * 128u + j];
     }
 
-    // Fused Gated RMSNorm: RMSNorm(o_h, ssm_norm) * gate(z_h)
-    float o_sq = reduce128(o_j * o_j, j);
-    float inv_rms = inversesqrt(o_sq / float(pc.d_head) + pc.eps);
-    float zv = Z.z[h * pc.d_head + j];
-    float sig_z = 1.0 / (1.0 + exp(-zv));
-    float gate_z = (pc.gate_is_sigmoid != 0u) ? sig_z : (zv * sig_z);
-    OUT.o[h * pc.d_head + j] = (o_j * inv_rms * NORM_W.w[j]) * gate_z;
+    // 2. Process all `batch_size` tokens purely in registers + LDS!
+    for (uint b = 0u; b < pc.batch_size; ++b) {
+        float qv = 0.0;
+        float kv = 0.0;
+        if (p == 0u) {
+            uint qkv_base = b * qkv_stride;
+            qv = QKV.d[qkv_base + qk_h * pc.d_head + j];
+            kv = QKV.d[qkv_base + qk_len + qk_h * pc.d_head + j];
+            v_sh[j] = QKV.d[qkv_base + 2u * qk_len + h * pc.d_head + j];
+            if (j == 0u) {
+                float ab = ALPHA.a[b * pc.ba_stride + pc.alpha_offset + h] + dt_b_h;
+                float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
+                sh_g = exp(ssm_a_h * sp);
+                sh_beta = 1.0 / (1.0 + exp(-BETA.b[b * pc.ba_stride + h]));
+            }
+        }
+
+        float q_norm2 = reduce128_p0(qv * qv, j, p);
+        float k_norm2 = reduce128_p0(kv * kv, j, p);
+        if (p == 0u) {
+            q_sh[j] = qv * inversesqrt(q_norm2 + pc.eps) * inv_sqrt_d;
+            k_sh[j] = kv * inversesqrt(k_norm2 + pc.eps);
+        }
+        barrier();
+
+        float g_h = sh_g;
+        float beta_h = sh_beta;
+
+        // Partial v_pred over this thread's 32 rows (pure VGPRs!)
+        float vp_part = 0.0;
+        for (uint r = 0u; r < 32u; ++r) {
+            vp_part += s_reg[r] * k_sh[i_base + r];
+        }
+        vp_sh[p][j] = vp_part;
+        barrier();
+
+        float v_pred = (vp_sh[0][j] + vp_sh[1][j] + vp_sh[2][j] + vp_sh[3][j]) * g_h;
+        float delta_j = beta_h * (v_sh[j] - v_pred);
+
+        // Update s_reg in-place and accumulate partial output o_part (pure VGPRs!)
+        float o_part = 0.0;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s_new = s_reg[r] * g_h + k_sh[i_base + r] * delta_j;
+            s_reg[r] = s_new;
+            o_part += s_new * q_sh[i_base + r];
+        }
+        vp_sh[p][j] = o_part;
+        barrier();
+
+        float o_j = (p == 0u) ? (vp_sh[0][j] + vp_sh[1][j] + vp_sh[2][j] + vp_sh[3][j]) : 0.0;
+        float o_sq = reduce128_p0(o_j * o_j, j, p);
+        if (p == 0u) {
+            float inv_rms = inversesqrt(o_sq / float(pc.d_head) + pc.eps);
+            float zv = Z.z[b * pc.z_stride + pc.z_offset + h * pc.d_head + j];
+            float sig_z = 1.0 / (1.0 + exp(-zv));
+            float gate_z = (pc.gate_is_sigmoid != 0u) ? sig_z : (zv * sig_z);
+            OUT.o[b * v_len + h * pc.d_head + j] = (o_j * inv_rms * nw_j) * gate_z;
+        }
+        barrier();
+    }
+
+    // 3. Store updated S_h[128,128] back to VRAM ONCE at end of batch!
+    for (uint r = 0u; r < 32u; ++r) {
+        STATE.s[state_base + (i_base + r) * 128u + j] = s_reg[r];
+    }
 }
