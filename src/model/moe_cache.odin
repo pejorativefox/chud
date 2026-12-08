@@ -3,7 +3,9 @@ package chud_model
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:time"
 import vk "vendor:vulkan"
 
@@ -54,6 +56,21 @@ MoE_Cache_Stats :: struct {
 	rebar_merge_us:    f64,
 }
 
+// moe_forward_prefill breakdown for small batches (2 <= B < 8, i.e. MTP verify)
+MoE_SmallB_Prof :: struct {
+	calls:        u64,
+	direct_rebar: u64,  // calls whose promotions were direct ReBAR writes
+	n_promo:      u64,
+	n_hit_groups: u64,
+	n_miss_grps:  u64,
+	bucket_us:    f64,  // bucketing + lookup + promotion bookkeeping (excluding copies)
+	promo_us:     f64,  // promotion memcpy (+ staging wait/submit)
+	record_us:    f64,  // command recording + submit
+	cpu_us:       f64,  // CPU miss compute + scatter
+	wait_us:      f64,  // GPU wait after CPU work finished
+	tail_us:      f64,  // post-wait (rebar write, freq promotion)
+}
+
 MAX_BATCH_EXPS :: 16
 MAX_PREFILL_TOKENS :: 256
 MAX_PREFILL_ASSIGNS :: MAX_PREFILL_TOKENS * 8 // 2048
@@ -67,6 +84,9 @@ MoE_Cache :: struct {
 	slot_bytes:        vk.DeviceSize,
 	num_slots:         int,
 	promote_threshold: u8,
+	// Max misses per layer to pre-promote (and run on GPU) for small batches 2 <= B < 8 (MTP verify).
+	// 0 = disabled (default). Set by the model loader; see moe_cache_set_small_b_promo.
+	small_b_promo:     int,
 
 	slab_alloc:        cvk.Slab_Allocator,
 	slots:             []Cache_Slot,
@@ -96,11 +116,25 @@ MoE_Cache :: struct {
 	promo_buf:         []u8,
 
 	stats:             MoE_Cache_Stats,
+	sb_prof:           MoE_SmallB_Prof,
 }
 
 @(private)
 align256 :: proc(n: vk.DeviceSize) -> vk.DeviceSize {
 	return (n + 255) & ~vk.DeviceSize(255)
+}
+
+// Enable small-batch pre-promotion (env CHUD_SMALLB_PROMO overrides `n`).
+// On UD-IQ2_XS + MTP verify (B=4), promoting up to 2 misses/layer balances the CPU miss path against
+// promotion copy + GPU time best (sweep 0/2/4/8/16: 38.3 / 49.2 / 47.9 / 45.6 / 35.6 tok/s).
+moe_cache_set_small_b_promo :: proc(mc: ^MoE_Cache, n: int) {
+	mc.small_b_promo = n
+	if env, found := os.lookup_env("CHUD_SMALLB_PROMO", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
+			mc.small_b_promo = v
+			fmt.printf("[moe] small_b_promo = %d (CHUD_SMALLB_PROMO)\n", v)
+		}
+	}
 }
 
 moe_cache_init :: proc(
@@ -118,6 +152,7 @@ moe_cache_init :: proc(
 	mc.max_down_bytes = align256(vk.DeviceSize(max_down_bytes))
 	mc.slot_bytes = mc.max_gate_bytes + mc.max_up_bytes + mc.max_down_bytes
 	mc.promote_threshold = promote_threshold
+	mc.small_b_promo = 0
 
 	budget_bytes := vk.DeviceSize(budget_mib) * 1024 * 1024
 	num_slots := int(budget_bytes / mc.slot_bytes)
@@ -706,6 +741,8 @@ moe_forward_prefill :: proc(
 	n_exp := len(ram_experts)
 	d_model := int(mc.d_model)
 	d_ff := int(mc.d_ff)
+	sbp_on := batch_b >= 2 && batch_b < 8
+	promo_acc_us: f64 = 0
 
 	// 1. Bucket all B * top_k assignments by expert_id
 	Assign :: struct { tok: u16, wt: f32 }
@@ -779,7 +816,8 @@ moe_forward_prefill :: proc(
 	}
 
 	// 1b. Batch Pre-Promotion of hottest miss experts into VRAM cache -> immediately execute on GPU!
-	if len(miss_cands) > 0 && batch_b >= 8 {
+	small_promo := batch_b < 8 && mc.small_b_promo > 0
+	if len(miss_cands) > 0 && (batch_b >= 8 || small_promo) {
 		slice.sort_by(miss_cands[:], proc(a, b: Miss_Cand) -> bool {
 			return a.cnt > b.cnt
 		})
@@ -796,9 +834,16 @@ moe_forward_prefill :: proc(
 			balanced_cap := max(16, (layer_quota * 7) / 10)
 			max_promo = min(min(rem_quota, balanced_cap), min(staging_cap, mc.num_slots - mc.free_cursor))
 			min_cnt = 2
+			if small_promo {
+				max_promo = min(mc.small_b_promo, min(staging_cap, mc.num_slots - mc.free_cursor))
+				min_cnt = 1
+			}
 		} else if batch_b >= 24 {
 			max_promo = min(max(layer_quota / 3, 16), staging_cap)
 			min_cnt = 4
+		} else if small_promo {
+			max_promo = min(mc.small_b_promo, staging_cap)
+			min_cnt = 1
 		}
 
 		promo_items := make([dynamic]Prefill_Promo_Item, 0, max_promo, context.temp_allocator)
@@ -844,7 +889,13 @@ moe_forward_prefill :: proc(
 		}
 
 		if len(promo_items) > 0 {
+			t_pc0 := time.now()
+			defer promo_acc_us += time.duration_microseconds(time.since(t_pc0))
 			direct_rebar := (mc.slots[promo_items[0].slot_idx].gate_slice.mapped != nil)
+			if sbp_on {
+				mc.sb_prof.n_promo += u64(len(promo_items))
+				if direct_rebar do mc.sb_prof.direct_rebar += 1
+			}
 			tl_promo: u64 = 0
 			if direct_rebar {
 				copy_job := Prefill_Staging_Copy_Job {
@@ -958,6 +1009,13 @@ moe_forward_prefill :: proc(
 
 	// 2. Record & asynchronously submit Shared Expert + Grouped GPU Hit Experts!
 	t_gpu_sub := time.now()
+	if sbp_on {
+		mc.sb_prof.calls += 1
+		mc.sb_prof.n_hit_groups += u64(len(hit_groups))
+		mc.sb_prof.n_miss_grps += u64(len(miss_groups))
+		mc.sb_prof.promo_us += promo_acc_us
+		mc.sb_prof.bucket_us += time.duration_microseconds(time.diff(t_start, t_gpu_sub)) - promo_acc_us
+	}
 	hit_idx_rebar: cvk.Buffer_Slice
 	tok_map_rebar: cvk.Buffer_Slice
 	if total_hits > 0 {
@@ -1051,6 +1109,7 @@ moe_forward_prefill :: proc(
 
 	// 3. CONCURRENTLY evaluate ALL miss expert groups on 8-thread Zen 3 AVX2 pool (lock-free, 1 expert/task!)
 	t_cpu_start := time.now()
+	if sbp_on do mc.sb_prof.record_us += time.duration_microseconds(time.diff(t_gpu_sub, t_cpu_start))
 	if total_misses > 0 {
 		job := Prefill_CPU_Job {
 			mc          = mc,
@@ -1078,9 +1137,16 @@ moe_forward_prefill :: proc(
 		}
 	}
 	mc.stats.cpu_time_us += time.duration_microseconds(time.since(t_cpu_start))
+	t_wait0 := time.now()
+	if sbp_on do mc.sb_prof.cpu_us += time.duration_microseconds(time.diff(t_cpu_start, t_wait0))
 
 	if !cvk.wait_compute(ctx) do return rebar_partial, false, false
 	mc.stats.gpu_time_us += time.duration_microseconds(time.since(t_gpu_sub))
+	t_tail0 := time.now()
+	if sbp_on {
+		mc.sb_prof.wait_us += time.duration_microseconds(time.diff(t_wait0, t_tail0))
+		defer mc.sb_prof.tail_us += time.duration_microseconds(time.since(t_tail0))
+	}
 
 	if total_misses > 0 {
 		rebar_partial = cvk.rebar_write(ctx, raw_data(mc.cpu_partial), vk.DeviceSize(batch_b * d_model * size_of(f32)))

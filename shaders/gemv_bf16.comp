@@ -3,16 +3,11 @@
 #include "common.glsl"
 
 void main() {
-    uint lane  = gl_LocalInvocationID.x;
-    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    uint batch = gl_WorkGroupID.z;
-    if (row >= pc.rows || batch >= pc.batch_size) return;
-
+    GEMV_PROLOGUE
     uint row_off = row * pc.cols * 2u;
-    uint x_off   = batch * pc.cols;
-    float acc = 0.0;
     for (uint c = lane; c < pc.cols; c += 32u) {
-        acc += rd_bf16(row_off + c * 2u) * X.x[x_off + c];
+        float w = rd_bf16(row_off + c * 2u);
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[t] += w * X.x[xo[t] + c];
     }
-    store_gemv_result(row, batch, lane, acc);
+    GEMV_EPILOGUE
 }

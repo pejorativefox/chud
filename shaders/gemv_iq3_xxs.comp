@@ -4,19 +4,12 @@
 #include "common.glsl"
 
 void main() {
-    uint lane  = gl_LocalInvocationID.x;
-    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    uint batch = gl_WorkGroupID.z;
-    if (row >= pc.rows || batch >= pc.batch_size) return;
-
+    GEMV_PROLOGUE
     uint nb = pc.cols >> 8u; // / 256
     uint row_off = row * nb * 98u;
-    uint x_off   = batch * pc.cols;
-
     uint ib32 = lane >> 2u; // 0..7
     uint l    = lane & 3u;  // 0..3 (8 elems per lane)
 
-    float acc = 0.0;
     for (uint b = 0u; b < nb; ++b) {
         uint blk = row_off + b * 98u;
         float d = rd_f16(blk);
@@ -25,19 +18,23 @@ void main() {
         uint signs = LUT.d[OFF_KSIGNS + ((aux32 >> (7u * l)) & 127u)];
 
         uint q_off = blk + 2u + 8u * ib32 + 2u * l;
-        uint g1 = LUT.d[OFF_IQ3XXS + uint(W.b[q_off + 0u])];
-        uint g2 = LUT.d[OFF_IQ3XXS + uint(W.b[q_off + 1u])];
+        uint g_lo = LUT.d[OFF_IQ3XXS + uint(W.b[q_off + 0u])];
+        uint g_hi = LUT.d[OFF_IQ3XXS + uint(W.b[q_off + 1u])];
+        uint xi = b * 256u + 32u * ib32 + 8u * l;
 
-        uint xb_off = x_off + b * 256u + 32u * ib32 + 8u * l;
-        float sub = 0.0;
+        float wv[8];
         for (uint j = 0u; j < 4u; ++j) {
-            float v1 = float((g1 >> (8u * j)) & 0xFFu);
-            float v2 = float((g2 >> (8u * j)) & 0xFFu);
             float s1 = ((signs & (1u << j)) != 0u) ? -1.0 : 1.0;
             float s2 = ((signs & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0;
-            sub += (v1 * s1) * X.x[xb_off + j] + (v2 * s2) * X.x[xb_off + j + 4u];
+            wv[j]      = float((g_lo >> (8u * j)) & 0xFFu) * s1;
+            wv[j + 4u] = float((g_hi >> (8u * j)) & 0xFFu) * s2;
         }
-        acc += db * sub;
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            uint xb = xo[t] + xi;
+            float sub = 0.0;
+            for (uint j = 0u; j < 8u; ++j) sub += wv[j] * X.x[xb + j];
+            acc[t] += db * sub;
+        }
     }
-    store_gemv_result(row, batch, lane, acc);
+    GEMV_EPILOGUE
 }

@@ -82,6 +82,34 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Multi-token GEMV (gemv_*.comp compiled with -DGEMV_NB=4 -> gemv4_*.spv).
+// Workgroup z covers tokens [b0, b0 + GEMV_NB): every dequantized weight is loaded ONCE and FMA'd
+// against GEMV_NB activation rows held in VGPRs (no LDS, no barriers). Tail tokens (t >= nt) read a
+// clamped valid row (branch-free hot loop) and are never stored. GEMV_NB=1 is the classic gemv.
+// ---------------------------------------------------------------------------------------------
+#ifndef GEMV_NB
+#define GEMV_NB 1
+#endif
+
+#define GEMV_PROLOGUE                                                              \
+    uint lane = gl_LocalInvocationID.x;                                            \
+    uint row  = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;                    \
+    uint b0   = gl_WorkGroupID.z * uint(GEMV_NB);                                  \
+    if (row >= pc.rows || b0 >= pc.batch_size) return;                            \
+    uint nt = min(uint(GEMV_NB), pc.batch_size - b0);                              \
+    uint xo[GEMV_NB];                                                              \
+    float acc[GEMV_NB];                                                            \
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) {                                    \
+        xo[t]  = (b0 + min(t, nt - 1u)) * pc.cols;                                 \
+        acc[t] = 0.0;                                                              \
+    }
+
+#define GEMV_EPILOGUE                                                              \
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) {                                    \
+        if (t < nt) store_gemv_result(row, b0 + t, lane, acc[t]);                  \
+    }
+
 #ifdef GEMM_LDS_TILED
 void store_gemm16_result(uint row, uint b0, uint m_rem, uint lane, float acc[16]) {
     if (row >= pc.rows) return;

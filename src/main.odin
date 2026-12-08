@@ -41,6 +41,7 @@ CLI_Args :: struct {
 	port:          int,
 	alias:         string,
 	mtp_draft:     int,
+	parity_check:  bool,
 }
 
 parse_args :: proc() -> CLI_Args {
@@ -67,6 +68,8 @@ parse_args :: proc() -> CLI_Args {
 			a.test_quant = true
 		case "--test-moe-cache":
 			a.test_moe = true
+		case "--parity-check":
+			a.parity_check = true
 		case "--vk-validation":
 			a.vk_validation = true
 		case "--greedy":
@@ -330,6 +333,90 @@ run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
 	return true
 }
 
+// Teacher-forced logit parity: B=1 decode (twice, to measure the run-to-run noise floor from MoE cache
+// state, i.e. GPU-hit vs AVX2-miss evaluation) vs the batched B=MTP_MAX_DRAFT verify path, on the same tokens.
+run_parity_check_qwen4 :: proc(
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	pool: ^cpu.Thread_Pool,
+	m: ^model.Qwen4_Model,
+	prompt_ids: []u32,
+	max_tokens: int,
+) -> bool {
+	if !m.mtp_enabled {
+		fmt.eprintln("[parity] needs MTP enabled (--mtp >= 1) for the batched all-logits verify path")
+		return false
+	}
+	CHUNK :: model.MTP_MAX_DRAFT
+	n := max(CHUNK, (max_tokens / CHUNK) * CHUNK)
+	vocab := int(m.vocab_size)
+	pos0 := u32(len(prompt_ids))
+
+	argmax :: proc(l: []f32) -> int {
+		best := 0
+		for v, i in l do if v > l[best] do best = i
+		return best
+	}
+
+	snap: model.Qwen4_State_Snapshot
+	defer model.qwen4_snapshot_destroy(&snap)
+	if !model.qwen4_save_snapshot(ctx, m, prompt_ids, &snap) do return false
+
+	seq := make([]u32, n + 1)
+	defer delete(seq)
+	logits := [3][]f32{make([]f32, n * vocab), make([]f32, n * vocab), make([]f32, n * vocab)}
+	defer for l in logits do delete(l)
+
+	seq[0] = u32(argmax(m.logits_host))
+	for pass in 0 ..< 3 {
+		if pass > 0 {
+			if !model.qwen4_restore_snapshot(ctx, m, &snap) do return false
+		}
+		if pass < 2 {
+			for i in 0 ..< n {
+				if !model.qwen4_forward_token(ctx, qb, pool, m, seq[i], pos0 + u32(i), true) do return false
+				copy(logits[pass][i * vocab : (i + 1) * vocab], m.logits_host)
+				if pass == 0 do seq[i + 1] = u32(argmax(m.logits_host))
+			}
+		} else {
+			for i := 0; i < n; i += CHUNK {
+				if !model.qwen4_forward_batch_ext(ctx, qb, pool, m, seq[i : i + CHUNK], pos0 + u32(i),
+					compute_last_logits = false, compute_all_logits = true, save_verify_ckpts = false, run_mtp_sync = false) {
+					return false
+				}
+				copy(logits[2][i * vocab : (i + CHUNK) * vocab], m.mtp_verify_logits_host[:CHUNK * vocab])
+			}
+		}
+	}
+
+	report :: proc(name: string, a, b: []f32, n, vocab: int) {
+		worst, sum_max: f32 = 0, 0
+		agree := 0
+		min_flip_margin: f32 = 1e30
+		for i in 0 ..< n {
+			la := a[i * vocab : (i + 1) * vocab]
+			lb := b[i * vocab : (i + 1) * vocab]
+			mx: f32 = 0
+			for v, k in la do mx = max(mx, abs(v - lb[k]))
+			worst = max(worst, mx)
+			sum_max += mx
+			ia, ib := argmax(la), argmax(lb)
+			if ia == ib {
+				agree += 1
+			} else {
+				min_flip_margin = min(min_flip_margin, abs(la[ia] - la[ib]))
+			}
+		}
+		fmt.printf("[parity] %-22s max|dlogit|=%.4f mean_pos_max=%.4f argmax_agree=%d/%d", name, worst, sum_max / f32(n), agree, n)
+		if agree < n do fmt.printf(" (flipped top-2 margin in ref: %.4f)", min_flip_margin)
+		fmt.println()
+	}
+	fmt.printf("[parity] %d teacher-forced tokens from pos %d, verify chunk B=%d\n", n, pos0, CHUNK)
+	report("B=1 vs B=1 (noise)", logits[0], logits[1], n, vocab)
+	report(fmt.tprintf("B=1 vs B=%d verify", CHUNK), logits[0], logits[2], n, vocab)
+	return true
+}
+
 run_model_qwen4 :: proc(
 	ctx: ^cvk.Context,
 	g: ^gguf.GGUF_File,
@@ -384,6 +471,11 @@ run_model_qwen4 :: proc(
 		return false
 	}
 	pre_ms := time.duration_milliseconds(time.since(t_pre))
+	model.qwen4_prof_reset(&m)
+
+	if args.parity_check {
+		return run_parity_check_qwen4(ctx, qb, pool, &m, prompt_ids, args.max_tokens)
+	}
 
 	if !args.bench {
 		fmt.print(prompt_text)
@@ -462,6 +554,7 @@ run_model_qwen4 :: proc(
 			ms.steps, ms.total_drafted, ms.total_accepted, acc_pct, tok_per_step,
 			ms.draft_us / sf, ms.verify_us / sf, ms.rollback_us / sf, ms.catchup_us / sf)
 	}
+	model.qwen4_prof_print(&m)
 	fmt.printf("[moe]  routed=%d | gpu_hits=%d (%.1f%%) | cpu_misses=%d | promotions=%d | evictions=%d | avg_gpu=%.1fms/tok avg_cpu=%.1fms/tok\n",
 		st.total_routed, st.gpu_hits, hit_rate, st.cpu_misses, st.promotions, st.evictions,
 		(st.gpu_time_us / 1000.0) / f64(len(prompt_ids) + dec_toks),

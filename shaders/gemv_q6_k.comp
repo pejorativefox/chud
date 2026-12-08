@@ -3,19 +3,13 @@
 #include "common.glsl"
 
 void main() {
-    uint lane  = gl_LocalInvocationID.x;
-    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    uint batch = gl_WorkGroupID.z;
-    if (row >= pc.rows || batch >= pc.batch_size) return;
-
+    GEMV_PROLOGUE
     uint nb = pc.cols >> 8u; // / 256
     uint row_off = row * nb * 210u;
-    uint x_off   = batch * pc.cols;
 
     uint half_i = lane >> 4u;        // 0 or 1
     uint l_base = (lane & 15u) * 2u; // 0, 2, ..., 30
 
-    float acc = 0.0;
     for (uint b = 0u; b < nb; ++b) {
         uint blk = row_off + b * 210u;
         float d = rd_f16(blk + 208u);
@@ -23,30 +17,25 @@ void main() {
         uint ql_base = blk + half_i * 64u;
         uint qh_base = blk + 128u + half_i * 32u;
         uint sc_base = blk + 192u + half_i * 8u;
-        uint xb_base = x_off + b * 256u + half_i * 128u;
+        uint xi_base = b * 256u + half_i * 128u;
 
-        for (uint t = 0u; t < 2u; ++t) {
-            uint l  = l_base + t;
+        for (uint k = 0u; k < 2u; ++k) {
+            uint l  = l_base + k;
             uint is = l >> 4u; // 0 or 1
             uint ql0 = uint(W.b[ql_base + l]);
             uint ql1 = uint(W.b[ql_base + l + 32u]);
             uint qh  = uint(W.b[qh_base + l]);
 
-            float q1 = float(int((ql0 & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32);
-            float q2 = float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32);
-            float q3 = float(int((ql0 >>  4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
-            float q4 = float(int((ql1 >>  4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+            float w1 = d * float(rd_i8(sc_base + is + 0u)) * float(int((ql0 & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32);
+            float w2 = d * float(rd_i8(sc_base + is + 2u)) * float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32);
+            float w3 = d * float(rd_i8(sc_base + is + 4u)) * float(int((ql0 >>  4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
+            float w4 = d * float(rd_i8(sc_base + is + 6u)) * float(int((ql1 >>  4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
 
-            float s0 = d * float(rd_i8(sc_base + is + 0u));
-            float s2 = d * float(rd_i8(sc_base + is + 2u));
-            float s4 = d * float(rd_i8(sc_base + is + 4u));
-            float s6 = d * float(rd_i8(sc_base + is + 6u));
-
-            acc += (s0 * q1) * X.x[xb_base +  0u + l]
-                 + (s2 * q2) * X.x[xb_base + 32u + l]
-                 + (s4 * q3) * X.x[xb_base + 64u + l]
-                 + (s6 * q4) * X.x[xb_base + 96u + l];
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+                uint xb = xo[t] + xi_base + l;
+                acc[t] += w1 * X.x[xb] + w2 * X.x[xb + 32u] + w3 * X.x[xb + 64u] + w4 * X.x[xb + 96u];
+            }
         }
     }
-    store_gemv_result(row, batch, lane, acc);
+    GEMV_EPILOGUE
 }

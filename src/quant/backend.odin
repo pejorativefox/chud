@@ -1,6 +1,8 @@
 package chud_quant
 
 import "core:fmt"
+import "core:os"
+import "core:strconv"
 import vk "vendor:vulkan"
 
 import "../cpu"
@@ -62,6 +64,7 @@ Tensor_View :: struct {
 Quant_Linear_VTable :: struct {
 	format:       Quant_Format,
 	shader_name:  string,
+	gemv4_shader: string, // multi-token (4 tokens / workgroup) gemv variant, "" if none
 	gemm_shader:  string, // M_TILE=8 batched GEMM shader when batch_size > 1
 	uses_iq_luts: bool,
 	gpu_gemv:     proc(
@@ -89,6 +92,11 @@ Quant_Linear_VTable :: struct {
 Quant_Backend :: struct {
 	iq_lut_buf: cvk.Buffer,
 	vtables:    map[Quant_Format]Quant_Linear_VTable,
+	// Smallest batch routed to the LDS-tiled gemm_* kernels (smaller batches use gemv4_*/gemv_*).
+	// The 16-token gemm tiles waste most of their work at B < 8. Env CHUD_GEMM_MIN_B overrides.
+	gemm_min_batch: u32,
+	// Use gemv4_* (weight loaded once per 4 tokens) for 2 <= B < gemm_min_batch. Env CHUD_GEMV4=0 disables.
+	use_gemv4:      bool,
 }
 
 @(private)
@@ -148,8 +156,9 @@ default_gpu_gemv :: proc(
 		return false
 	}
 	num_bindings: u32 = 4 if vt.uses_iq_luts else 3
-	use_gemm := (batch_size > 1) && (len(vt.gemm_shader) > 0)
-	sname := vt.gemm_shader if use_gemm else vt.shader_name
+	use_gemm  := (batch_size >= qb.gemm_min_batch) && (len(vt.gemm_shader) > 0)
+	use_gemv4 := !use_gemm && batch_size > 1 && qb.use_gemv4 && (len(vt.gemv4_shader) > 0)
+	sname := vt.gemm_shader if use_gemm else (vt.gemv4_shader if use_gemv4 else vt.shader_name)
 	pipe, ok := cvk.get_pipeline(ctx, sname, num_bindings, size_of(Gemv_Push), true)
 	if !ok do return false
 
@@ -161,7 +170,7 @@ default_gpu_gemv :: proc(
 		scale      = scale,
 	}
 	gx := ((w.rows + 7) / 8) if use_gemm else ((w.rows + 3) / 4)
-	gz := ((batch_size + 15) / 16) if use_gemm else batch_size
+	gz := ((batch_size + 15) / 16) if use_gemm else (((batch_size + 3) / 4) if use_gemv4 else batch_size)
 	if vt.uses_iq_luts {
 		bufs := [4]cvk.Buffer_Slice{w.slice, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
 		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
@@ -212,11 +221,24 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 	}
 	qb.iq_lut_buf = buf
 	qb.vtables = make(map[Quant_Format]Quant_Linear_VTable)
+	qb.gemm_min_batch = 8
+	qb.use_gemv4 = true
+	if env, found := os.lookup_env("CHUD_GEMV4", context.temp_allocator); found {
+		qb.use_gemv4 = env != "0"
+		fmt.printf("[quant] use_gemv4 = %v (CHUD_GEMV4)\n", qb.use_gemv4)
+	}
+	if env, found := os.lookup_env("CHUD_GEMM_MIN_B", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_int(env); v_ok && v >= 2 {
+			qb.gemm_min_batch = u32(v)
+			fmt.printf("[quant] gemm_min_batch = %d (CHUD_GEMM_MIN_B)\n", v)
+		}
+	}
 
 	reg :: proc(qb: ^Quant_Backend, f: Quant_Format, shader: string, gemm: string, iq: bool) {
 		qb.vtables[f] = Quant_Linear_VTable {
 			format       = f,
 			shader_name  = shader,
+			gemv4_shader = fmt.aprintf("gemv4_%s", shader[len("gemv_"):]),
 			gemm_shader  = gemm,
 			uses_iq_luts = iq,
 			gpu_gemv     = default_gpu_gemv,
@@ -243,6 +265,7 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 
 backend_destroy :: proc(ctx: ^cvk.Context, qb: ^Quant_Backend) {
 	cvk.destroy_buffer(ctx, &qb.iq_lut_buf)
+	for _, vt in qb.vtables do delete(vt.gemv4_shader)
 	delete(qb.vtables)
 }
 

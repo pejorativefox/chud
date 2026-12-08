@@ -88,6 +88,10 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 	qb, qb_ok := quant.backend_init(ctx)
 	if !qb_ok do return false
 	defer quant.backend_destroy(ctx, &qb)
+	// Exercise all three GPU paths: B=1 gemv, 2<=B<8 gemv4 (incl. partial 4-token tiles), B>=8 gemm
+	qb.use_gemv4 = true
+	qb.gemm_min_batch = 8
+	GPU_BATCHES :: [?]u32{1, 2, 3, 4, 5, 7, BATCH}
 
 	pool := cpu.pool_init(num_threads)
 	defer cpu.pool_destroy(pool)
@@ -151,32 +155,44 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 			quant.cpu_gemv(&qb, f, raw_data(w_host), xb, y_cpu[b * ROWS : (b + 1) * ROWS], ROWS, COLS, scale, false, pool)
 		}
 
-		// Vulkan Wave32 GPU batched dispatch
-		cvk.reset_descriptor_pool(ctx)
-		cmd, c_ok := cvk.begin_compute(ctx)
-		if !c_ok do return false
+		// Vulkan Wave32 GPU batched dispatch at every batch size (worst error across all)
 		tv := quant.Tensor_View {
 			format = f,
 			slice  = cvk.buffer_full_slice(&w_buf),
 			rows   = ROWS,
 			cols   = COLS,
 		}
-		if !quant.gpu_gemv(&qb, ctx, cmd, tv, cvk.buffer_full_slice(&x_buf), cvk.buffer_full_slice(&y_buf), BATCH, scale, false) {
-			return false
+		err_gpu, err_gc: f32 = 0, 0
+		gpu_nan := false
+		for gb in GPU_BATCHES {
+			n := int(gb) * ROWS
+			// Poison y so any unwritten output is caught
+			for i in 0 ..< len(y_gpu) do y_gpu[i] = 1e30
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&y_buf), raw_data(y_gpu), vk.DeviceSize(len(y_gpu) * size_of(f32))) do return false
+			cvk.reset_descriptor_pool(ctx)
+			cmd, c_ok := cvk.begin_compute(ctx)
+			if !c_ok do return false
+			if !quant.gpu_gemv(&qb, ctx, cmd, tv, cvk.buffer_full_slice(&x_buf), cvk.buffer_full_slice(&y_buf), gb, scale, false) {
+				return false
+			}
+			if !cvk.end_and_submit_compute(ctx) do return false
+			if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&y_buf), raw_data(y_gpu), vk.DeviceSize(len(y_gpu) * size_of(f32))) {
+				return false
+			}
+			e_r, _ := quant.max_abs_diff(y_gpu[:n], y_ref[:n])
+			e_c, _ := quant.max_abs_diff(y_gpu[:n], y_cpu[:n])
+			if math.is_nan(e_r) do gpu_nan = true
+			// Rows past this batch must be untouched
+			if n < len(y_gpu) && y_gpu[n] != 1e30 do e_r = max(e_r, 1e30)
+			err_gpu = max(err_gpu, e_r)
+			err_gc  = max(err_gc, e_c)
 		}
-		if !cvk.end_and_submit_compute(ctx) do return false
-		if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&y_buf), raw_data(y_gpu), vk.DeviceSize(len(y_gpu) * size_of(f32))) {
-			return false
-		}
-
-		err_gpu, _ := quant.max_abs_diff(y_gpu, y_ref)
 		err_cpu, _ := quant.max_abs_diff(y_cpu, y_ref)
-		err_gc, _  := quant.max_abs_diff(y_gpu, y_cpu)
 
-		pass := (err_gpu < 1e-3) && (err_cpu < 1e-3) && (err_gc < 1e-3) && !math.is_nan(err_gpu) && !math.is_nan(err_cpu)
+		pass := (err_gpu < 1e-3) && (err_cpu < 1e-3) && (err_gc < 1e-3) && !gpu_nan && !math.is_nan(err_cpu)
 		status := "PASS" if pass else "FAIL"
-		fmt.printf("  %-8s [%s]  gpu_vs_ref=%.2e  cpu_vs_ref=%.2e  gpu_vs_cpu=%.2e  (y[0]=%.4f)\n",
-			info.name, status, err_gpu, err_cpu, err_gc, y_ref[0])
+		fmt.printf("  %-8s [%s]  gpu_vs_ref=%.2e  cpu_vs_ref=%.2e  gpu_vs_cpu=%.2e  (y[0]=%.4f) B=1,2,3,4,5,7,%d\n",
+			info.name, status, err_gpu, err_cpu, err_gc, y_ref[0], BATCH)
 		if !pass {
 			all_ok = false
 		}

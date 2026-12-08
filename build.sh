@@ -24,6 +24,14 @@ for src in shaders/*.comp; do
         glslangValidator -V --target-env vulkan1.3 -Ishaders "$src" -o "$out"
     fi
     shader_count=$((shader_count + 1))
+    # Multi-token (B<=4, weight-reusing) variant of every gemv_* kernel -> gemv4_*.spv
+    if [[ "$base" == gemv_* ]]; then
+        out4="shaders/spv/gemv4_${base#gemv_}.spv"
+        if [[ ! -f "$out4" || "$src" -nt "$out4" || "shaders/common.glsl" -nt "$out4" ]]; then
+            glslangValidator -V --target-env vulkan1.3 -Ishaders -DGEMV_NB=4 "$src" -o "$out4"
+        fi
+        shader_count=$((shader_count + 1))
+    fi
 done
 echo "[build] Compiled/verified ${shader_count} shaders."
 

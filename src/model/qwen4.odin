@@ -129,6 +129,7 @@ Qwen4_Model :: struct {
 	mtp_verify_logits_host: []f32,
 	mtp_emb_host:           []f32,             // [MTP_PREFILL_CHUNK * 2048]
 	mtp_stats:              MTP_Stats,
+	fwd_prof:               Fwd_Prof,
 
 	// Output Head (VRAM pinned)
 	out_hc_norm:       cvk.Buffer_Slice,
@@ -456,6 +457,7 @@ qwen4_load :: proc(
 		promote_threshold = 2,
 	)
 	if !mc_ok do return m, false
+	moe_cache_set_small_b_promo(&m.moe_cache, 2)
 
 	// Load optional blk.40 MTP head AFTER trunk moe_cache_init with its own dedicated 128 MiB Q4_K cache!
 	if m.mtp_enabled {
@@ -825,6 +827,56 @@ qsa_select_worker :: proc(ctx_raw: rawptr, start, end: int) {
 }
 
 // Unified forward pass supporting decode (B=1), batched prefill (B<=256), and MTP verification (B=K+1).
+// Wall-clock breakdown of qwen4_forward_batch_ext (each per-layer submit is synchronous, so
+// CPU wall time between submits == GPU execution + recording + host work for that segment).
+// Bucket 0: B == 1, bucket 1: 2 <= B <= 8 (MTP verify), bucket 2: B > 8 (prefill).
+FWD_PROF_BUCKETS :: 3
+Fwd_Prof :: struct {
+	calls:      [FWD_PROF_BUCKETS]u64,
+	prep_us:    [FWD_PROF_BUCKETS]f64, // host embed dequant + PLE gather
+	rec_us:     [FWD_PROF_BUCKETS]f64, // DeltaNet layers: HC mix -> DeltaNet -> HC -> router readback
+	attn_us:    [FWD_PROF_BUCKETS]f64, // QSA layers: HC mix -> QSA -> HC -> router readback
+	qsa_sel_us: [FWD_PROF_BUCKETS]f64, // (subset of attn_us) sparse index readback + CPU top-k select
+	route_us:   [FWD_PROF_BUCKETS]f64, // (subset of rec/attn) host readback memcpy + top-k routing
+	moe_us:     [FWD_PROF_BUCKETS]f64, // moe_forward_layer_ext / moe_forward_prefill
+	head_us:    [FWD_PROF_BUCKETS]f64, // final hc_combine + output head + logits readback
+	total_us:   [FWD_PROF_BUCKETS]f64,
+}
+
+fwd_prof_bucket :: #force_inline proc(batch_b: int) -> int {
+	if batch_b <= 1 do return 0
+	if batch_b <= 8 do return 1
+	return 2
+}
+
+qwen4_prof_reset :: proc(m: ^Qwen4_Model) {
+	m.fwd_prof = {}
+	m.moe_cache.sb_prof = {}
+}
+
+qwen4_prof_print :: proc(m: ^Qwen4_Model) {
+	p := &m.fwd_prof
+	names := [FWD_PROF_BUCKETS]string{"B=1", "B=2..8", "B>8"}
+	for bk in 0 ..< FWD_PROF_BUCKETS {
+		n := f64(p.calls[bk])
+		if n == 0 do continue
+		f := n * 1000.0
+		fmt.printf("[prof] %-6s calls=%d | total=%.2fms : prep=%.2f rec=%.2f attn=%.2f (qsa_sel=%.2f) route=%.2f moe=%.2f head=%.2f ms/call\n",
+			names[bk], p.calls[bk], p.total_us[bk] / f,
+			p.prep_us[bk] / f, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
+			p.route_us[bk] / f, p.moe_us[bk] / f, p.head_us[bk] / f)
+	}
+	sb := &m.moe_cache.sb_prof
+	if sb.calls > 0 {
+		n := f64(sb.calls)
+		vf := f64(max(m.fwd_prof.calls[1], 1)) * 1000.0 // per verify call (40 layers)
+		fmt.printf("[prof] moe B<8: %d layer-calls | per layer: promo=%.1f hitgrp=%.1f missgrp=%.1f (direct_rebar %d/%d)\n",
+			sb.calls, f64(sb.n_promo) / n, f64(sb.n_hit_groups) / n, f64(sb.n_miss_grps) / n, sb.direct_rebar, sb.calls)
+		fmt.printf("[prof] moe B<8 per verify: bucket=%.2f promo=%.2f record=%.2f cpu=%.2f wait=%.2f tail=%.2f ms\n",
+			sb.bucket_us / vf, sb.promo_us / vf, sb.record_us / vf, sb.cpu_us / vf, sb.wait_us / vf, sb.tail_us / vf)
+	}
+}
+
 qwen4_forward_batch_ext :: proc(
 	ctx: ^cvk.Context,
 	qb: ^quant.Quant_Backend,
@@ -843,6 +895,12 @@ qwen4_forward_batch_ext :: proc(
 		fmt.eprintf("[qwen4 ERROR] Position %d exceeds max_ctx %d\n", start_pos + u32(batch_b), m.max_ctx)
 		return false
 	}
+
+	t_fwd0 := time.now()
+	pbk := fwd_prof_bucket(batch_b)
+	prof := &m.fwd_prof
+	prof.calls[pbk] += 1
+	defer prof.total_us[pbk] += time.duration_microseconds(time.since(t_fwd0))
 
 	cvk.reset_rebar_ring(ctx)
 	bu := u32(batch_b)
@@ -910,9 +968,12 @@ qwen4_forward_batch_ext :: proc(
 	eids_batch := make([]u16, batch_b * top_k, context.temp_allocator)
 	ewts_batch := make([]f32, batch_b * top_k, context.temp_allocator)
 
+	prof.prep_us[pbk] += time.duration_microseconds(time.since(t_fwd0))
+
 	// 2. 40 Transformer Layers
 	for l in 0 ..< m.n_layers {
 		lyr := &m.layers[l]
+		t_lyr0 := time.now()
 
 		cvk.reset_descriptor_pool(ctx)
 		cmd, c_ok := cvk.begin_compute(ctx)
@@ -1071,6 +1132,7 @@ qwen4_forward_batch_ext :: proc(
 				sc_bytes := vk.DeviceSize(bu * n_pool_max * size_of(f32))
 				cp_sc := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = sc_bytes}
 				vk.CmdCopyBuffer(cmd, m.idx_scores_buf.handle, ctx.readback_buf.handle, 1, &cp_sc)
+				t_sel0 := time.now()
 				if !cvk.end_and_submit_compute(ctx) do return false
 
 				mem.copy(raw_data(m.idx_scores_host), ctx.readback_buf.mapped, int(sc_bytes))
@@ -1092,6 +1154,8 @@ qwen4_forward_batch_ext :: proc(
 				}
 				sel_sl = cvk.rebar_write(ctx, raw_data(m.sel_tokens_host), vk.DeviceSize(batch_b * sel_stride * size_of(u32)))
 				n_steps = u32(sel_stride)
+
+				prof.qsa_sel_us[pbk] += time.duration_microseconds(time.since(t_sel0))
 
 				cvk.reset_descriptor_pool(ctx)
 				cmd, c_ok = cvk.begin_compute(ctx)
@@ -1172,6 +1236,7 @@ qwen4_forward_batch_ext :: proc(
 		vk.CmdCopyBuffer(cmd, m.shexp_gate_buf.handle, ctx.readback_buf.handle, 1, &c_shg)
 
 		if !cvk.end_and_submit_compute(ctx) do return false
+		t_route0 := time.now()
 		// For l >= 1, both ple_rebar (consumed at l==1) and prev_rebar_miss (consumed in hc_combine above) are done!
 		// Resetting the 32 MiB ReBAR ring here guarantees B=256 prefill never overflows ReBAR.
 		if l >= 1 {
@@ -1185,6 +1250,14 @@ qwen4_forward_batch_ext :: proc(
 		for b in 0 ..< batch_b {
 			r_sl := m.router_host[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
 			route_top_k(r_sl, top_k, eids_batch[b * top_k : (b + 1) * top_k], ewts_batch[b * top_k : (b + 1) * top_k])
+		}
+
+		t_moe0 := time.now()
+		prof.route_us[pbk] += time.duration_microseconds(time.diff(t_route0, t_moe0))
+		if lyr.is_recurrent {
+			prof.rec_us[pbk] += time.duration_microseconds(time.diff(t_lyr0, t_moe0))
+		} else {
+			prof.attn_us[pbk] += time.duration_microseconds(time.diff(t_lyr0, t_moe0))
 		}
 
 		rebar_miss: cvk.Buffer_Slice
@@ -1225,6 +1298,7 @@ qwen4_forward_batch_ext :: proc(
 			)
 		}
 		if !moe_ok do return false
+		prof.moe_us[pbk] += time.duration_microseconds(time.since(t_moe0))
 
 		prev_ffn_pending = true
 		prev_rebar_miss = rebar_miss
@@ -1232,6 +1306,7 @@ qwen4_forward_batch_ext :: proc(
 	}
 
 	// 3. Final layer's FFN hc_combine + (optional) final-token output_hc_mix + output.weight (Q6_K) -> logits
+	t_head0 := time.now()
 	cvk.reset_descriptor_pool(ctx)
 	cmd, c_ok := cvk.begin_compute(ctx)
 	if !c_ok do return false
@@ -1272,6 +1347,7 @@ qwen4_forward_batch_ext :: proc(
 	} else if compute_last_logits {
 		mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
 	}
+	prof.head_us[pbk] += time.duration_microseconds(time.since(t_head0))
 
 	// Keep blk.40 MTP KV cache + pending_h in sync with trunk during prefill / non-verify steps!
 	if run_mtp_sync && m.mtp_enabled {

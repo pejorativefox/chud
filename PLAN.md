@@ -223,6 +223,28 @@ Quant_Linear_VTable :: struct {
 - **Strict Boundary:** NEVER read `/home/daspork/models/exl3-vulkan/src/models/qwen4exp.cpp`. (Reading GGUF headers in `~/models` and fetching public upstream `ggml-org/llama.cpp` is fine.)
 - **Build Note (Sandbox):** Shaders (`glslangValidator`), AVX2 C kernels (`gcc`), and Vulkan self-tests (`--test-vk`, `--test-quant`, `--test-moe-cache`) run inside the sandbox. `odin` (`/home/daspork/repos/Odin/odin`) and `/home/daspork/models/...` are outside the workspace sandbox mount, so run `odin build src -out:chud -o:speed -no-bounds-check -extra-linker-flags:"-lm -lpthread"` and model runs with `BypassSandbox: true`.
 
+### 0. Session 2 Progress (2026-12-08) — verify 82 -> 52 ms, decode 33 -> 49 tok/s
+
+- **Branch:** MTP v2 checkpointed as `31d5b68` on branch `mtp-wip` (`main` untouched at `2f00a96`). Session-2 changes below are uncommitted on top.
+- **Profiler:** `qwen4_forward_batch_ext` now prints `[prof]` per-call wall-clock (prep / DeltaNet layers / QSA layers / qsa_sel / route / MoE / head) bucketed B=1, B=2..8, B>8, plus a small-B MoE breakdown (bucket / promo memcpy / record / CPU misses / GPU wait). Reset after prefill, printed at end of `--bench`.
+- **Findings at B=4 verify (before):** DeltaNet 30.0 ms vs 12.6 at B=1, QSA 9.5 vs 3.5, head 4.6 vs 1.9, MoE 38 vs 10.4 (of which ~31 ms were AVX2 CPU misses: ~7.5 miss experts/layer at B=4 vs ~1.6 at B=1). `prep` is NOT a bottleneck (one-off noise). Just raising the gemm threshold made it worse (plain `gemv_*` re-reads weights per token).
+- **Fix 1 — `gemv4_*` multi-token kernels:** all 14 `gemv_*.comp` rewritten around `GEMV_PROLOGUE/EPILOGUE` (`shaders/common.glsl`); `build.sh` also compiles each with `-DGEMV_NB=4` -> `gemv4_*.spv`. Each dequantized weight is reused for 4 tokens in VGPRs (no LDS/barriers); partial tiles clamp the X row (branch-free). Backend: B=1 `gemv`, 2 <= B < `gemm_min_batch` (default **8**) `gemv4`, else `gemm`. Env: `CHUD_GEMV4=0`, `CHUD_GEMM_MIN_B=N`. `--test-quant` now checks every format at B = 1,2,3,4,5,7,23 (all three paths) with poisoned outputs.
+- **Fix 2 — small-batch MoE pre-promotion:** `moe_forward_prefill` can now pre-promote misses for 2 <= B < 8 (min count 1). Trunk cache default **2/layer** (`moe_cache_set_small_b_promo`, env `CHUD_SMALLB_PROMO`); MTP-head cache unaffected. Sweep 0/2/4/8/16 -> 38.3 / 49.2 / 47.9 / 45.6 / 35.6 tok/s.
+- **Parity tool:** `--parity-check --mtp 3 --max-tokens 128 --prompt ...` teacher-forces the same tokens through B=1 twice and B=4 verify and reports max |dlogit| + argmax agreement. Result: 128/128 argmax agreement; B=1 vs B=4 diff (0.295) == B=1 vs B=1 replay noise floor (0.291). The noise is MoE cache state (GPU-hit vs AVX2-miss evaluation), pre-existing; it is why greedy `--mtp 0` vs `--mtp 3` text can split at near-ties (the old build split too, on chat at byte 323).
+- **Benchmarks (UD-IQ2_XS, 131k ctx, 3072 MiB, greedy, 256 tok, warm):**
+
+  | decode tok/s | mtp 0 | mtp 2 | mtp 3 | mtp 4 |
+  |---|---|---|---|---|
+  | chat quicksort (25-tok prompt) | 35.2 | 47.9 | **49.1** | 40.9 |
+  | raw prose (135-tok prompt)     | 36.6 | 44.8 | **45.6** | 36.5 |
+
+  Keep default `--mtp 3`. Verify B=4 breakdown now: DeltaNet 15.6, QSA 5.0, MoE 27.7, head 3.6 ms.
+- **Next targets (MoE is now >50% of verify):**
+  1. GPU MoE at small B is ~0.45 ms/layer for ~18 expert groups (should be ~50 us of VRAM traffic): fuse per-expert gate/up/down dispatches into one grouped (`mul_mat_id`-style) dispatch per matrix over all hit slots, using the gemv4 inner loop.
+  2. Promotion memcpy (4.7 ms/verify) goes through staging (`direct_rebar 0/3280`): split copies across all 8 threads or write directly to ReBAR slots, and/or overlap with the GPU hit submit (issue hits first, promoted experts in a second submit).
+  3. `--mtp 4` (B=5) pays for two gemv4 tiles: add an NB=8 variant if K=4 becomes worthwhile.
+  4. Draft 9.3 ms/step and handoff items 3–5 below are still open.
+
 ### 1. What Is Already Implemented & Verified Working (Uncommitted)
 
 **Modified / New Files:**

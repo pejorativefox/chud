@@ -3,21 +3,15 @@
 #include "common.glsl"
 
 void main() {
-    uint lane  = gl_LocalInvocationID.x;
-    uint row   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    uint batch = gl_WorkGroupID.z;
-    if (row >= pc.rows || batch >= pc.batch_size) return;
-
+    GEMV_PROLOGUE
     uint nb = pc.cols >> 8u; // / 256
     uint row_off = row * nb * 176u;
-    uint x_off   = batch * pc.cols;
 
     uint chunk  = lane >> 3u;       // 0..3
     uint l_base = (lane & 7u) * 4u; // 0, 4, ..., 28
     uint u1 = 1u << (chunk * 2u);
     uint u2 = 2u << (chunk * 2u);
 
-    float acc = 0.0;
     for (uint b = 0u; b < nb; ++b) {
         uint blk = row_off + b * 176u;
         float d    = rd_f16(blk);
@@ -33,16 +27,18 @@ void main() {
 
         uint qh_off = blk + 16u + l_base;
         uint ql_off = blk + 48u + chunk * 32u + l_base;
-        uint xb_off = x_off + b * 256u + chunk * 64u + l_base;
+        uint xi     = b * 256u + chunk * 64u + l_base;
 
-        for (uint t = 0u; t < 4u; ++t) {
-            uint ql = uint(W.b[ql_off + t]);
-            uint qh = uint(W.b[qh_off + t]);
-            float q0 = float((ql & 0xFu) + (((qh & u1) != 0u) ? 16u : 0u));
-            float q1 = float((ql >>  4u) + (((qh & u2) != 0u) ? 16u : 0u));
-            acc += (d0 * q0 - min0) * X.x[xb_off + t]
-                 + (d1 * q1 - min1) * X.x[xb_off + 32u + t];
+        for (uint k = 0u; k < 4u; ++k) {
+            uint ql = uint(W.b[ql_off + k]);
+            uint qh = uint(W.b[qh_off + k]);
+            float w0 = d0 * float((ql & 0xFu) + (((qh & u1) != 0u) ? 16u : 0u)) - min0;
+            float w1 = d1 * float((ql >>  4u) + (((qh & u2) != 0u) ? 16u : 0u)) - min1;
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+                uint xb = xo[t] + xi + k;
+                acc[t] += w0 * X.x[xb] + w1 * X.x[xb + 32u];
+            }
         }
     }
-    store_gemv_result(row, batch, lane, acc);
+    GEMV_EPILOGUE
 }
