@@ -4,14 +4,19 @@
 #define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
 layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
 
-// Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
-// 8 lanes per Q8_0 block (each lane handles 4 int8 weights + vec4 X) -> 4 blocks (128 elems) per iteration.
+#if defined(MOE_GU) || defined(MOE_DN)
+void row_dot(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    W16Ptr W16 = W16Ptr(w_addr);
+    uint nb = pc.cols >> 5u;
+    uint row16 = row * nb * 17u;
+#else
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
-    uint nb = pc.cols >> 5u; // / 32
+    uint nb = pc.cols >> 5u;
     uint row16 = (w_base >> 1u) + row * nb * 17u;
+#endif
 
     uint blk_i = lane >> 3u; // 0..3
     uint l4    = lane & 7u;  // 0..7 (4 elems per lane)

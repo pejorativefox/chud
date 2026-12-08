@@ -1,15 +1,16 @@
 #version 460
-// Hyper-Connections post-block combine for `batch_size` tokens.
-// Dispatch gx = (stream_dim + 255) / 256, gy = hc (4), gz = batch_size.
+// Hyper-Connections post-block combine (vec4-vectorized + 4x fewer BLK/EXT reads across hc streams!).
+// Reads BLK and EXT (often ReBAR over PCIe!) ONCE per vec4 and updates all `hc` streams in place.
+// Dispatch gx = (stream_dim / 4 + 255) / 256, gy = batch_size, gz = 1.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) buffer ResHcBuf          { float r[]; } RES;
-layout(set = 0, binding = 1) readonly buffer BlockBuf { float b[]; } BLK;
-layout(set = 0, binding = 2) readonly buffer ExtraBuf { float e[]; } EXT;
-layout(set = 0, binding = 3) readonly buffer InjBuf   { float v[]; } INJ;
+layout(set = 0, binding = 0) buffer ResHcBuf4           { vec4 r[]; } RES4;
+layout(set = 0, binding = 1) readonly buffer BlockBuf4  { vec4 b[]; } BLK4;
+layout(set = 0, binding = 2) readonly buffer ExtraBuf4  { vec4 e[]; } EXT4;
+layout(set = 0, binding = 3) readonly buffer InjBuf     { float v[]; } INJ;
 
 layout(push_constant) uniform HcCombinePush {
-    uint stream_dim;   // 2048
+    uint stream_dim;   // 2048 (multiple of 4)
     uint hc;           // 4
     uint inj_offset;   // 256
     uint inj_stride;   // 260
@@ -17,16 +18,21 @@ layout(push_constant) uniform HcCombinePush {
 } pc;
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    uint c = gl_WorkGroupID.y;
-    uint b = gl_WorkGroupID.z;
-    if (i >= pc.stream_dim || c >= pc.hc) return;
+    uint i4   = gl_GlobalInvocationID.x;
+    uint b    = gl_WorkGroupID.y;
+    uint dim4 = pc.stream_dim >> 2u;
+    if (i4 >= dim4) return;
 
-    float w = 2.0 / (1.0 + exp(-INJ.v[b * pc.inj_stride + pc.inj_offset + c]));
-    uint bi = b * pc.stream_dim + i;
-    float val = BLK.b[bi];
+    uint bi4 = b * dim4 + i4;
+    vec4 val = BLK4.b[bi4];
     if (pc.extra_scale != 0.0) {
-        val += pc.extra_scale * EXT.e[bi];
+        val += pc.extra_scale * EXT4.e[bi4];
     }
-    RES.r[(b * pc.hc + c) * pc.stream_dim + i] += w * val;
+
+    uint inj_base = b * pc.inj_stride + pc.inj_offset;
+    uint res_base = b * pc.hc * dim4 + i4;
+    for (uint c = 0u; c < pc.hc; ++c) {
+        float w = 2.0 / (1.0 + exp(-INJ.v[inj_base + c]));
+        RES4.r[res_base + c * dim4] += w * val;
+    }
 }

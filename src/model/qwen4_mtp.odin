@@ -12,7 +12,7 @@ import "../quant"
 import cvk "../vk"
 
 MTP_MAX_DRAFT     :: 4
-MTP_PREFILL_CHUNK :: 64
+MTP_PREFILL_CHUNK :: 256
 
 MTP_Stats :: struct {
 	steps:          u64,
@@ -189,7 +189,7 @@ cmd_hc_combine_into :: proc(
 		extra_sl,
 		cvk.buffer_full_slice(&m.hc_lo_inj_buf),
 	}
-	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_combine, bufs[:], &cp, size_of(Comb_Push), (d_model + 255) / 256, m.hc_count, batch_b) do return false
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_combine, bufs[:], &cp, size_of(Comb_Push), (d_model / 4 + 255) / 256, batch_b, 1) do return false
 	cvk.cmd_compute_barrier(cmd)
 	return true
 }
@@ -230,6 +230,8 @@ qwen4_mtp_forward_block :: proc(
 	copy_h_to_draft := false,
 	greedy_argmax := false,
 	out_argmax: ^u32 = nil,
+	topk_sampler: ^Sampler = nil,
+	out_dist: ^Sampler_Dist = nil,
 ) -> bool {
 	batch_b := len(tokens)
 	assert(batch_b >= 1 && batch_b <= MTP_PREFILL_CHUNK)
@@ -291,11 +293,20 @@ qwen4_mtp_forward_block :: proc(
 	// 3. Pre-Attention HC Mix -> cur_buf
 	if !cmd_hc_mix_batch(ctx, qb, cmd, m, mtp_res_sl, lyr.hc_attn_norm, lyr.hc_attn_down_inj, lyr.hc_attn_up, bu) do return false
 
-	// 4. QSA Attention (identical to trunk QSA layers!)
+	// 4. QSA Attention (identical to trunk QSA layers, with pure-GPU sparse Top-K!)
+	seq_len_b0 := start_pos + 1
+	n_pool_b0  := seq_len_b0 / 4
+	n_pool_max := (start_pos + bu) / 4
+	top_pools  := m.idx_top_k / 4
+	use_sparse := (n_pool_b0 > top_pools)
+
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_k_proj, cur_sl, idx_kr_sl, bu, 1.0, false) do return false
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_q,     cur_sl, qg_sl,     bu, 1.0, false) do return false
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_k,     cur_sl, k_sl,      bu, 1.0, false) do return false
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_v,     cur_sl, v_sl,      bu, 1.0, false) do return false
+	if use_sparse {
+		if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, bu, 1.0, false) do return false
+	}
 	cvk.cmd_compute_barrier(cmd)
 
 	Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32 }
@@ -307,67 +318,52 @@ qwen4_mtp_forward_block :: proc(
 	qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
 	qk_bufs := [7]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl}
 	if !cvk.cmd_dispatch(ctx, cmd, m.p_qk_rope, qk_bufs[:], &qp, size_of(Qk_Rope_Push), n_heads + n_kv_heads, bu, 1) do return false
+
+	if use_sparse {
+		Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
+		iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
+		iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
+		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
+	}
 	cvk.cmd_compute_barrier(cmd)
 
 	Kv_Write_Push :: struct { n_kv, head_dim, pos, use_f16: u32 }
 	kwp := Kv_Write_Push{n_kv = n_kv_heads, head_dim = head_dim, pos = start_pos, use_f16 = 1 if m.kv_use_f16 else 0}
 	kw_bufs := [4]cvk.Buffer_Slice{k_sl, v_sl, lyr.k_cache, lyr.v_cache}
 	if !cvk.cmd_dispatch(ctx, cmd, m.p_kv_write, kw_bufs[:], &kwp, size_of(Kv_Write_Push), n_kv_heads * (head_dim / 32), 2, bu) do return false
-	cvk.cmd_compute_barrier(cmd)
-
-	seq_len_b0 := start_pos + 1
-	n_pool_b0  := seq_len_b0 / 4
-	n_pool_max := (start_pos + bu) / 4
-	top_pools  := m.idx_top_k / 4
-	use_sparse := (n_pool_b0 > top_pools)
 
 	sel_sl := idx_sc_sl
 	n_steps := seq_len_b0
 
 	if use_sparse {
-		if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, bu, 1.0, false) do return false
-		cvk.cmd_compute_barrier(cmd)
+		sel_stride := m.idx_top_k + 8
+		sel_buf_sl := cvk.buffer_full_slice(&m.sel_tokens_buf)
+		idx_sc_cap := u32(m.idx_scores_buf.size / size_of(f32))
+		sub_max := max(u32(1), idx_sc_cap / max(n_pool_max, u32(1)))
+		idx_q_tok_bytes := vk.DeviceSize(n_idx_h * idx_dim * size_of(f32))
 
-		Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
-		iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-		iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
-		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
-		cvk.cmd_compute_barrier(cmd)
+		Qsa_Idx_Push :: struct { n_pool, idx_dim, batch_size: u32, scale: f32 }
+		Qsa_Topk_Push :: struct { start_pos, n_pool_max, top_pools, sel_stride, out_b_off: u32 }
 
-		Qsa_Idx_Push :: struct { n_pool, idx_dim: u32, scale: f32 }
-		ip := Qsa_Idx_Push{n_pool = n_pool_max, idx_dim = idx_dim, scale = 1.0 / math.sqrt(f32(idx_dim))}
-		ix_bufs := [3]cvk.Buffer_Slice{idx_q_sl, lyr.idx_pool_cache, idx_sc_sl}
-		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool_max + 3) / 4, bu, 1) do return false
-		cvk.cmd_compute_barrier(cmd)
+		b_off: u32 = 0
+		for b_off < bu {
+			sub_b := min(sub_max, bu - b_off)
+			sub_q_sl := cvk.buffer_sub_slice(&m.idx_q_buf, vk.DeviceSize(b_off) * idx_q_tok_bytes, vk.DeviceSize(sub_b) * idx_q_tok_bytes)
+			ip := Qsa_Idx_Push{n_pool = n_pool_max, idx_dim = idx_dim, batch_size = sub_b, scale = 1.0 / math.sqrt(f32(idx_dim))}
+			ix_bufs := [3]cvk.Buffer_Slice{sub_q_sl, lyr.idx_pool_cache, idx_sc_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool_max + 3) / 4, (sub_b + 3) / 4, 1) do return false
+			cvk.cmd_compute_barrier(cmd)
 
-		sc_bytes := vk.DeviceSize(bu * n_pool_max * size_of(f32))
-		cp_sc := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = sc_bytes}
-		vk.CmdCopyBuffer(cmd, m.idx_scores_buf.handle, ctx.readback_buf.handle, 1, &cp_sc)
-		if !cvk.end_and_submit_compute(ctx) do return false
-
-		mem.copy(raw_data(m.idx_scores_host), ctx.readback_buf.mapped, int(sc_bytes))
-		sel_stride := int(m.idx_top_k + 8)
-		pairs_all := make([]QSA_Pool_Pair, batch_b * int(n_pool_max), context.temp_allocator)
-		if batch_b == 1 {
-			select_qsa_tokens(m.idx_scores_host[:n_pool_max], pairs_all, int(n_pool_b0), int(seq_len_b0), int(top_pools), m.sel_tokens_host[:sel_stride])
-		} else {
-			sjob := QSA_Select_Job {
-				scores_all = m.idx_scores_host,
-				pairs_all  = pairs_all,
-				sel_all    = m.sel_tokens_host,
-				start_pos  = int(start_pos),
-				n_pool_max = int(n_pool_max),
-				top_pools  = int(top_pools),
-				sel_stride = sel_stride,
-			}
-			cpu.parallel_for(pool, batch_b, rawptr(&sjob), qsa_select_worker, min_chunk = 1)
+			tkp := Qsa_Topk_Push{start_pos = start_pos, n_pool_max = n_pool_max, top_pools = top_pools, sel_stride = sel_stride, out_b_off = b_off}
+			tk_bufs := [2]cvk.Buffer_Slice{idx_sc_sl, sel_buf_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_topk, tk_bufs[:], &tkp, size_of(Qsa_Topk_Push), sub_b, 1, 1) do return false
+			cvk.cmd_compute_barrier(cmd)
+			b_off += sub_b
 		}
-		sel_sl = cvk.rebar_write(ctx, raw_data(m.sel_tokens_host), vk.DeviceSize(batch_b * sel_stride * size_of(u32)))
-		n_steps = u32(sel_stride)
-
-		cvk.reset_descriptor_pool(ctx)
-		cmd, c_ok = cvk.begin_compute(ctx)
-		if !c_ok do return false
+		sel_sl = sel_buf_sl
+		n_steps = sel_stride
+	} else {
+		cvk.cmd_compute_barrier(cmd)
 	}
 
 	split_sl := cvk.buffer_full_slice(&m.qsa_split_buf)
@@ -380,21 +376,32 @@ qwen4_mtp_forward_block :: proc(
 			n_splits = 16 if batch_b == 1 else 8
 		}
 	}
-	Qsa_Split_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse, n_splits: u32, scale: f32 }
-	sp := Qsa_Split_Push {
-		n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, n_steps = n_steps,
-		use_f16 = 1 if m.kv_use_f16 else 0, use_sparse = 1 if use_sparse else 0,
-		n_splits = n_splits, scale = 1.0 / math.sqrt(f32(head_dim)),
-	}
-	at_bufs := [7]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, sel_sl, attn_o_sl, split_sl}
-	if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_split, at_bufs[:], &sp, size_of(Qsa_Split_Push), n_kv_heads, n_splits, bu) do return false
-	cvk.cmd_compute_barrier(cmd)
-	if n_splits > 1 {
-		Qsa_Red_Push :: struct { n_h, n_splits: u32 }
-		rp := Qsa_Red_Push{n_h = n_heads, n_splits = n_splits}
-		rd_bufs := [3]cvk.Buffer_Slice{split_sl, gate_sl, attn_o_sl}
-		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, bu, 1) do return false
+	if !use_sparse && batch_b >= 8 && head_dim == 256 && (n_heads / n_kv_heads) <= 8 {
+		Qsa_Prefill_Push :: struct { n_h, n_kv, start_pos, batch_size, use_f16: u32, scale: f32 }
+		pfp := Qsa_Prefill_Push {
+			n_h = n_heads, n_kv = n_kv_heads, start_pos = start_pos, batch_size = bu,
+			use_f16 = 1 if m.kv_use_f16 else 0, scale = 1.0 / math.sqrt(f32(head_dim)),
+		}
+		pf_bufs := [5]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, attn_o_sl}
+		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_prefill, pf_bufs[:], &pfp, size_of(Qsa_Prefill_Push), n_kv_heads, (bu + 3) / 4, 1) do return false
 		cvk.cmd_compute_barrier(cmd)
+	} else {
+		Qsa_Split_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse, n_splits: u32, scale: f32 }
+		sp := Qsa_Split_Push {
+			n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, n_steps = n_steps,
+			use_f16 = 1 if m.kv_use_f16 else 0, use_sparse = 1 if use_sparse else 0,
+			n_splits = n_splits, scale = 1.0 / math.sqrt(f32(head_dim)),
+		}
+		at_bufs := [7]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, sel_sl, attn_o_sl, split_sl}
+		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_split, at_bufs[:], &sp, size_of(Qsa_Split_Push), n_kv_heads, n_splits, bu) do return false
+		cvk.cmd_compute_barrier(cmd)
+		if n_splits > 1 {
+			Qsa_Red_Push :: struct { n_h, n_splits: u32 }
+			rp := Qsa_Red_Push{n_h = n_heads, n_splits = n_splits}
+			rd_bufs := [3]cvk.Buffer_Slice{split_sl, gate_sl, attn_o_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_reduce, rd_bufs[:], &rp, size_of(Qsa_Red_Push), n_heads, bu, 1) do return false
+			cvk.cmd_compute_barrier(cmd)
+		}
 	}
 
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_output, attn_o_sl, blk_o_sl, bu, 1.0, false) do return false
@@ -419,14 +426,14 @@ qwen4_mtp_forward_block :: proc(
 	if !cvk.end_and_submit_compute(ctx) do return false
 
 	rb_base := uintptr(ctx.readback_buf.mapped)
-	mem.copy(raw_data(m.cur_host), rawptr(rb_base + uintptr(RB_CUR_OFF)), int(bu * d_model * size_of(f32)))
-	mem.copy(raw_data(m.router_host), rawptr(rb_base + uintptr(RB_RTR_OFF)), batch_b * m.hp.expert_count * size_of(f32))
+	cur_rb := (cast([^]f32)(rb_base + uintptr(RB_CUR_OFF)))[:int(bu * d_model)]
+	rtr_rb := (cast([^]f32)(rb_base + uintptr(RB_RTR_OFF)))[:batch_b * m.hp.expert_count]
 
 	top_k := m.hp.expert_used_count
 	eids_batch := make([]u16, batch_b * top_k, context.temp_allocator)
 	ewts_batch := make([]f32, batch_b * top_k, context.temp_allocator)
 	for b in 0 ..< batch_b {
-		r_sl := m.router_host[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
+		r_sl := rtr_rb[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
 		route_top_k(r_sl, top_k, eids_batch[b * top_k : (b + 1) * top_k], ewts_batch[b * top_k : (b + 1) * top_k])
 	}
 
@@ -441,10 +448,10 @@ qwen4_mtp_forward_block :: proc(
 		}
 		rebar_miss, has_miss, moe_ok = moe_forward_layer_ext(
 			&m.mtp_moe_cache, ctx, qb, pool, 0,
-			cur_sl, m.cur_host[:d_model], blk_o_sl,
+			cur_sl, cur_rb[:d_model], blk_o_sl,
 			eids_batch[:top_k], ewts_batch[:top_k], lyr.ram_experts,
 			shexp_desc,
-			add_to_y = false, fuse_rebar_out = true, max_promotions = 2,
+			add_to_y = false, fuse_rebar_out = true, max_promotions = 2, async_chain = true,
 		)
 	} else {
 		shexp_desc := Shared_Expert_GPU {
@@ -453,8 +460,9 @@ qwen4_mtp_forward_block :: proc(
 		rebar_miss, has_miss, moe_ok = moe_forward_prefill(
 			&m.mtp_moe_cache, ctx, qb, pool, 0,
 			batch_b, top_k,
-			cur_sl, m.cur_host[:batch_b * int(d_model)], blk_o_sl,
+			cur_sl, cur_rb[:batch_b * int(d_model)], blk_o_sl,
 			shg_sl, eids_batch, ewts_batch, lyr.ram_experts, shexp_desc,
+			async_chain = true,
 		)
 	}
 	if !moe_ok do return false
@@ -463,6 +471,7 @@ qwen4_mtp_forward_block :: proc(
 	cvk.reset_descriptor_pool(ctx)
 	cmd, c_ok = cvk.begin_compute(ctx)
 	if !c_ok do return false
+	cvk.cmd_compute_barrier(cmd) // serialize after async blk.40 MoE writes to blk_o_sl!
 
 	extra_sl := rebar_miss if has_miss else blk_o_sl
 	extra_sc: f32 = 1.0 if has_miss else 0.0
@@ -480,10 +489,14 @@ qwen4_mtp_forward_block :: proc(
 			vk.CmdCopyBuffer(cmd, m.mtp_layer.idx_raw_ring.buf, m.mtp_ring_save_buf.handle, 1, &cp_rng)
 		}
 		if copy_h_to_draft {
-			cp_dh := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = vk.DeviceSize(hc_dim * size_of(f32))}
+			last_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
+			cp_dh := vk.BufferCopy{srcOffset = last_off, dstOffset = 0, size = vk.DeviceSize(hc_dim * size_of(f32))}
 			vk.CmdCopyBuffer(cmd, m.mtp_res_hc_buf.handle, m.mtp_draft_h_buf.handle, 1, &cp_dh)
 		}
 	}
+
+	use_gpu_topk := compute_logits && !greedy_argmax && topk_sampler != nil && out_dist != nil
+	topk_k := sampler_gpu_topk_k(topk_sampler, m.vocab_size) if use_gpu_topk else 0
 
 	if compute_logits {
 		last_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
@@ -496,6 +509,12 @@ qwen4_mtp_forward_block :: proc(
 			vs := m.vocab_size
 			am_bufs := [2]cvk.Buffer_Slice{logits_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, vk.DeviceSize(256 * 2 * size_of(u32)))}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_argmax, am_bufs[:], &vs, size_of(u32), 256, 1, 1) do return false
+		} else if use_gpu_topk && topk_k > 0 {
+			Topk_Push :: struct { vocab_size, k_val, n_wgs: u32 }
+			tp := Topk_Push{vocab_size = m.vocab_size, k_val = u32(topk_k), n_wgs = GPU_TOPK_WGS}
+			out_bytes := vk.DeviceSize(GPU_TOPK_WGS * u32(topk_k) * size_of(Logits_Topk_Pair))
+			tk_bufs := [2]cvk.Buffer_Slice{logits_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, out_bytes)}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_topk, tk_bufs[:], &tp, size_of(Topk_Push), GPU_TOPK_WGS, 1, 1) do return false
 		} else {
 			log_bytes := vk.DeviceSize(m.vocab_size * size_of(f32))
 			cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
@@ -507,6 +526,9 @@ qwen4_mtp_forward_block :: proc(
 	if compute_logits {
 		if greedy_argmax && out_argmax != nil {
 			out_argmax^ = reduce_argmax_readback(ctx.readback_buf.mapped, 0)
+		} else if use_gpu_topk && topk_k > 0 {
+			pairs := (cast([^]Logits_Topk_Pair)ctx.readback_buf.mapped)[:GPU_TOPK_WGS * topk_k]
+			out_dist^ = build_sampler_dist_from_topk(topk_sampler, pairs, topk_k)
 		} else {
 			mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
 		}
@@ -609,6 +631,26 @@ qwen4_mtp_finish_verify :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, n_acc: int, 
 	return cvk.end_and_submit_compute(ctx)
 }
 
+// Flush any deferred blk.40 catchup tokens using trunk m.res_hc_buf[0 .. cnt-1] before m.res_hc_buf is overwritten.
+qwen4_mtp_flush_catchup :: proc(
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	pool: ^cpu.Thread_Pool,
+	m: ^Qwen4_Model,
+) -> bool {
+	if !m.mtp_enabled || m.mtp_catchup_cnt <= 0 do return true
+	cnt := m.mtp_catchup_cnt
+	cpos := m.mtp_catchup_pos
+	m.mtp_catchup_cnt = 0
+	return qwen4_mtp_forward_block(
+		ctx, qb, pool, m,
+		m.mtp_catchup_toks[:cnt],
+		cpos,
+		cvk.buffer_full_slice(&m.res_hc_buf),
+		compute_logits = false,
+	)
+}
+
 // Execute one full Qwen4 MTP speculative cycle (K <= MTP_MAX_DRAFT):
 //   1. Draft K tokens via blk.40
 //   2. Verify [cur_tok, d_0, ..., d_{K-1}] in ONE batched trunk forward pass (B = K + 1)
@@ -638,6 +680,9 @@ qwen4_mtp_step :: proc(
 	}
 
 	if !m.mtp_enabled || max_k <= 0 {
+		if m.mtp_enabled && m.mtp_catchup_cnt > 0 {
+			if !qwen4_mtp_flush_catchup(ctx, qb, pool, m) do return res, false
+		}
 		if !qwen4_forward_token(ctx, qb, pool, m, cur_tok, pos, true) do return res, false
 		res.committed[0] = cur_tok
 		res.n_committed = 1
@@ -649,35 +694,72 @@ qwen4_mtp_step :: proc(
 
 	is_greedy := sampler.greedy || sampler.temp <= 0.0
 
-	// 1. Draft K tokens via blk.40 (ring save + draft_h carry + greedy argmax all fused!)
+	// 1. Draft K tokens via blk.40 (ring save + draft_h carry + greedy argmax/top-K + merged prev-step catchup!)
 	t_d0 := time.now()
 	draft_toks: [MTP_MAX_DRAFT]u32
 	draft_dists: [MTP_MAX_DRAFT]Sampler_Dist
 	actual_k := 0
 	draft_in := cur_tok
 
+	// Check whether we can merge deferred catchup tokens [mtp_catchup_pos .. pos-1] into draft d=0!
+	merge_catchup := false
+	if m.mtp_catchup_cnt > 0 {
+		if m.mtp_catchup_pos + u32(m.mtp_catchup_cnt) == pos && !(m.mtp_catchup_pos < sparse_start && pos >= sparse_start) {
+			merge_catchup = true
+		} else {
+			t_cf0 := time.now()
+			if !qwen4_mtp_flush_catchup(ctx, qb, pool, m) do return res, false
+			m.mtp_stats.catchup_us += time.duration_microseconds(time.since(t_cf0))
+		}
+	}
+
 	for d in 0 ..< max_k {
-		in_arr := [1]u32{draft_in}
-		h_in := cvk.buffer_full_slice(&m.mtp_pending_h_buf) if d == 0 else cvk.buffer_full_slice(&m.mtp_draft_h_buf)
 		d_argmax: u32 = 0
-		if !qwen4_mtp_forward_block(
-			ctx, qb, pool, m,
-			in_arr[:], pos + u32(d),
-			h_in,
-			compute_logits  = true,
-			save_ring_after = (d == 0),
-			copy_h_to_draft = (d + 1 < max_k),
-			greedy_argmax   = is_greedy,
-			out_argmax      = &d_argmax,
-		) {
-			return res, false
+		if d == 0 && merge_catchup {
+			// Single causal blk.40 batch of B = cnt + 1: [accepted_drafts..., cur_tok] with contiguous trunk res_hc_buf[0..cnt]!
+			merged_toks: [MTP_MAX_DRAFT + 1]u32
+			cnt := m.mtp_catchup_cnt
+			for k in 0 ..< cnt do merged_toks[k] = m.mtp_catchup_toks[k]
+			merged_toks[cnt] = cur_tok
+			cpos := m.mtp_catchup_pos
+			m.mtp_catchup_cnt = 0
+			if !qwen4_mtp_forward_block(
+				ctx, qb, pool, m,
+				merged_toks[:cnt + 1], cpos,
+				cvk.buffer_full_slice(&m.res_hc_buf),
+				compute_logits  = true,
+				save_ring_after = true,
+				copy_h_to_draft = (max_k > 1),
+				greedy_argmax   = is_greedy,
+				out_argmax      = &d_argmax,
+				topk_sampler    = nil if is_greedy else sampler,
+				out_dist        = nil if is_greedy else &draft_dists[0],
+			) {
+				return res, false
+			}
+		} else {
+			in_arr := [1]u32{draft_in}
+			h_in := cvk.buffer_full_slice(&m.mtp_pending_h_buf) if d == 0 else cvk.buffer_full_slice(&m.mtp_draft_h_buf)
+			if !qwen4_mtp_forward_block(
+				ctx, qb, pool, m,
+				in_arr[:], pos + u32(d),
+				h_in,
+				compute_logits  = true,
+				save_ring_after = (d == 0),
+				copy_h_to_draft = (d + 1 < max_k),
+				greedy_argmax   = is_greedy,
+				out_argmax      = &d_argmax,
+				topk_sampler    = nil if is_greedy else sampler,
+				out_dist        = nil if is_greedy else &draft_dists[d],
+			) {
+				return res, false
+			}
 		}
 
 		d_tok: u32
 		if is_greedy {
 			d_tok = d_argmax
 		} else {
-			draft_dists[d] = build_sampler_dist(sampler, m.logits_host)
 			d_tok = sample_from_dist(sampler, &draft_dists[d])
 		}
 		draft_toks[d] = d_tok
@@ -709,12 +791,12 @@ qwen4_mtp_step :: proc(
 		save_verify_ckpts   = true,
 		run_mtp_sync        = false,
 		greedy_argmax       = is_greedy,
+		topk_sampler        = nil if is_greedy else sampler,
 	) {
 		return res, false
 	}
 
 	// 3. Exact lossless acceptance verification
-	vocab := int(m.vocab_size)
 	n_acc := 0
 	bonus_tok: u32 = 0
 	all_accepted := true
@@ -730,8 +812,7 @@ qwen4_mtp_step :: proc(
 				break
 			}
 		} else {
-			t_logits := m.mtp_verify_logits_host[i * vocab : (i + 1) * vocab]
-			acc, corr := verify_draft_probabilistic(sampler, t_logits, draft_toks[i], &draft_dists[i])
+			acc, corr := verify_draft_probabilistic_dist(sampler, &m.mtp_verify_dists[i], draft_toks[i], &draft_dists[i])
 			if acc {
 				n_acc += 1
 			} else {
@@ -745,8 +826,7 @@ qwen4_mtp_step :: proc(
 		if is_greedy {
 			bonus_tok = m.mtp_verify_argmax[actual_k]
 		} else {
-			last_logits := m.mtp_verify_logits_host[actual_k * vocab : (actual_k + 1) * vocab]
-			bonus_tok = sample_logits(sampler, last_logits)
+			bonus_tok = sample_from_dist(sampler, &m.mtp_verify_dists[actual_k])
 		}
 	}
 	m.mtp_stats.verify_us += time.duration_microseconds(time.since(t_v0))
@@ -770,20 +850,17 @@ qwen4_mtp_step :: proc(
 	}
 	m.mtp_stats.rollback_us += time.duration_microseconds(time.since(t_r0))
 
-	// 6. If n_acc >= 1, catch up blk.40 KV on accepted drafts [d_0 .. d_{n_acc-1}] using TRUE trunk h[0 .. n_acc-1]!
-	t_c0 := time.now()
+	// 6. Defer blk.40 catchup on accepted drafts [d_0 .. d_{n_acc-1}] so it merges into next step's draft d=0
+	// as a single B = n_acc + 1 causal pass (m.res_hc_buf[0 .. n_acc] stays intact until next verify!).
 	if n_acc >= 1 {
-		if !qwen4_mtp_forward_block(
-			ctx, qb, pool, m,
-			draft_toks[:n_acc],
-			pos + 1,
-			cvk.buffer_full_slice(&m.res_hc_buf), // rows 0..n_acc-1 are exact h_{pos}..h_{pos+n_acc-1}!
-			compute_logits = false,
-		) {
-			return res, false
+		m.mtp_catchup_cnt = n_acc
+		m.mtp_catchup_pos = pos + 1
+		for k in 0 ..< n_acc {
+			m.mtp_catchup_toks[k] = draft_toks[k]
 		}
+	} else {
+		m.mtp_catchup_cnt = 0
 	}
-	m.mtp_stats.catchup_us += time.duration_microseconds(time.since(t_c0))
 
 	m.mtp_stats.steps += 1
 	m.mtp_stats.total_drafted += u64(actual_k)

@@ -4,17 +4,23 @@
 #define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-layout(set = 0, binding = 0) readonly buffer WeightU32 { uint u[]; } W32;
 layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
 
 #if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
 shared vec4 sx4[4][64];
 #endif
 
-// Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
+#if defined(MOE_GU) || defined(MOE_DN)
+void row_dot(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    W32Ptr W32 = W32Ptr(w_addr);
+    uint nb = pc.cols >> 8u;
+    uint row32 = row * nb * 44u;
+#else
+layout(set = 0, binding = 0) readonly buffer WeightU32 { uint u[]; } W32;
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
-    uint nb = pc.cols >> 8u; // / 256
+    uint nb = pc.cols >> 8u;
     uint row32 = (w_base >> 2u) + row * nb * 44u;
+#endif
 
     uint chunk = lane >> 3u; // 0..3
     uint l4    = lane & 7u;  // 0..7 (4 bytes = 4 pairs per lane)

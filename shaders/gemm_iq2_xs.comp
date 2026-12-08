@@ -2,72 +2,84 @@
 #extension GL_GOOGLE_include_directive : require
 #define GEMM_LDS_TILED
 #define USE_IQ_LUTS
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-// Exact 16 KB LDS (4 full WGs/CU on RDNA 1) with XOR swizzle for 100% zero bank conflicts!
-shared float x_tile[16][256];
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+// 8 rows x 32 tokens x 256 cols in EXACT 16 KB FP16 LDS
+shared f16vec4 x_tile[32][64];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint sy   = gl_LocalInvocationID.y;
+    uint tid  = sy * 32u + lane;
     uint row  = gl_WorkGroupID.x * 8u + sy;
-    uint b0   = gl_WorkGroupID.z * 16u;
+    uint b0   = gl_WorkGroupID.z * 32u;
     if (b0 >= pc.batch_size) return;
-    uint m_rem = min(16u, pc.batch_size - b0);
+    uint m_rem = min(32u, pc.batch_size - b0);
     bool active_row = (row < pc.rows);
 
-    uint nb = pc.cols >> 8u;
-    uint row_off = row * nb * 74u;
-    uint ib32 = lane >> 2u;
-    uint l    = lane & 3u;
-    uint st_idx = sy * 32u + (lane ^ sy);
+    uint nb    = pc.cols >> 8u;
+    uint cols4 = pc.cols >> 2u;
+    uint row16 = row * nb * 37u;
+    uint ib32  = lane >> 2u;
+    uint l     = lane & 3u;
+    uint sc_sh = (ib32 & 1u) * 8u + (l >= 2u ? 4u : 0u);
+    uint xi4   = 8u * ib32 + 2u * l;
 
-    float acc[16];
-    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+    uint ld_t0 = tid >> 6u;
+    uint ld_c4 = tid & 63u;
+
+    float acc[32];
+    for (uint t = 0u; t < 32u; ++t) acc[t] = 0.0;
 
     for (uint b = 0u; b < nb; ++b) {
-        uint col_ld = b * 256u + sy * 32u + lane;
-        for (uint t = 0u; t < m_rem; ++t) {
-            x_tile[t][st_idx] = X.x[(b0 + t) * pc.cols + col_ld];
+        uint col4 = b * 64u + ld_c4;
+        for (uint u = 0u; u < 8u; ++u) {
+            uint t = ld_t0 + u * 4u;
+            if (t < m_rem) {
+                x_tile[t][ld_c4] = f16vec4(X4.v[(b0 + t) * cols4 + col4]);
+            }
         }
         barrier();
 
         if (active_row) {
-            uint blk = row_off + b * 74u;
-            float d = rd_f16(blk);
-            uint sc_byte = uint(W.b[blk + 66u + ib32]);
-            uint sc_nib  = (l < 2u) ? (sc_byte & 0xFu) : (sc_byte >> 4u);
+            uint blk16 = row16 + b * 37u;
+            float d = unpackHalf2x16(uint(W16.h[blk16])).x;
+            uint sc_nib = (uint(W16.h[blk16 + 33u + (ib32 >> 1u)]) >> sc_sh) & 0xFu;
             float dl = d * (0.5 + float(sc_nib)) * 0.25;
 
-            uint qv = rd_u16(blk + 2u + 2u * (4u * ib32 + l));
+            uint qv    = uint(W16.h[blk16 + 1u + 4u * ib32 + l]);
             uint g_idx = qv & 511u;
             uint signs = LUT.d[OFF_KSIGNS + (qv >> 9u)];
             uint g_lo  = LUT.d[OFF_IQ2XS + 2u * g_idx + 0u];
             uint g_hi  = LUT.d[OFF_IQ2XS + 2u * g_idx + 1u];
 
-            float wv[8];
-            for (uint j = 0u; j < 4u; ++j) {
-                float v1 = float((g_lo >> (8u * j)) & 0xFFu);
-                float v2 = float((g_hi >> (8u * j)) & 0xFFu);
-                float s1 = ((signs & (1u << j)) != 0u) ? -dl : dl;
-                float s2 = ((signs & (1u << (j + 4u))) != 0u) ? -dl : dl;
-                wv[j]      = v1 * s1;
-                wv[j + 4u] = v2 * s2;
-            }
+            vec4 w_lo = dl * vec4(
+                uintBitsToFloat(floatBitsToUint(float( g_lo         & 0xFFu)) | ((signs << 31u) & 0x80000000u)),
+                uintBitsToFloat(floatBitsToUint(float((g_lo >>  8u) & 0xFFu)) | ((signs << 30u) & 0x80000000u)),
+                uintBitsToFloat(floatBitsToUint(float((g_lo >> 16u) & 0xFFu)) | ((signs << 29u) & 0x80000000u)),
+                uintBitsToFloat(floatBitsToUint(float((g_lo >> 24u) & 0xFFu)) | ((signs << 28u) & 0x80000000u)));
+            vec4 w_hi = dl * vec4(
+                uintBitsToFloat(floatBitsToUint(float( g_hi         & 0xFFu)) | ((signs << 27u) & 0x80000000u)),
+                uintBitsToFloat(floatBitsToUint(float((g_hi >>  8u) & 0xFFu)) | ((signs << 26u) & 0x80000000u)),
+                uintBitsToFloat(floatBitsToUint(float((g_hi >> 16u) & 0xFFu)) | ((signs << 25u) & 0x80000000u)),
+                uintBitsToFloat(floatBitsToUint(float((g_hi >> 24u) & 0xFFu)) | ((signs << 24u) & 0x80000000u)));
 
-            uint base_c = 32u * ib32 + 8u * l;
-            uint c0 = base_c + (0u ^ ib32); uint c1 = base_c + (1u ^ ib32);
-            uint c2 = base_c + (2u ^ ib32); uint c3 = base_c + (3u ^ ib32);
-            uint c4 = base_c + (4u ^ ib32); uint c5 = base_c + (5u ^ ib32);
-            uint c6 = base_c + (6u ^ ib32); uint c7 = base_c + (7u ^ ib32);
-            for (uint t = 0u; t < m_rem; ++t) {
-                acc[t] += wv[0] * x_tile[t][c0] + wv[1] * x_tile[t][c1]
-                        + wv[2] * x_tile[t][c2] + wv[3] * x_tile[t][c3]
-                        + wv[4] * x_tile[t][c4] + wv[5] * x_tile[t][c5]
-                        + wv[6] * x_tile[t][c6] + wv[7] * x_tile[t][c7];
+            if (m_rem == 32u) {
+                for (uint t = 0u; t < 32u; ++t) {
+                    acc[t] += dot(w_lo, vec4(x_tile[t][xi4])) + dot(w_hi, vec4(x_tile[t][xi4 + 1u]));
+                }
+            } else {
+                for (uint t = 0u; t < m_rem; ++t) {
+                    acc[t] += dot(w_lo, vec4(x_tile[t][xi4])) + dot(w_hi, vec4(x_tile[t][xi4 + 1u]));
+                }
             }
         }
         barrier();
     }
-    store_gemm16_result(row, b0, m_rem, lane, acc);
+    store_gemm32_result(row, b0, m_rem, lane, acc);
 }

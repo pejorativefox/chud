@@ -44,7 +44,35 @@ foreign avx2 {
 		cols: u32,
 		batch_m: u32,
 	) ---
+	chud_avx2_quantize_q8_k :: proc(x: [^]f32, y_out: rawptr, cols: u32) ---
+	chud_avx2_q8k_supported :: proc(format_id: u32) -> u32 ---
+	chud_avx2_gemv_q8k_rows :: proc(
+		format_id: u32,
+		w_base: rawptr,
+		x_q8: rawptr,
+		y: [^]f32,
+		row_start: u32,
+		row_end: u32,
+		cols: u32,
+		scale: f32,
+		accumulate: u32,
+	) ---
+	chud_avx2_gemm_q8k_indexed_rows :: proc(
+		format_id: u32,
+		w_base: rawptr,
+		x_q8_pool: rawptr,
+		tok_indices: [^]u16,
+		Y: [^]f32,
+		total_rows: u32,
+		row_start: u32,
+		row_end: u32,
+		cols: u32,
+		batch_m: u32,
+	) ---
+	chud_avx2_axpy_f32 :: proc(dst: [^]f32, src: [^]f32, weight: f32, n: u32) ---
 }
+
+Q8_K_BLOCK_BYTES :: 320
 
 Gemv_Push :: struct {
 	rows:       u32,
@@ -174,7 +202,7 @@ default_gpu_gemv :: proc(
 		scale      = scale,
 	}
 	gx := ((w.rows + 7) / 8) if use_gemm else ((w.rows + 3) / 4)
-	gz := ((batch_size + 15) / 16) if use_gemm else (((batch_size + 3) / 4) if use_gemv4 else batch_size)
+	gz := ((batch_size + 31) / 32) if use_gemm else (((batch_size + 3) / 4) if use_gemv4 else batch_size)
 	if vt.uses_iq_luts {
 		bufs := [4]cvk.Buffer_Slice{w.slice, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
 		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
@@ -238,35 +266,35 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 		}
 	}
 
-	reg :: proc(qb: ^Quant_Backend, f: Quant_Format, shader: string, gemm: string, iq: bool) {
+	reg :: proc(qb: ^Quant_Backend, f: Quant_Format, shader: string, gemm: string, iq: bool, has_moe: bool) {
 		qb.vtables[f] = Quant_Linear_VTable {
-			format       = f,
-			shader_name  = shader,
-			gemv4_shader = fmt.aprintf("gemv4_%s", shader[len("gemv_"):]),
-			moe_gu_shader = fmt.aprintf("moe_gu_%s", shader[len("gemv_"):]),
-			moe_dn_shader = fmt.aprintf("moe_dn_%s", shader[len("gemv_"):]),
-			moe_gu1_shader = fmt.aprintf("moe_gu1_%s", shader[len("gemv_"):]),
-			moe_dn1_shader = fmt.aprintf("moe_dn1_%s", shader[len("gemv_"):]),
-			gemm_shader  = gemm,
-			uses_iq_luts = iq,
-			gpu_gemv     = default_gpu_gemv,
-			cpu_gemv     = default_cpu_gemv,
+			format         = f,
+			shader_name    = shader,
+			gemv4_shader   = fmt.aprintf("gemv4_%s", shader[len("gemv_"):]),
+			moe_gu_shader  = fmt.aprintf("moe_gu_%s", shader[len("gemv_"):]) if has_moe else "",
+			moe_dn_shader  = fmt.aprintf("moe_dn_%s", shader[len("gemv_"):]) if has_moe else "",
+			moe_gu1_shader = fmt.aprintf("moe_gu1_%s", shader[len("gemv_"):]) if has_moe else "",
+			moe_dn1_shader = fmt.aprintf("moe_dn1_%s", shader[len("gemv_"):]) if has_moe else "",
+			gemm_shader    = gemm,
+			uses_iq_luts   = iq,
+			gpu_gemv       = default_gpu_gemv,
+			cpu_gemv       = default_cpu_gemv,
 		}
 	}
-	reg(&qb, .F32,     "gemv_f32",     "gemm_f32",     false)
-	reg(&qb, .F16,     "gemv_f16",     "",             false)
-	reg(&qb, .BF16,    "gemv_bf16",    "gemm_bf16",    false)
-	reg(&qb, .Q4_0,    "gemv_q4_0",    "",             false)
-	reg(&qb, .Q8_0,    "gemv_q8_0",    "gemm_q8_0",    false)
-	reg(&qb, .Q4_K,    "gemv_q4_k",    "gemm_q4_k",    false)
-	reg(&qb, .Q5_K,    "gemv_q5_k",    "gemm_q5_k",    false)
-	reg(&qb, .Q6_K,    "gemv_q6_k",    "gemm_q6_k",    false)
-	reg(&qb, .IQ4_NL,  "gemv_iq4_nl",  "",             true)
-	reg(&qb, .IQ4_XS,  "gemv_iq4_xs",  "gemm_iq4_xs",  true)
-	reg(&qb, .IQ3_XXS, "gemv_iq3_xxs", "gemm_iq3_xxs", true)
-	reg(&qb, .IQ3_S,   "gemv_iq3_s",   "gemm_iq3_s",   true)
-	reg(&qb, .IQ2_XS,  "gemv_iq2_xs",  "gemm_iq2_xs",  true)
-	reg(&qb, .IQ2_S,   "gemv_iq2_s",   "gemm_iq2_s",   true)
+	reg(&qb, .F32,     "gemv_f32",     "gemm_f32",     false, false)
+	reg(&qb, .F16,     "gemv_f16",     "",             false, false)
+	reg(&qb, .BF16,    "gemv_bf16",    "gemm_bf16",    false, false)
+	reg(&qb, .Q4_0,    "gemv_q4_0",    "",             false, false)
+	reg(&qb, .Q8_0,    "gemv_q8_0",    "gemm_q8_0",    false, true)
+	reg(&qb, .Q4_K,    "gemv_q4_k",    "gemm_q4_k",    false, true)
+	reg(&qb, .Q5_K,    "gemv_q5_k",    "gemm_q5_k",    false, true)
+	reg(&qb, .Q6_K,    "gemv_q6_k",    "gemm_q6_k",    false, true)
+	reg(&qb, .IQ4_NL,  "gemv_iq4_nl",  "",             true,  false)
+	reg(&qb, .IQ4_XS,  "gemv_iq4_xs",  "gemm_iq4_xs",  true,  true)
+	reg(&qb, .IQ3_XXS, "gemv_iq3_xxs", "gemm_iq3_xxs", true,  true)
+	reg(&qb, .IQ3_S,   "gemv_iq3_s",   "gemm_iq3_s",   true,  true)
+	reg(&qb, .IQ2_XS,  "gemv_iq2_xs",  "gemm_iq2_xs",  true,  true)
+	reg(&qb, .IQ2_S,   "gemv_iq2_s",   "gemm_iq2_s",   true,  true)
 
 	return qb, true
 }
@@ -283,19 +311,27 @@ backend_destroy :: proc(ctx: ^cvk.Context, qb: ^Quant_Backend) {
 	delete(qb.vtables)
 }
 
-// Fused grouped MoE projection over `n_groups` experts whose weights all live in buffer `w_buf`
-// (bound from offset 0, so table offsets are absolute byte offsets into it).
-//   gate_up = true : y[tok, rows] = silu(Wg . x) * (Wu . x)   table entry [gate_off, up_off, tok_off, cnt]
-//   gate_up = false: y[tok, rows] = Wd . x                    table entry [down_off, 0,      tok_off, cnt]
-// x/y are indexed by tok_off + t (rows of `cols` / `rows` floats). max_cnt bounds the 4-token tile grid.
-// max_cnt == 1 selects the GEMV_NB=1 variant (no wasted token lanes for single-token groups).
+// Matches GLSL MoeGroup in shaders/gemv_main.glsl (32 bytes, std430)
+Moe_Group_GPU :: struct #align(8) {
+	w0_addr:  u64,
+	w1_addr:  u64,
+	tok_off:  u32,
+	cnt:      u32,
+	tok_pack: u32, // for B<=4 direct-X: tok0|(tok1<<8)|(tok2<<16)|(tok3<<24); 0xFFFFFFFF = sequential
+	_pad:     u32,
+}
+
+// BDA-unified fused grouped MoE projection over ALL `n_groups` experts across ALL VRAM slabs in 1 dispatch!
+//   gate_up = true : y[tok, rows] = silu(Wg . x) * (Wu . x)
+//   gate_up = false: y[tok, rows] = Wd . x
+// Bindings: 0 = table (Moe_Group_GPU[]), 1 = x, 2 = y, [3 = iq_lut_buf].
 gpu_moe_grouped :: proc(
 	qb: ^Quant_Backend,
 	ctx: ^cvk.Context,
 	cmd: vk.CommandBuffer,
 	format: Quant_Format,
 	gate_up: bool,
-	w_buf, x, y, table: cvk.Buffer_Slice,
+	table, x, y: cvk.Buffer_Slice,
 	rows, cols: u32,
 	n_groups, max_cnt: u32,
 ) -> bool {
@@ -307,17 +343,18 @@ gpu_moe_grouped :: proc(
 	} else {
 		sname = vt.moe_gu_shader if gate_up else vt.moe_dn_shader
 	}
-	num_bindings: u32 = 5 if vt.uses_iq_luts else 4
+	if len(sname) == 0 do return false
+	num_bindings: u32 = 4 if vt.uses_iq_luts else 3
 	pipe, ok := cvk.get_pipeline(ctx, sname, num_bindings, size_of(Gemv_Push), true)
 	if !ok do return false
 	pc := Gemv_Push{rows = rows, cols = cols, batch_size = 0, add_to_y = 0, scale = 1.0}
 	gx := ((rows + 1) / 2) if gate_up else ((rows + 3) / 4) // gate_up: 2 rows x {gate, up} per workgroup
 	gz := 1 if max_cnt == 1 else (max_cnt + 3) / 4
 	if vt.uses_iq_luts {
-		bufs := [5]cvk.Buffer_Slice{w_buf, x, y, table, cvk.buffer_full_slice(&qb.iq_lut_buf)}
+		bufs := [4]cvk.Buffer_Slice{table, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
 		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, n_groups, gz)
 	}
-	bufs := [4]cvk.Buffer_Slice{w_buf, x, y, table}
+	bufs := [3]cvk.Buffer_Slice{table, x, y}
 	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, n_groups, gz)
 }
 
@@ -401,4 +438,47 @@ avx2_gemv_row_range :: proc(
 		u32(row_start), u32(row_end), u32(cols),
 		scale, 1 if accumulate else 0,
 	)
+}
+
+avx2_q8k_supported :: proc(format: Quant_Format) -> bool {
+	return chud_avx2_q8k_supported(u32(format)) != 0
+}
+
+avx2_quantize_q8_k :: proc(x: []f32, y_q8: []u8, cols: int) {
+	chud_avx2_quantize_q8_k(raw_data(x), raw_data(y_q8), u32(cols))
+}
+
+avx2_gemv_q8k_row_range :: proc(
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x_q8: []u8,
+	y: []f32,
+	row_start, row_end, cols: int,
+	scale: f32 = 1.0,
+	accumulate := false,
+) {
+	chud_avx2_gemv_q8k_rows(
+		u32(format), w_ptr, raw_data(x_q8), raw_data(y),
+		u32(row_start), u32(row_end), u32(cols),
+		scale, 1 if accumulate else 0,
+	)
+}
+
+avx2_gemm_q8k_indexed_rows :: proc(
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x_q8_pool: []u8,
+	tok_indices: []u16,
+	y: []f32,
+	total_rows, row_start, row_end, cols, batch_m: int,
+) {
+	tptr: [^]u16 = raw_data(tok_indices) if len(tok_indices) > 0 else nil
+	chud_avx2_gemm_q8k_indexed_rows(
+		u32(format), w_ptr, raw_data(x_q8_pool), tptr, raw_data(y),
+		u32(total_rows), u32(row_start), u32(row_end), u32(cols), u32(batch_m),
+	)
+}
+
+avx2_axpy_f32 :: proc(dst, src: []f32, weight: f32) {
+	chud_avx2_axpy_f32(raw_data(dst), raw_data(src), weight, u32(len(dst)))
 }

@@ -5,13 +5,19 @@
 #define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
 layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
 
-// Dot products of weight row `row` (tensor starting at byte w_base) with GEMV_NB activation rows.
+#if defined(MOE_GU) || defined(MOE_DN)
+void row_dot(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    W16Ptr W16 = W16Ptr(w_addr);
+    uint nb = pc.cols >> 8u;
+    uint row16 = row * nb * 37u;
+#else
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
-    uint nb = pc.cols >> 8u; // / 256
+    uint nb = pc.cols >> 8u;
     uint row16 = (w_base >> 1u) + row * nb * 37u;
+#endif
     uint ib32  = lane >> 2u; // 0..7
     uint l     = lane & 3u;  // 0..3
     uint sc_sh = (ib32 & 1u) * 8u + (l >= 2u ? 4u : 0u);

@@ -24,19 +24,21 @@ Buffer :: struct {
 }
 
 Buffer_Slice :: struct {
-	buf:    vk.Buffer,
-	offset: vk.DeviceSize,
-	range:  vk.DeviceSize,
-	mapped: rawptr,
+	buf:         vk.Buffer,
+	offset:      vk.DeviceSize,
+	range:       vk.DeviceSize,
+	mapped:      rawptr,
+	device_addr: vk.DeviceAddress,
 }
 
 buffer_full_slice :: proc(b: ^Buffer) -> Buffer_Slice {
-	return Buffer_Slice{buf = b.handle, offset = 0, range = b.size, mapped = b.mapped}
+	return Buffer_Slice{buf = b.handle, offset = 0, range = b.size, mapped = b.mapped, device_addr = b.device_addr}
 }
 
 buffer_sub_slice :: proc(b: ^Buffer, offset: vk.DeviceSize, size: vk.DeviceSize) -> Buffer_Slice {
 	m := rawptr(uintptr(b.mapped) + uintptr(offset)) if b.mapped != nil else nil
-	return Buffer_Slice{buf = b.handle, offset = offset, range = size, mapped = m}
+	da := (b.device_addr + vk.DeviceAddress(offset)) if b.device_addr != 0 else 0
+	return Buffer_Slice{buf = b.handle, offset = offset, range = size, mapped = m, device_addr = da}
 }
 
 create_buffer :: proc(ctx: ^Context, size: vk.DeviceSize, pool: Memory_Pool) -> (buf: Buffer, ok: bool) {
@@ -168,7 +170,8 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 			a.cursors[i] += aligned
 			a.total_used += aligned
 			m := rawptr(uintptr(a.slabs[i].mapped) + uintptr(off)) if a.slabs[i].mapped != nil else nil
-			return Buffer_Slice{buf = a.slabs[i].handle, offset = off, range = req, mapped = m}, true
+			da := (a.slabs[i].device_addr + vk.DeviceAddress(off)) if a.slabs[i].device_addr != 0 else 0
+			return Buffer_Slice{buf = a.slabs[i].handle, offset = off, range = req, mapped = m, device_addr = da}, true
 		}
 	}
 
@@ -180,7 +183,7 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 	append(&a.slabs, buf)
 	append(&a.cursors, aligned)
 	a.total_used += aligned
-	return Buffer_Slice{buf = buf.handle, offset = 0, range = req, mapped = buf.mapped}, true
+	return Buffer_Slice{buf = buf.handle, offset = 0, range = req, mapped = buf.mapped, device_addr = buf.device_addr}, true
 }
 
 // Synchronous upload from host memory to any GPU Buffer_Slice via chunked staging DMA.
@@ -345,6 +348,20 @@ Staging_Copy_Op :: struct {
 	size:       vk.DeviceSize,
 }
 
+// Acquire next double-buffered staging ring slot, waiting ONLY on that slot's prior DMA (zero stall across layers!).
+acquire_staging_slot :: proc(ctx: ^Context) -> (slot_idx: u32, mapped_ptr: uintptr, base_offset: vk.DeviceSize, slot_bytes: vk.DeviceSize, ok: bool) {
+	slot_idx = ctx.staging_slot_cur
+	ctx.staging_slot_cur = (slot_idx + 1) % STAGING_SLOTS
+	tl := ctx.staging_slot_tl[slot_idx]
+	if tl > 0 && !is_timeline_complete(ctx, tl) {
+		if !wait_timeline_host(ctx, tl) do return 0, 0, 0, 0, false
+	}
+	slot_bytes = ctx.staging_buf.size / STAGING_SLOTS
+	base_offset = vk.DeviceSize(slot_idx) * slot_bytes
+	mapped_ptr = uintptr(ctx.staging_buf.mapped) + uintptr(base_offset)
+	return slot_idx, mapped_ptr, base_offset, slot_bytes, true
+}
+
 // Wait until any previous async transfer has finished reading ctx.staging_buf.
 wait_staging_idle :: proc(ctx: ^Context) -> bool {
 	if ctx.timeline_val > 0 {
@@ -354,15 +371,16 @@ wait_staging_idle :: proc(ctx: ^Context) -> bool {
 }
 
 // Submit a batch of staging->VRAM DMA copies in ONE transfer command buffer signaling timeline_sem.
-// Caller must call wait_staging_idle(ctx) before writing into ctx.staging_buf.mapped.
-submit_staging_batch_async :: proc(ctx: ^Context, ops: []Staging_Copy_Op) -> (signal_val: u64, ok: bool) {
+// Caller must acquire slot via acquire_staging_slot(ctx) (or wait_staging_idle when slot_idx < 0).
+submit_staging_batch_async :: proc(ctx: ^Context, ops: []Staging_Copy_Op, slot_idx: int = -1) -> (signal_val: u64, ok: bool) {
 	if len(ops) == 0 do return ctx.timeline_val, true
-	if !vk_check(vk.ResetCommandBuffer(ctx.transfer_cmd, {}), "ResetCommandBuffer(batch_up)") do return 0, false
+	tcmd := ctx.transfer_cmds[slot_idx] if (slot_idx >= 0 && slot_idx < STAGING_SLOTS) else ctx.transfer_cmd
+	if !vk_check(vk.ResetCommandBuffer(tcmd, {}), "ResetCommandBuffer(batch_up)") do return 0, false
 	begin := vk.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
 		flags = {.ONE_TIME_SUBMIT},
 	}
-	if !vk_check(vk.BeginCommandBuffer(ctx.transfer_cmd, &begin), "BeginCommandBuffer(batch_up)") do return 0, false
+	if !vk_check(vk.BeginCommandBuffer(tcmd, &begin), "BeginCommandBuffer(batch_up)") do return 0, false
 
 	// Group consecutive ops targeting the same VkBuffer into one vkCmdCopyBuffer call
 	regions := make([dynamic]vk.BufferCopy, 0, len(ops), context.temp_allocator)
@@ -378,13 +396,16 @@ submit_staging_batch_async :: proc(ctx: ^Context, ops: []Staging_Copy_Op) -> (si
 			})
 			i += 1
 		}
-		vk.CmdCopyBuffer(ctx.transfer_cmd, ctx.staging_buf.handle, target_buf, u32(len(regions)), raw_data(regions))
+		vk.CmdCopyBuffer(tcmd, ctx.staging_buf.handle, target_buf, u32(len(regions)), raw_data(regions))
 	}
 
-	if !vk_check(vk.EndCommandBuffer(ctx.transfer_cmd), "EndCommandBuffer(batch_up)") do return 0, false
+	if !vk_check(vk.EndCommandBuffer(tcmd), "EndCommandBuffer(batch_up)") do return 0, false
 
 	ctx.timeline_val += 1
 	sig := ctx.timeline_val
+	if slot_idx >= 0 && slot_idx < STAGING_SLOTS {
+		ctx.staging_slot_tl[slot_idx] = sig
+	}
 
 	tl_info := vk.TimelineSemaphoreSubmitInfo {
 		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
@@ -395,7 +416,7 @@ submit_staging_batch_async :: proc(ctx: ^Context, ops: []Staging_Copy_Op) -> (si
 		sType                = .SUBMIT_INFO,
 		pNext                = &tl_info,
 		commandBufferCount   = 1,
-		pCommandBuffers      = &ctx.transfer_cmd,
+		pCommandBuffers      = &tcmd,
 		signalSemaphoreCount = 1,
 		pSignalSemaphores    = &ctx.timeline_sem,
 	}

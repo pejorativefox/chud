@@ -9,7 +9,8 @@ import vk "vendor:vulkan"
 
 MAX_DESC_SETS_PER_POOL :: 16384
 MAX_STORAGE_BUFS_PER_POOL :: 65536
-STAGING_BUF_BYTES :: 96 * 1024 * 1024   // 96 MiB host staging buffer (fits full-layer prefill MoE batch promo)
+STAGING_SLOTS :: 2
+STAGING_BUF_BYTES :: 96 * 1024 * 1024   // 96 MiB host staging ring (2 x 48 MiB double-buffered DMA slots)
 REBAR_RING_BYTES :: 32 * 1024 * 1024    // 32 MiB direct CPU->VRAM ReBAR ring
 READBACK_BUF_BYTES :: 16 * 1024 * 1024  // 16 MiB cached host readback buffer
 
@@ -35,9 +36,14 @@ Context :: struct {
 	transfer_cmd_pool:      vk.CommandPool,
 	compute_cmd:            vk.CommandBuffer,
 	compute_cmd2:           vk.CommandBuffer,
+	compute_cmd_moe:        vk.CommandBuffer,
 	transfer_cmd:           vk.CommandBuffer,
+	transfer_cmds:          [STAGING_SLOTS]vk.CommandBuffer,
+	staging_slot_tl:        [STAGING_SLOTS]u64,
+	staging_slot_cur:       u32,
 	compute_fence:          vk.Fence,
 	compute_fence2:         vk.Fence,
+	compute_fence_moe:      vk.Fence,
 	transfer_fence:         vk.Fence,
 
 	// Timeline semaphore for async Transfer -> Compute handoffs
@@ -61,8 +67,10 @@ Context :: struct {
 	vram_heap_bytes:        u64,
 	rebar_heap_bytes:       u64,
 
-	// Descriptor pool (reset per token / test batch)
+	// Ping-pong descriptor pools: active `desc_pool` + dedicated `desc_pool_moe` so MoE L and Dense L+1 never stall each other
 	desc_pool:              vk.DescriptorPool,
+	desc_pool_dense:        vk.DescriptorPool,
+	desc_pool_moe:          vk.DescriptorPool,
 
 	// Built-in transfer & ReBAR buffers
 	staging_buf:            Buffer,
@@ -489,9 +497,17 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.compute_cmd2), "AllocateCommandBuffers(compute2)") {
 		return ctx, false
 	}
+	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.compute_cmd_moe), "AllocateCommandBuffers(compute_moe)") {
+		return ctx, false
+	}
 	cb_ai.commandPool = ctx.transfer_cmd_pool
 	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.transfer_cmd), "AllocateCommandBuffers(transfer)") {
 		return ctx, false
+	}
+	for s in 0 ..< STAGING_SLOTS {
+		if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.transfer_cmds[s]), "AllocateCommandBuffers(transfer_slot)") {
+			return ctx, false
+		}
 	}
 
 	fence_ci := vk.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
@@ -499,6 +515,9 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 		return ctx, false
 	}
 	if !vk_check(vk.CreateFence(ctx.device, &fence_ci, nil, &ctx.compute_fence2), "CreateFence(compute2)") {
+		return ctx, false
+	}
+	if !vk_check(vk.CreateFence(ctx.device, &fence_ci, nil, &ctx.compute_fence_moe), "CreateFence(compute_moe)") {
 		return ctx, false
 	}
 	if !vk_check(vk.CreateFence(ctx.device, &fence_ci, nil, &ctx.transfer_fence), "CreateFence(transfer)") {
@@ -527,9 +546,13 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 		poolSizeCount = 1,
 		pPoolSizes    = &pool_sizes[0],
 	}
-	if !vk_check(vk.CreateDescriptorPool(ctx.device, &dp_ci, nil, &ctx.desc_pool), "CreateDescriptorPool") {
+	if !vk_check(vk.CreateDescriptorPool(ctx.device, &dp_ci, nil, &ctx.desc_pool_dense), "CreateDescriptorPool(dense)") {
 		return ctx, false
 	}
+	if !vk_check(vk.CreateDescriptorPool(ctx.device, &dp_ci, nil, &ctx.desc_pool_moe), "CreateDescriptorPool(moe)") {
+		return ctx, false
+	}
+	ctx.desc_pool = ctx.desc_pool_dense
 
 	// 11. Allocate built-in staging, ReBAR ring, and cached readback buffers
 	ok_buf: bool
@@ -557,11 +580,13 @@ destroy_context :: proc(ctx: ^Context) {
 		destroy_buffer(ctx, &ctx.staging_buf)
 		destroy_buffer(ctx, &ctx.rebar_ring)
 		destroy_buffer(ctx, &ctx.readback_buf)
-		if ctx.desc_pool != 0 do vk.DestroyDescriptorPool(ctx.device, ctx.desc_pool, nil)
+		if ctx.desc_pool_dense != 0 do vk.DestroyDescriptorPool(ctx.device, ctx.desc_pool_dense, nil)
+		if ctx.desc_pool_moe != 0 do vk.DestroyDescriptorPool(ctx.device, ctx.desc_pool_moe, nil)
 		if ctx.ts_pool != 0 do vk.DestroyQueryPool(ctx.device, ctx.ts_pool, nil)
 		if ctx.timeline_sem != 0 do vk.DestroySemaphore(ctx.device, ctx.timeline_sem, nil)
 		if ctx.compute_fence != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence, nil)
 		if ctx.compute_fence2 != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence2, nil)
+		if ctx.compute_fence_moe != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence_moe, nil)
 		if ctx.transfer_fence != 0 do vk.DestroyFence(ctx.device, ctx.transfer_fence, nil)
 		if ctx.compute_cmd_pool != 0 do vk.DestroyCommandPool(ctx.device, ctx.compute_cmd_pool, nil)
 		if ctx.transfer_cmd_pool != 0 do vk.DestroyCommandPool(ctx.device, ctx.transfer_cmd_pool, nil)
@@ -578,7 +603,13 @@ destroy_context :: proc(ctx: ^Context) {
 }
 
 reset_descriptor_pool :: proc(ctx: ^Context) {
-	vk.ResetDescriptorPool(ctx.device, ctx.desc_pool, {})
+	ctx.desc_pool = ctx.desc_pool_dense
+	vk.ResetDescriptorPool(ctx.device, ctx.desc_pool_dense, {})
+}
+
+reset_descriptor_pool_moe :: proc(ctx: ^Context) {
+	ctx.desc_pool = ctx.desc_pool_moe
+	vk.ResetDescriptorPool(ctx.device, ctx.desc_pool_moe, {})
 }
 
 reset_rebar_ring :: proc(ctx: ^Context) {

@@ -1,28 +1,29 @@
 #version 460
-// Hyper-Connections pre-block collapse for `batch_size` tokens.
-// Dispatch gx = (stream_dim + 255) / 256, gy = batch_size.
+// Hyper-Connections pre-block collapse (vec4-vectorized) for `batch_size` tokens.
+// Dispatch gx = (stream_dim / 4 + 255) / 256, gy = batch_size.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XnBuf    { float x[]; } XN;
-layout(set = 0, binding = 1) readonly buffer GateBuf  { float g[]; } G;
-layout(set = 0, binding = 2) writeonly buffer OutBuf  { float y[]; } Y;
+layout(set = 0, binding = 0) readonly buffer XnBuf4   { vec4 x[]; } XN4;
+layout(set = 0, binding = 1) readonly buffer GateBuf4 { vec4 g[]; } G4;
+layout(set = 0, binding = 2) writeonly buffer OutBuf4 { vec4 y[]; } Y4;
 
 layout(push_constant) uniform HcCollapsePush {
-    uint stream_dim; // 2048
+    uint stream_dim; // 2048 (multiple of 4)
     uint hc;         // 4
 } pc;
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    uint b = gl_WorkGroupID.y;
-    if (i >= pc.stream_dim) return;
+    uint i4   = gl_GlobalInvocationID.x;
+    uint b    = gl_WorkGroupID.y;
+    uint dim4 = pc.stream_dim >> 2u;
+    if (i4 >= dim4) return;
 
-    uint b_off = b * pc.hc * pc.stream_dim;
-    float acc = 0.0;
+    uint b_off4 = b * pc.hc * dim4;
+    vec4 acc = vec4(0.0);
     for (uint c = 0u; c < pc.hc; ++c) {
-        uint idx = b_off + c * pc.stream_dim + i;
-        float sig = 1.0 / (1.0 + exp(-G.g[idx]));
-        acc += XN.x[idx] * sig;
+        uint idx = b_off4 + c * dim4 + i4;
+        vec4 sig = 1.0 / (1.0 + exp(-G4.g[idx]));
+        acc += XN4.x[idx] * sig;
     }
-    Y.y[b * pc.stream_dim + i] = acc / float(pc.hc);
+    Y4.y[b * dim4 + i4] = acc * (1.0 / float(pc.hc));
 }

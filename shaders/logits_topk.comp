@@ -1,0 +1,134 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Stage-1 GPU Top-K reduction over logits[batch_b, vocab_size] for fast sampled decode (temp > 0, top_k <= 64).
+// Eliminates the 1-4 MB/step PCIe logits readback + 1M-float CPU scan!
+// Dispatch: gx = n_wgs (64), gy = batch_b, gz = 1, local_size_x = 256.
+// Output: n_wgs * k_val uvec2(val_bits, idx) pairs per token (e.g. 64 * 20 * 8 = 10 KB/token).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf { float d[]; } LOGITS;
+layout(set = 0, binding = 1) writeonly buffer OutPairs { uvec2 p[]; } OUT;
+
+layout(push_constant) uniform LogitsTopkPush {
+    uint vocab_size;
+    uint k_val; // 1..64
+    uint n_wgs; // 64
+} pc;
+
+shared uint hist[256];
+shared uint sg_tot[16];
+shared uint sh_chosen_bin;
+shared uint sh_rem_k;
+shared uint sh_out_cnt;
+shared uint sh_eq_cnt;
+
+uint float_to_ord(float v) {
+    if (isnan(v)) return 0u;
+    uint bits = floatBitsToUint(v);
+    if (bits == 0x80000000u) bits = 0u;
+    return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x;
+    uint wg       = gl_WorkGroupID.x;
+    uint b        = gl_WorkGroupID.y;
+    uint base     = b * pc.vocab_size;
+    uint stride   = pc.n_wgs * 256u;
+    uint wg_start = wg * 256u;
+    uint out_base = (b * pc.n_wgs + wg) * pc.k_val;
+
+    // Count exact number of elements owned by this workgroup
+    uint n_wg = 0u;
+    if (wg_start < pc.vocab_size) {
+        uint span = pc.vocab_size - wg_start;
+        uint full = span / stride;
+        uint rem  = min(256u, span - full * stride);
+        n_wg = full * 256u + rem;
+    }
+
+    // Small-vocab fallback: emit all elements + pad with (-FLT_MAX, 0xFFFFFFFF)
+    if (n_wg <= pc.k_val) {
+        if (tid == 0u) sh_out_cnt = 0u;
+        barrier();
+        for (uint i = wg_start + tid; i < pc.vocab_size; i += stride) {
+            uint slot = atomicAdd(sh_out_cnt, 1u);
+            OUT.p[out_base + slot] = uvec2(floatBitsToUint(LOGITS.d[base + i]), i);
+        }
+        barrier();
+        uint neg_max = floatBitsToUint(-3.402823466e+38);
+        for (uint slot = sh_out_cnt + tid; slot < pc.k_val; slot += 256u) {
+            OUT.p[out_base + slot] = uvec2(neg_max, 0xFFFFFFFFu);
+        }
+        return;
+    }
+
+    uint prefix = 0u;
+    uint prefix_mask = 0u;
+    uint rem_k = pc.k_val;
+    uint sg_id = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint sg_last = gl_SubgroupSize - 1u;
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        uint shift = 24u - pass * 8u;
+        hist[tid] = 0u;
+        barrier();
+
+        for (uint i = wg_start + tid; i < pc.vocab_size; i += stride) {
+            uint key = float_to_ord(LOGITS.d[base + i]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        barrier();
+
+        uint bin = 255u - tid;
+        uint cnt = hist[bin];
+        uint sg_inc = subgroupInclusiveAdd(cnt);
+        if (sg_lane == sg_last) {
+            sg_tot[sg_id] = sg_inc;
+        }
+        barrier();
+
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sg_id; ++s) {
+            sg_base += sg_tot[s];
+        }
+        uint inc = sg_base + sg_inc;
+        uint exc = inc - cnt;
+        if (exc < rem_k && inc >= rem_k) {
+            sh_chosen_bin = bin;
+            sh_rem_k = rem_k - exc;
+        }
+        barrier();
+
+        prefix |= (sh_chosen_bin << shift);
+        prefix_mask |= (0xFFu << shift);
+        rem_k = sh_rem_k;
+    }
+
+    if (tid == 0u) {
+        sh_out_cnt = 0u;
+        sh_eq_cnt = 0u;
+    }
+    barrier();
+
+    for (uint i = wg_start + tid; i < pc.vocab_size; i += stride) {
+        float v = LOGITS.d[base + i];
+        uint key = float_to_ord(v);
+        bool take = false;
+        if (key > prefix) {
+            take = true;
+        } else if (key == prefix) {
+            uint eq_i = atomicAdd(sh_eq_cnt, 1u);
+            if (eq_i < rem_k) take = true;
+        }
+        if (take) {
+            uint slot = atomicAdd(sh_out_cnt, 1u);
+            OUT.p[out_base + slot] = uvec2(floatBitsToUint(v), i);
+        }
+    }
+}

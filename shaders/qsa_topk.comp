@@ -1,0 +1,143 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// GPU Sparse QSA Top-K pool selector (4-pass 256-bin radix select -> exact top-K threshold).
+// Replaces mid-layer GPU->CPU idx_scores readback + CPU slice.sort_by + ReBAR upload!
+// Dispatch: gx = sub_batch_b, gy = 1, gz = 1, local_size_x = 256.
+// For each token b in [0, sub_batch_b):
+//   global_b  = pc.out_b_off + b
+//   seq_len_b = pc.start_pos + global_b + 1
+//   n_pool_b  = seq_len_b / 4
+//   Writes [n_sel, tok_0, ..., tok_{n_sel-1}] into OUT[global_b * pc.sel_stride ..].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ScoreBuf { float s[]; } SCORES;
+layout(set = 0, binding = 1) writeonly buffer SelBuf { uint o[]; } OUT;
+
+layout(push_constant) uniform QsaTopkPush {
+    uint start_pos;
+    uint n_pool_max;
+    uint top_pools;  // 512
+    uint sel_stride; // idx_top_k + 8 = 2056
+    uint out_b_off;  // batch offset into OUT & start_pos
+} pc;
+
+shared uint hist[256];
+shared uint sg_tot[16];
+shared uint sh_chosen_bin;
+shared uint sh_rem_k;
+shared uint sh_out_cnt;
+shared uint sh_eq_cnt;
+
+uint float_to_ord(float v) {
+    if (isnan(v)) return 0u;
+    uint bits = floatBitsToUint(v);
+    if (bits == 0x80000000u) bits = 0u; // canonicalize -0.0 -> +0.0
+    return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x;
+    uint b        = gl_WorkGroupID.x;
+    uint global_b = pc.out_b_off + b;
+    uint seq_len  = pc.start_pos + global_b + 1u;
+    uint n_pool   = seq_len >> 2u;
+    uint sc_base  = b * pc.n_pool_max;
+    uint out_base = global_b * pc.sel_stride;
+
+    // Fast fallback if all pools fit (defensive guard)
+    if (n_pool <= pc.top_pools) {
+        for (uint t = tid; t < seq_len; t += 256u) {
+            OUT.o[out_base + 1u + t] = t;
+        }
+        if (tid == 0u) {
+            OUT.o[out_base] = seq_len;
+        }
+        return;
+    }
+
+    uint prefix = 0u;
+    uint prefix_mask = 0u;
+    uint rem_k = pc.top_pools;
+    uint sg_id = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint sg_last = gl_SubgroupSize - 1u;
+
+    // 4 passes x 8 bits = exact 32-bit float order threshold for the top_pools-th largest pool
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        uint shift = 24u - pass * 8u;
+        hist[tid] = 0u;
+        barrier();
+
+        for (uint p = tid; p < n_pool; p += 256u) {
+            uint key = float_to_ord(SCORES.s[sc_base + p]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        barrier();
+
+        // Descending prefix sum over bins 255 -> 0
+        uint bin = 255u - tid;
+        uint cnt = hist[bin];
+        uint sg_inc = subgroupInclusiveAdd(cnt);
+        if (sg_lane == sg_last) {
+            sg_tot[sg_id] = sg_inc;
+        }
+        barrier();
+
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sg_id; ++s) {
+            sg_base += sg_tot[s];
+        }
+        uint inc = sg_base + sg_inc;
+        uint exc = inc - cnt;
+        if (exc < rem_k && inc >= rem_k) {
+            sh_chosen_bin = bin;
+            sh_rem_k = rem_k - exc;
+        }
+        barrier();
+
+        prefix |= (sh_chosen_bin << shift);
+        prefix_mask |= (0xFFu << shift);
+        rem_k = sh_rem_k;
+    }
+
+    // Emit all pools strictly above threshold + exactly rem_k pools equal to threshold
+    if (tid == 0u) {
+        sh_out_cnt = 0u;
+        sh_eq_cnt = 0u;
+    }
+    barrier();
+
+    for (uint p = tid; p < n_pool; p += 256u) {
+        uint key = float_to_ord(SCORES.s[sc_base + p]);
+        bool take = false;
+        if (key > prefix) {
+            take = true;
+        } else if (key == prefix) {
+            uint eq_i = atomicAdd(sh_eq_cnt, 1u);
+            if (eq_i < rem_k) take = true;
+        }
+        if (take) {
+            uint slot = atomicAdd(sh_out_cnt, 1u);
+            uint dst = out_base + 1u + slot * 4u;
+            uint t0 = p * 4u;
+            OUT.o[dst + 0u] = t0 + 0u;
+            OUT.o[dst + 1u] = t0 + 1u;
+            OUT.o[dst + 2u] = t0 + 2u;
+            OUT.o[dst + 3u] = t0 + 3u;
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint n_sel = sh_out_cnt * 4u;
+        for (uint t = n_pool * 4u; t < seq_len; ++t) {
+            OUT.o[out_base + 1u + n_sel] = t;
+            n_sel += 1u;
+        }
+        OUT.o[out_base] = n_sel;
+    }
+}

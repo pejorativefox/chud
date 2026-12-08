@@ -1,71 +1,98 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define GEMM_LDS_TILED
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-shared float x_tile[16][256];
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+// 8 rows x 32 tokens x 256 cols in EXACT 16 KB FP16 LDS
+shared f16vec2 x_tile[32][128];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint sy   = gl_LocalInvocationID.y;
     uint tid  = sy * 32u + lane;
     uint row  = gl_WorkGroupID.x * 8u + sy;
-    uint b0   = gl_WorkGroupID.z * 16u;
+    uint b0   = gl_WorkGroupID.z * 32u;
     if (b0 >= pc.batch_size) return;
-    uint m_rem = min(16u, pc.batch_size - b0);
+    uint m_rem = min(32u, pc.batch_size - b0);
     bool active_row = (row < pc.rows);
 
-    uint nb = pc.cols >> 8u;
-    uint row_off = row * nb * 210u;
+    uint nb    = pc.cols >> 8u;
+    uint cols4 = pc.cols >> 2u;
+    uint row16 = row * nb * 105u;
     uint half_i = lane >> 4u;
-    uint l_base = (lane & 15u) * 2u;
-    uint st_h   = tid >> 7u;
-    uint st_idx = (st_h << 7u) + ((tid & 127u) ^ st_h);
+    uint l2     = lane & 15u;
+    int  sc_sh  = int((l2 >> 3u) * 8u);
+    uint xi2    = half_i * 64u + l2;
 
-    float acc[16];
-    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+    uint ld_t0 = tid >> 6u;
+    uint ld_c4 = tid & 63u;
+    uint ld_c2 = ld_c4 * 2u;
+
+    float acc[32];
+    for (uint t = 0u; t < 32u; ++t) acc[t] = 0.0;
 
     for (uint b = 0u; b < nb; ++b) {
-        uint col_base = b * 256u;
-        for (uint t = 0u; t < m_rem; ++t) {
-            x_tile[t][st_idx] = X.x[(b0 + t) * pc.cols + col_base + tid];
+        uint col4 = b * 64u + ld_c4;
+        for (uint u = 0u; u < 8u; ++u) {
+            uint t = ld_t0 + u * 4u;
+            if (t < m_rem) {
+                vec4 v = X4.v[(b0 + t) * cols4 + col4];
+                x_tile[t][ld_c2     ] = f16vec2(v.xy);
+                x_tile[t][ld_c2 + 1u] = f16vec2(v.zw);
+            }
         }
         barrier();
 
         if (active_row) {
-            uint blk = row_off + b * 210u;
-            float d = rd_f16(blk + 208u);
+            uint blk16 = row16 + b * 105u;
+            float d = unpackHalf2x16(uint(W16.h[blk16 + 104u])).x;
 
-            uint ql_base = blk + half_i * 64u;
-            uint qh_base = blk + 128u + half_i * 32u;
-            uint sc_base = blk + 192u + half_i * 8u;
-            uint h128    = half_i << 7u;
+            uint sc16 = blk16 + 96u + half_i * 4u;
+            float s0 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 0u])), sc_sh, 8));
+            float s1 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 1u])), sc_sh, 8));
+            float s2 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 2u])), sc_sh, 8));
+            float s3 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 3u])), sc_sh, 8));
 
-            for (uint u = 0u; u < 2u; ++u) {
-                uint l  = l_base + u;
-                uint is = l >> 4u;
-                uint ql0 = uint(W.b[ql_base + l]);
-                uint ql1 = uint(W.b[ql_base + l + 32u]);
-                uint qh  = uint(W.b[qh_base + l]);
+            uint ql_base = blk16 + half_i * 32u + l2;
+            uint ql0 = uint(W16.h[ql_base]);
+            uint ql1 = uint(W16.h[ql_base + 16u]);
+            uint qh  = uint(W16.h[blk16 + 64u + half_i * 16u + l2]);
 
-                float w1 = (d * float(rd_i8(sc_base + is + 0u))) * float(int((ql0 & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32);
-                float w2 = (d * float(rd_i8(sc_base + is + 2u))) * float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32);
-                float w3 = (d * float(rd_i8(sc_base + is + 4u))) * float(int((ql0 >>  4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
-                float w4 = (d * float(rd_i8(sc_base + is + 6u))) * float(int((ql1 >>  4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+            vec2 w1 = s0 * vec2(
+                float(int((ql0 & 0xFu) | ((qh & 3u) << 4u)) - 32),
+                float(int(((ql0 >> 8u) & 0xFu) | (((qh >> 8u) & 3u) << 4u)) - 32));
+            vec2 w2 = s1 * vec2(
+                float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32),
+                float(int(((ql1 >> 8u) & 0xFu) | (((qh >> 10u) & 3u) << 4u)) - 32));
+            vec2 w3 = s2 * vec2(
+                float(int(((ql0 >> 4u) & 0xFu) | (((qh >> 4u) & 3u) << 4u)) - 32),
+                float(int(((ql0 >> 12u) & 0xFu) | (((qh >> 12u) & 3u) << 4u)) - 32));
+            vec2 w4 = s3 * vec2(
+                float(int(((ql1 >> 4u) & 0xFu) | (((qh >> 6u) & 3u) << 4u)) - 32),
+                float(int(((ql1 >> 12u) & 0xFu) | (((qh >> 14u) & 3u) << 4u)) - 32));
 
-                uint j0 = h128 + ((l +  0u) ^ half_i);
-                uint j1 = h128 + ((l + 32u) ^ half_i);
-                uint j2 = h128 + ((l + 64u) ^ half_i);
-                uint j3 = h128 + ((l + 96u) ^ half_i);
+            if (m_rem == 32u) {
+                for (uint t = 0u; t < 32u; ++t) {
+                    acc[t] += dot(w1, vec2(x_tile[t][xi2]))
+                            + dot(w2, vec2(x_tile[t][xi2 + 16u]))
+                            + dot(w3, vec2(x_tile[t][xi2 + 32u]))
+                            + dot(w4, vec2(x_tile[t][xi2 + 48u]));
+                }
+            } else {
                 for (uint t = 0u; t < m_rem; ++t) {
-                    acc[t] += w1 * x_tile[t][j0]
-                            + w2 * x_tile[t][j1]
-                            + w3 * x_tile[t][j2]
-                            + w4 * x_tile[t][j3];
+                    acc[t] += dot(w1, vec2(x_tile[t][xi2]))
+                            + dot(w2, vec2(x_tile[t][xi2 + 16u]))
+                            + dot(w3, vec2(x_tile[t][xi2 + 32u]))
+                            + dot(w4, vec2(x_tile[t][xi2 + 48u]));
                 }
             }
         }
         barrier();
     }
-    store_gemm16_result(row, b0, m_rem, lane, acc);
+    store_gemm32_result(row, b0, m_rem, lane, acc);
 }

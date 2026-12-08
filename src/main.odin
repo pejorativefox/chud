@@ -479,6 +479,10 @@ run_model_qwen4 :: proc(
 		return false
 	}
 	pre_ms := time.duration_milliseconds(time.since(t_pre))
+	if args.bench {
+		fmt.println("[prof] --- prefill ---")
+		model.qwen4_prof_print(&m)
+	}
 	model.qwen4_prof_reset(&m)
 
 	if args.parity_check {

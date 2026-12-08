@@ -1,17 +1,19 @@
 #version 460
-// Scatter-adds packed expert outputs Y_exp[count, dim] into Y[B, dim] weighted by WTS[count].
-// Loops over `count` per (dim, tok) OR runs 1 WG per (dim) for each token — zero atomics!
-// Here: Y_dst[b, i] += sum_{k where TOK[k] == b} WTS[k] * Y_exp[k, i]
+// Scatter-adds packed expert outputs Y_exp[count, dim] into Y[B, dim] weighted by TOK_MAP,
+// optionally fused with shared-expert sigmoid gating (eliminates separate moe_scale_shexp dispatch + barrier!).
 // Dispatch gx = (dim + 255) / 256, gy = batch_size (B) — 100% race-free, zero atomics!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) buffer DstY              { float y[]; } DST;
 layout(set = 0, binding = 1) readonly buffer ExpY     { float e[]; } EXP;
-layout(set = 0, binding = 2) readonly buffer OffCnt   { uint oc[]; } TOK_MAP; // [B * 16]: packed up to 8 (slot_k, wt_bits) pairs per token!
+layout(set = 0, binding = 2) readonly buffer OffCnt   { uint oc[]; } TOK_MAP; // [B * 16]: up to 8 (slot_k, wt_bits) pairs/tok
+layout(set = 0, binding = 3) readonly buffer ShexpG   { float g[]; } SHG;     // [B] raw shexp gate logits (when scale_mode==1)
 
 layout(push_constant) uniform ScatterPush {
-    uint dim;
-    uint max_k; // 8 (stride = max_k * 2 uints per token)
+    uint  dim;
+    uint  max_k;       // 8 (stride = max_k * 2 uints per token)
+    uint  scale_mode;  // 0 = DST as-is, 1 = DST *= sigmoid(SHG[b]), 2 = DST *= const_scale, 3 = start from 0.0
+    float const_scale;
 } pc;
 
 void main() {
@@ -19,8 +21,19 @@ void main() {
     uint b = gl_WorkGroupID.y;
     if (i >= pc.dim) return;
 
+    float acc;
+    if (pc.scale_mode == 3u) {
+        acc = 0.0;
+    } else {
+        acc = DST.y[b * pc.dim + i];
+        if (pc.scale_mode == 1u) {
+            acc *= 1.0 / (1.0 + exp(-SHG.g[b]));
+        } else if (pc.scale_mode == 2u) {
+            acc *= pc.const_scale;
+        }
+    }
+
     uint base = b * (pc.max_k * 2u);
-    float acc = DST.y[b * pc.dim + i];
     for (uint slot = 0u; slot < pc.max_k; ++slot) {
         uint k = TOK_MAP.oc[base + slot * 2u + 0u];
         if (k == 0xFFFFFFFFu) break;

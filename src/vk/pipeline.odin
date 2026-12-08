@@ -228,6 +228,20 @@ begin_compute :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
 	return ctx.compute_cmd, true
 }
 
+begin_compute_moe :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
+	if !vk_check(vk.ResetCommandBuffer(ctx.compute_cmd_moe, {}), "ResetCommandBuffer(compute_moe)") {
+		return nil, false
+	}
+	begin := vk.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+		flags = {.ONE_TIME_SUBMIT},
+	}
+	if !vk_check(vk.BeginCommandBuffer(ctx.compute_cmd_moe, &begin), "BeginCommandBuffer(compute_moe)") {
+		return nil, false
+	}
+	return ctx.compute_cmd_moe, true
+}
+
 begin_compute2 :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
 	if !vk_check(vk.ResetCommandBuffer(ctx.compute_cmd2, {}), "ResetCommandBuffer(compute2)") {
 		return nil, false
@@ -246,8 +260,10 @@ begin_compute2 :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
 submit_cmd_with_fence :: proc(ctx: ^Context, cmd: vk.CommandBuffer, fence: vk.Fence, wait_timeline_val: u64 = 0) -> bool {
 	f := fence
 	c := cmd
-	if !vk_check(vk.ResetFences(ctx.device, 1, &f), "ResetFences(compute)") {
-		return false
+	if f != 0 {
+		if !vk_check(vk.ResetFences(ctx.device, 1, &f), "ResetFences(compute)") {
+			return false
+		}
 	}
 	if wait_timeline_val > 0 && !is_timeline_complete(ctx, wait_timeline_val) {
 		wait_val := wait_timeline_val
@@ -280,17 +296,27 @@ submit_compute_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool 
 	return submit_cmd_with_fence(ctx, ctx.compute_cmd, ctx.compute_fence, wait_timeline_val)
 }
 
-submit_compute2_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool {
-	return submit_cmd_with_fence(ctx, ctx.compute_cmd2, ctx.compute_fence2, wait_timeline_val)
+submit_compute_moe_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0, use_fence := true) -> bool {
+	f: vk.Fence = ctx.compute_fence_moe if use_fence else 0
+	return submit_cmd_with_fence(ctx, ctx.compute_cmd_moe, f, wait_timeline_val)
+}
+
+submit_compute2_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0, use_fence := true) -> bool {
+	f: vk.Fence = ctx.compute_fence2 if use_fence else 0
+	return submit_cmd_with_fence(ctx, ctx.compute_cmd2, f, wait_timeline_val)
 }
 
 wait_compute :: proc(ctx: ^Context) -> bool {
 	return vk_check(vk.WaitForFences(ctx.device, 1, &ctx.compute_fence, true, max(u64)), "WaitForFences(compute)")
 }
 
-wait_compute_both :: proc(ctx: ^Context) -> bool {
-	fences := [2]vk.Fence{ctx.compute_fence, ctx.compute_fence2}
-	return vk_check(vk.WaitForFences(ctx.device, 2, &fences[0], true, max(u64)), "WaitForFences(compute+2)")
+wait_compute_moe :: proc(ctx: ^Context) -> bool {
+	return vk_check(vk.WaitForFences(ctx.device, 1, &ctx.compute_fence_moe, true, max(u64)), "WaitForFences(compute_moe)")
+}
+
+wait_compute_moe_both :: proc(ctx: ^Context) -> bool {
+	fences := [2]vk.Fence{ctx.compute_fence_moe, ctx.compute_fence2}
+	return vk_check(vk.WaitForFences(ctx.device, 2, &fences[0], true, max(u64)), "WaitForFences(compute_moe+2)")
 }
 
 submit_and_wait_compute :: proc(ctx: ^Context, wait_timeline_val: u64 = 0) -> bool {

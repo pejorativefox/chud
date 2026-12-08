@@ -1,13 +1,13 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #define WEIGHT_BUF_CUSTOM
 #define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
+#if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
 layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
 layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
-
-#if (GEMV_NB == 4) && !defined(MOE_GU) && !defined(MOE_DN)
 // Cooperative 4 KB LDS cache for X[4, 256] shared across all 4 rows of the workgroup.
 // Eliminates RDNA 1 16 KB L0 cache thrashing at B=4 and keeps all 32 lanes active even when nb==1 (hc_up).
 shared vec2 sx2[4][128];
@@ -36,13 +36,14 @@ void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc
         barrier();
 
         uint blk16 = row16 + b * 105u;
-        float d = unpackHalf2x16(uint(W16.h[blk16 + 104u])).x;
-
-        uint sc16 = blk16 + 96u + half_i * 4u;
-        float s0 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 0u])), sc_sh, 8));
-        float s1 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 1u])), sc_sh, 8));
-        float s2 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 2u])), sc_sh, 8));
-        float s3 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 3u])), sc_sh, 8));
+        // Lanes 0..8 load the entire 18-byte (scales[16] + d) tail once and share via subgroupShuffle!
+        uint tail16 = (lane < 9u) ? uint(W16.h[blk16 + 96u + lane]) : 0u;
+        float d = unpackHalf2x16(subgroupShuffle(tail16, 8u)).x;
+        uint sc_base = half_i * 4u;
+        float s0 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 0u)), sc_sh, 8));
+        float s1 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 1u)), sc_sh, 8));
+        float s2 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 2u)), sc_sh, 8));
+        float s3 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 3u)), sc_sh, 8));
 
         uint ql_base = blk16 + half_i * 32u + l2;
         uint ql0 = uint(W16.h[ql_base]);
@@ -72,64 +73,62 @@ void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc
     }
 }
 #else
-// B=1 (or MoE): 16 lanes per 256-elem block (2 blocks/iter) with vec4 X loads.
+layout(set = 0, binding = 1) readonly buffer InputVec2 { vec2 v[]; } X2;
+#if defined(MOE_GU) || defined(MOE_DN)
+void row_dot(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    W16Ptr W16 = W16Ptr(w_addr);
+    uint nb = pc.cols >> 8u;
+    uint row16 = row * nb * 105u;
+#else
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
 void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
-    uint nb = pc.cols >> 8u; // / 256
+    uint nb = pc.cols >> 8u;
     uint row16 = (w_base >> 1u) + row * nb * 105u;
+#endif
+    // All 32 lanes collaborate on ONE 256-elem Q6_K block at a time:
+    //   - 100% coalesced 64-byte transactions for ql0, ql1, qh
+    //   - Lanes 0..8 load the entire 18-byte (scales[16] + d) tail once and broadcast via subgroupShuffle
+    //   - All 32 lanes stay active even when nb == 1 (hc_up)!
+    uint half_i = lane >> 4u; // 0 or 1
+    uint l2     = lane & 15u; // 0..15 (covers l = 2*l2, 2*l2+1)
+    int  sc_sh  = int((l2 >> 3u) * 8u); // 0 or 8
+    uint sc_base = half_i * 4u;
+    uint xi2_rel = half_i * 64u + l2;
 
-    uint blk_off = lane >> 4u;        // 0 or 1
-    uint in_blk  = lane & 15u;        // 0..15
-    uint half_i  = in_blk >> 3u;      // 0 or 1
-    uint l4      = in_blk & 7u;       // 0..7 (4 elems per lane per quarter)
-    int  sc_sh   = int((l4 >> 2u) * 8u); // 0 or 8
-
-    for (uint b = blk_off; b < nb; b += 2u) {
+    for (uint b = 0u; b < nb; ++b) {
         uint blk16 = row16 + b * 105u;
-        float d = unpackHalf2x16(uint(W16.h[blk16 + 104u])).x;
+        uint tail16 = (lane < 9u) ? uint(W16.h[blk16 + 96u + lane]) : 0u;
+        float d = unpackHalf2x16(subgroupShuffle(tail16, 8u)).x;
+        float s0 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 0u)), sc_sh, 8));
+        float s1 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 1u)), sc_sh, 8));
+        float s2 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 2u)), sc_sh, 8));
+        float s3 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 3u)), sc_sh, 8));
 
-        uint sc16 = blk16 + 96u + half_i * 4u;
-        float s0 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 0u])), sc_sh, 8));
-        float s1 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 1u])), sc_sh, 8));
-        float s2 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 2u])), sc_sh, 8));
-        float s3 = d * float(bitfieldExtract(int(uint(W16.h[sc16 + 3u])), sc_sh, 8));
+        uint ql_base = blk16 + half_i * 32u + l2;
+        uint ql0 = uint(W16.h[ql_base]);
+        uint ql1 = uint(W16.h[ql_base + 16u]);
+        uint qh  = uint(W16.h[blk16 + 64u + half_i * 16u + l2]);
 
-        uint ql_base = blk16 + half_i * 32u + l4 * 2u;
-        uint qh_base = blk16 + 64u + half_i * 16u + l4 * 2u;
-        uint ql0_a = uint(W16.h[ql_base]);
-        uint ql0_b = uint(W16.h[ql_base + 1u]);
-        uint ql1_a = uint(W16.h[ql_base + 16u]);
-        uint ql1_b = uint(W16.h[ql_base + 17u]);
-        uint qh_a  = uint(W16.h[qh_base]);
-        uint qh_b  = uint(W16.h[qh_base + 1u]);
+        vec2 w1 = s0 * vec2(
+            float(int((ql0 & 0xFu) | ((qh & 3u) << 4u)) - 32),
+            float(int(((ql0 >> 8u) & 0xFu) | (((qh >> 8u) & 3u) << 4u)) - 32));
+        vec2 w2 = s1 * vec2(
+            float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32),
+            float(int(((ql1 >> 8u) & 0xFu) | (((qh >> 10u) & 3u) << 4u)) - 32));
+        vec2 w3 = s2 * vec2(
+            float(int(((ql0 >> 4u) & 0xFu) | (((qh >> 4u) & 3u) << 4u)) - 32),
+            float(int(((ql0 >> 12u) & 0xFu) | (((qh >> 12u) & 3u) << 4u)) - 32));
+        vec2 w4 = s3 * vec2(
+            float(int(((ql1 >> 4u) & 0xFu) | (((qh >> 6u) & 3u) << 4u)) - 32),
+            float(int(((ql1 >> 12u) & 0xFu) | (((qh >> 14u) & 3u) << 4u)) - 32));
 
-        vec4 w1 = s0 * vec4(
-            float(int((ql0_a & 0xFu) | ((qh_a & 3u) << 4u)) - 32),
-            float(int(((ql0_a >> 8u) & 0xFu) | (((qh_a >> 8u) & 3u) << 4u)) - 32),
-            float(int((ql0_b & 0xFu) | ((qh_b & 3u) << 4u)) - 32),
-            float(int(((ql0_b >> 8u) & 0xFu) | (((qh_b >> 8u) & 3u) << 4u)) - 32));
-        vec4 w2 = s1 * vec4(
-            float(int((ql1_a & 0xFu) | (((qh_a >> 2u) & 3u) << 4u)) - 32),
-            float(int(((ql1_a >> 8u) & 0xFu) | (((qh_a >> 10u) & 3u) << 4u)) - 32),
-            float(int((ql1_b & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32),
-            float(int(((ql1_b >> 8u) & 0xFu) | (((qh_b >> 10u) & 3u) << 4u)) - 32));
-        vec4 w3 = s2 * vec4(
-            float(int(((ql0_a >> 4u) & 0xFu) | (((qh_a >> 4u) & 3u) << 4u)) - 32),
-            float(int(((ql0_a >> 12u) & 0xFu) | (((qh_a >> 12u) & 3u) << 4u)) - 32),
-            float(int(((ql0_b >> 4u) & 0xFu) | (((qh_b >> 4u) & 3u) << 4u)) - 32),
-            float(int(((ql0_b >> 12u) & 0xFu) | (((qh_b >> 12u) & 3u) << 4u)) - 32));
-        vec4 w4 = s3 * vec4(
-            float(int(((ql1_a >> 4u) & 0xFu) | (((qh_a >> 6u) & 3u) << 4u)) - 32),
-            float(int(((ql1_a >> 12u) & 0xFu) | (((qh_a >> 14u) & 3u) << 4u)) - 32),
-            float(int(((ql1_b >> 4u) & 0xFu) | (((qh_b >> 6u) & 3u) << 4u)) - 32),
-            float(int(((ql1_b >> 12u) & 0xFu) | (((qh_b >> 14u) & 3u) << 4u)) - 32));
-
-        uint xi4 = b * 64u + half_i * 32u + l4;
+        uint xi2 = b * 128u + xi2_rel;
         for (uint t = 0u; t < uint(GEMV_NB); ++t) {
-            uint xb4 = (xo[t] >> 2u) + xi4;
-            acc[t] += dot(w1, X4.v[xb4])
-                    + dot(w2, X4.v[xb4 + 8u])
-                    + dot(w3, X4.v[xb4 + 16u])
-                    + dot(w4, X4.v[xb4 + 24u]);
+            uint xb2 = (xo[t] >> 1u) + xi2;
+            acc[t] += dot(w1, X2.v[xb2])
+                    + dot(w2, X2.v[xb2 + 16u])
+                    + dot(w3, X2.v[xb2 + 32u])
+                    + dot(w4, X2.v[xb2 + 48u]);
         }
     }
 }

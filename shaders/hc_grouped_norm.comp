@@ -2,45 +2,67 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // Grouped RMSNorm over `hc` streams of `stream_dim` floats for `batch_size` tokens.
+// Register-caches 2x vec4 (8 floats/thread) on the stream_dim==2048 fast path -> 2x fewer VRAM reads!
 // Dispatch gx = hc (4), gy = batch_size (B), local_size_x = 256.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer InBuf  { float x[]; } X;
-layout(set = 0, binding = 1) readonly buffer WtBuf  { float w[]; } W;
-layout(set = 0, binding = 2) writeonly buffer OutBuf { float y[]; } Y;
+layout(set = 0, binding = 0) readonly buffer InBuf4  { vec4 v[]; } X4;
+layout(set = 0, binding = 1) readonly buffer WtBuf4  { vec4 v[]; } W4;
+layout(set = 0, binding = 2) writeonly buffer OutBuf4 { vec4 v[]; } Y4;
 
 layout(push_constant) uniform GroupedNormPush {
-    uint stream_dim; // 2048
+    uint stream_dim; // 2048 (multiple of 4)
     uint hc;         // 4
     float eps;       // 1e-6
 } pc;
 
-shared float sg_sums[8];
+shared float sg_sums[16];
 shared float sh_inv_rms;
 
 void main() {
-    uint c     = gl_WorkGroupID.x;
-    uint b     = gl_WorkGroupID.y;
-    uint tid   = gl_LocalInvocationID.x;
-    uint wbase = c * pc.stream_dim;
-    uint base  = (b * pc.hc + c) * pc.stream_dim;
+    uint c      = gl_WorkGroupID.x;
+    uint b      = gl_WorkGroupID.y;
+    uint tid    = gl_LocalInvocationID.x;
+    uint dim4   = pc.stream_dim >> 2u;
+    uint wbase4 = c * dim4;
+    uint base4  = (b * pc.hc + c) * dim4;
 
-    float sq = 0.0;
-    for (uint i = tid; i < pc.stream_dim; i += 256u) {
-        float v = X.x[base + i];
-        sq += v * v;
-    }
-    float s = subgroupAdd(sq);
-    if (gl_SubgroupInvocationID == 0u) sg_sums[gl_SubgroupID] = s;
-    barrier();
+    if (pc.stream_dim == 2048u) {
+        // Fast path: cache all 8 floats (2x vec4) in VGPRs -> read X only ONCE!
+        vec4 x0 = X4.v[base4 + tid];
+        vec4 x1 = X4.v[base4 + tid + 256u];
+        float sq = dot(x0, x0) + dot(x1, x1);
 
-    float tot = (tid < 8u) ? sg_sums[tid] : 0.0;
-    tot = subgroupAdd(tot);
-    if (tid == 0u) sh_inv_rms = inversesqrt(tot / float(pc.stream_dim) + pc.eps);
-    barrier();
+        float s = subgroupAdd(sq);
+        if (gl_SubgroupInvocationID == 0u) sg_sums[gl_SubgroupID] = s;
+        barrier();
 
-    float inv_rms = sh_inv_rms;
-    for (uint i = tid; i < pc.stream_dim; i += 256u) {
-        Y.y[base + i] = X.x[base + i] * inv_rms * W.w[wbase + i];
+        float tot = (tid < gl_NumSubgroups) ? sg_sums[tid] : 0.0;
+        tot = subgroupAdd(tot);
+        if (tid == 0u) sh_inv_rms = inversesqrt(tot / 2048.0 + pc.eps);
+        barrier();
+
+        float inv_rms = sh_inv_rms;
+        Y4.v[base4 + tid]        = (x0 * inv_rms) * W4.v[wbase4 + tid];
+        Y4.v[base4 + tid + 256u] = (x1 * inv_rms) * W4.v[wbase4 + tid + 256u];
+    } else {
+        float sq = 0.0;
+        for (uint i4 = tid; i4 < dim4; i4 += 256u) {
+            vec4 v = X4.v[base4 + i4];
+            sq += dot(v, v);
+        }
+        float s = subgroupAdd(sq);
+        if (gl_SubgroupInvocationID == 0u) sg_sums[gl_SubgroupID] = s;
+        barrier();
+
+        float tot = (tid < gl_NumSubgroups) ? sg_sums[tid] : 0.0;
+        tot = subgroupAdd(tot);
+        if (tid == 0u) sh_inv_rms = inversesqrt(tot / float(pc.stream_dim) + pc.eps);
+        barrier();
+
+        float inv_rms = sh_inv_rms;
+        for (uint i4 = tid; i4 < dim4; i4 += 256u) {
+            Y4.v[base4 + i4] = (X4.v[base4 + i4] * inv_rms) * W4.v[wbase4 + i4];
+        }
     }
 }

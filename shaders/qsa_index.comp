@@ -1,52 +1,67 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : enable
-#extension GL_EXT_shader_8bit_storage : enable
-#extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
 
-// Lightning Indexer pool scorer: scores each completed 4-token pool p in [0..n_pool) for each token b in [0..batch_size):
+// Lightning Indexer pool scorer (vectorized u32/vec4 loads + 4-token tile per WG -> 4x fewer POOL_K reads!):
 //   score[b, p] = (1/sqrt(128)) * sum_{h=0..3} max(0.0, dot(q_idx[b, h], pool_k[p]))
-// Dispatch gx = (n_pool + 3) / 4, gy = batch_size (1..256), local_size_x = 32, local_size_y = 4 (1 Wave32 per pool).
+// Dispatch gx = (n_pool + 3) / 4, gy = (batch_size + 3) / 4, local_size_x = 32, local_size_y = 4.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer QIdxBuf   { float q[]; } Q_IDX;    // [B * 4 * 128]
-layout(set = 0, binding = 1) readonly buffer PoolKBuf  { uint8_t b[]; } POOL_K; // F16 [n_pool * 128]
-layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float s[]; } SCORES;   // [B * n_pool]
+layout(set = 0, binding = 0) readonly buffer QIdxBuf4  { vec4 q[]; } Q4;      // [B * 4 * (idx_dim/4)]
+layout(set = 0, binding = 1) readonly buffer PoolK32   { uint u[]; } POOL_K;  // F16 [n_pool * (idx_dim/2)]
+layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float s[]; } SCORES; // [B * n_pool]
 
 layout(push_constant) uniform QsaIndexPush {
     uint n_pool;
-    uint idx_dim; // 128
-    float scale;  // 1 / sqrt(128)
+    uint idx_dim;    // 128
+    uint batch_size; // 1..256
+    float scale;     // 1 / sqrt(128)
 } pc;
-
-float rd_f16(uint off) {
-    uint bits = uint(POOL_K.b[off]) | (uint(POOL_K.b[off + 1u]) << 8u);
-    return unpackHalf2x16(bits).x;
-}
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint p    = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    uint b    = gl_WorkGroupID.y;
-    if (p >= pc.n_pool) return;
+    uint b0   = gl_WorkGroupID.y * 4u;
+    if (p >= pc.n_pool || b0 >= pc.batch_size) return;
+    uint nb = min(4u, pc.batch_size - b0);
 
-    float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-    uint p_base = p * pc.idx_dim;
-    uint q_base = b * 4u * pc.idx_dim;
-    for (uint i = lane; i < pc.idx_dim; i += 32u) {
-        float kv = rd_f16((p_base + i) * 2u);
-        d0 += Q_IDX.q[q_base + 0u * pc.idx_dim + i] * kv;
-        d1 += Q_IDX.q[q_base + 1u * pc.idx_dim + i] * kv;
-        d2 += Q_IDX.q[q_base + 2u * pc.idx_dim + i] * kv;
-        d3 += Q_IDX.q[q_base + 3u * pc.idx_dim + i] * kv;
-    }
-    d0 = subgroupAdd(d0);
-    d1 = subgroupAdd(d1);
-    d2 = subgroupAdd(d2);
-    d3 = subgroupAdd(d3);
+    uint dim4 = pc.idx_dim >> 2u; // 32 for idx_dim == 128
+    uint dim2 = pc.idx_dim >> 1u; // 64
+    uint p_base2 = p * dim2;
 
-    if (lane == 0u) {
-        float score = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * pc.scale;
-        SCORES.s[b * pc.n_pool + p] = score;
+    if (pc.idx_dim == 128u) {
+        // Fast path: entire 128-dim pool key loaded ONCE into VGPRs and reused across up to 4 tokens!
+        uint u0 = POOL_K.u[p_base2 + lane * 2u + 0u];
+        uint u1 = POOL_K.u[p_base2 + lane * 2u + 1u];
+        vec4 kv = vec4(unpackHalf2x16(u0), unpackHalf2x16(u1));
+
+        for (uint tb = 0u; tb < nb; ++tb) {
+            uint b = b0 + tb;
+            uint qb4 = b * 4u * 32u + lane;
+            float d0 = subgroupAdd(dot(Q4.q[qb4 +  0u], kv));
+            float d1 = subgroupAdd(dot(Q4.q[qb4 + 32u], kv));
+            float d2 = subgroupAdd(dot(Q4.q[qb4 + 64u], kv));
+            float d3 = subgroupAdd(dot(Q4.q[qb4 + 96u], kv));
+            if (lane == 0u) {
+                SCORES.s[b * pc.n_pool + p] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * pc.scale;
+            }
+        }
+    } else {
+        for (uint tb = 0u; tb < nb; ++tb) {
+            uint b = b0 + tb;
+            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+            uint qb4 = b * 4u * dim4;
+            for (uint i4 = lane; i4 < dim4; i4 += 32u) {
+                vec4 kv = vec4(unpackHalf2x16(POOL_K.u[p_base2 + i4 * 2u]), unpackHalf2x16(POOL_K.u[p_base2 + i4 * 2u + 1u]));
+                d0 += dot(Q4.q[qb4 + 0u * dim4 + i4], kv);
+                d1 += dot(Q4.q[qb4 + 1u * dim4 + i4], kv);
+                d2 += dot(Q4.q[qb4 + 2u * dim4 + i4], kv);
+                d3 += dot(Q4.q[qb4 + 3u * dim4 + i4], kv);
+            }
+            d0 = subgroupAdd(d0); d1 = subgroupAdd(d1); d2 = subgroupAdd(d2); d3 = subgroupAdd(d3);
+            if (lane == 0u) {
+                SCORES.s[b * pc.n_pool + p] = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * pc.scale;
+            }
+        }
     }
 }

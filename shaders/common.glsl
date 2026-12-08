@@ -3,6 +3,13 @@
 #extension GL_EXT_shader_8bit_storage : enable
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
+#if defined(MOE_GU) || defined(MOE_DN)
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer W16Ptr { uint16_t h[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W32Ptr { uint u[]; };
+#endif
 
 // Fixed uint offsets inside the shared GPU IQ LUT buffer
 const uint OFF_IQ4NL  = 0u;    // 16 int32 entries
@@ -18,7 +25,7 @@ layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 #endif
 
-#ifndef WEIGHT_BUF_CUSTOM
+#if !defined(WEIGHT_BUF_CUSTOM) && !defined(MOE_GU) && !defined(MOE_DN)
 layout(set = 0, binding = 0) readonly buffer WeightBytes { uint8_t b[]; } W;
 #endif
 #ifndef INPUT_BUF_CUSTOM
@@ -26,11 +33,7 @@ layout(set = 0, binding = 1) readonly buffer InputVec    { float x[]; } X;
 #endif
 layout(set = 0, binding = 2) buffer OutputVec            { float y[]; } Y;
 #ifdef USE_IQ_LUTS
-#if defined(MOE_GU) || defined(MOE_DN)
-layout(set = 0, binding = 4) readonly buffer IqLutBuf    { uint d[]; } LUT; // binding 3 = MoE group table
-#else
 layout(set = 0, binding = 3) readonly buffer IqLutBuf    { uint d[]; } LUT;
-#endif
 #endif
 
 layout(push_constant) uniform GemvPush {
@@ -126,6 +129,21 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
 
 #ifdef GEMM_LDS_TILED
 void store_gemm16_result(uint row, uint b0, uint m_rem, uint lane, float acc[16]) {
+    if (row >= pc.rows) return;
+    for (uint t = 0u; t < m_rem; ++t) {
+        float sum = subgroupAdd(acc[t]) * pc.scale;
+        if (lane == 0u) {
+            uint out_idx = (b0 + t) * pc.rows + row;
+            if (pc.add_to_y != 0u) {
+                Y.y[out_idx] += sum;
+            } else {
+                Y.y[out_idx] = sum;
+            }
+        }
+    }
+}
+
+void store_gemm32_result(uint row, uint b0, uint m_rem, uint lane, float acc[32]) {
     if (row >= pc.rows) return;
     for (uint t = 0u; t < m_rem; ++t) {
         float sum = subgroupAdd(acc[t]) * pc.scale;

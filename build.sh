@@ -29,8 +29,14 @@ for src in shaders/*.comp; do
     #   moe_gu1_/moe_dn1_ are the 1-token-per-group variants (groups hit by a single token)
     if [[ "$base" == gemv_* ]]; then
         fmt="${base#gemv_}"
-        for variant in "gemv4:-DGEMV_NB=4" "moe_gu:-DGEMV_NB=4 -DMOE_GU" "moe_dn:-DGEMV_NB=4 -DMOE_DN" \
-                       "moe_gu1:-DGEMV_NB=1 -DMOE_GU" "moe_dn1:-DGEMV_NB=1 -DMOE_DN"; do
+        variants=("gemv4:-DGEMV_NB=4")
+        case "$fmt" in
+            q8_0|q4_k|q5_k|q6_k|iq4_xs|iq3_xxs|iq3_s|iq2_xs|iq2_s)
+                variants+=("moe_gu:-DGEMV_NB=4 -DMOE_GU" "moe_dn:-DGEMV_NB=4 -DMOE_DN" \
+                           "moe_gu1:-DGEMV_NB=1 -DMOE_GU" "moe_dn1:-DGEMV_NB=1 -DMOE_DN")
+                ;;
+        esac
+        for variant in "${variants[@]}"; do
             vname="${variant%%:*}"
             vdefs="${variant#*:}"
             outv="shaders/spv/${vname}_${fmt}.spv"

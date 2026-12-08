@@ -1,0 +1,147 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// Multi-Query (4 query tokens x 8 GQA heads = 32 Q heads/WG) Dense Prefill FlashAttention (head_dim = 256).
+// Shares each 4-token K/V LDS load across 4 query tokens -> 4x fewer KV reads & Q4_0 dequants during prefill!
+// Dispatch: gx = n_kv_heads (2), gy = (batch_size + 3) / 4, gz = 1.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf     { float d[]; } Q;
+layout(set = 0, binding = 1) readonly buffer GateBuf  { float d[]; } GATE;
+layout(set = 0, binding = 2) readonly buffer KCache16 { uint16_t h[]; } K16;
+layout(set = 0, binding = 3) readonly buffer VCache16 { uint16_t h[]; } V16;
+layout(set = 0, binding = 4) writeonly buffer OutBuf  { float d[]; } OUT;
+
+layout(push_constant) uniform QsaPrefillPush {
+    uint n_heads;
+    uint n_kv_heads;
+    uint start_pos;
+    uint batch_size;
+    uint use_f16;
+    float scale;
+} pc;
+
+shared float k_sh[4][256];
+shared float v_sh[4][256];
+
+float read_kv_f16(bool is_v, uint tok, uint kv_h, uint d) {
+    uint off16 = (tok * pc.n_kv_heads + kv_h) * 256u + d;
+    uint bits = is_v ? uint(V16.h[off16]) : uint(K16.h[off16]);
+    return unpackHalf2x16(bits).x;
+}
+
+float read_kv_q4_0(bool is_v, uint tok, uint kv_h, uint blk_in_head, uint in_blk) {
+    uint j = in_blk & 15u;
+    bool hi = (in_blk >= 16u);
+    uint blk16 = ((tok * pc.n_kv_heads + kv_h) * 8u + blk_in_head) * 9u;
+    uint dbits = is_v ? uint(V16.h[blk16]) : uint(K16.h[blk16]);
+    float scale_d = subgroupBroadcastFirst(unpackHalf2x16(dbits).x);
+    uint q16 = is_v ? uint(V16.h[blk16 + 1u + (j >> 1u)]) : uint(K16.h[blk16 + 1u + (j >> 1u)]);
+    uint qbyte = (q16 >> ((j & 1u) * 8u)) & 0xFFu;
+    float q = float(hi ? (qbyte >> 4u) : (qbyte & 0xFu)) - 8.0;
+    return scale_d * q;
+}
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint b0   = gl_WorkGroupID.y * 4u;
+    uint lane = gl_LocalInvocationID.x;
+    uint sy   = gl_LocalInvocationID.y;
+    uint tid  = sy * 32u + lane;
+
+    if (kv_h >= pc.n_kv_heads || b0 >= pc.batch_size) return;
+    uint nb = min(4u, pc.batch_size - b0);
+
+    uint gqa_ratio = pc.n_heads / pc.n_kv_heads;
+    bool active_q  = (sy < gqa_ratio);
+    uint qh        = kv_h * gqa_ratio + sy;
+
+    float q_r[4][8];
+    float acc[4][8];
+    float m_max[4];
+    float l_sum[4];
+    for (uint qb = 0u; qb < 4u; ++qb) {
+        m_max[qb] = -1e30;
+        l_sum[qb] = 0.0;
+        uint q_base = ((b0 + min(qb, nb - 1u)) * pc.n_heads + qh) * 256u;
+        for (uint k = 0u; k < 8u; ++k) {
+            q_r[qb][k] = active_q ? Q.d[q_base + k * 32u + lane] : 0.0;
+            acc[qb][k] = 0.0;
+        }
+    }
+
+    uint t_end = pc.start_pos + b0 + nb;
+
+    for (uint t0 = 0u; t0 < t_end; t0 += 4u) {
+        uint t_cnt = min(4u, t_end - t0);
+        for (uint u = 0u; u < t_cnt; ++u) {
+            uint tok = t0 + u;
+            if (pc.use_f16 != 0u) {
+                k_sh[u][tid] = read_kv_f16(false, tok, kv_h, tid);
+                v_sh[u][tid] = read_kv_f16(true,  tok, kv_h, tid);
+            } else {
+                k_sh[u][tid] = read_kv_q4_0(false, tok, kv_h, sy, lane);
+                v_sh[u][tid] = read_kv_q4_0(true,  tok, kv_h, sy, lane);
+            }
+        }
+        barrier();
+
+        if (active_q) {
+            for (uint qb = 0u; qb < nb; ++qb) {
+                uint lim = pc.start_pos + b0 + qb + 1u;
+                if (t0 >= lim) continue;
+                uint v_cnt = min(t_cnt, lim - t0);
+
+                float sc[4];
+                float m_blk = m_max[qb];
+                for (uint u = 0u; u < v_cnt; ++u) {
+                    float dot_p = q_r[qb][0] * k_sh[u][0u * 32u + lane]
+                                + q_r[qb][1] * k_sh[u][1u * 32u + lane]
+                                + q_r[qb][2] * k_sh[u][2u * 32u + lane]
+                                + q_r[qb][3] * k_sh[u][3u * 32u + lane]
+                                + q_r[qb][4] * k_sh[u][4u * 32u + lane]
+                                + q_r[qb][5] * k_sh[u][5u * 32u + lane]
+                                + q_r[qb][6] * k_sh[u][6u * 32u + lane]
+                                + q_r[qb][7] * k_sh[u][7u * 32u + lane];
+                    sc[u] = subgroupAdd(dot_p) * pc.scale;
+                    m_blk = max(m_blk, sc[u]);
+                }
+
+                float alpha = exp(m_max[qb] - m_blk);
+                l_sum[qb] *= alpha;
+                m_max[qb] = m_blk;
+                for (uint k = 0u; k < 8u; ++k) acc[qb][k] *= alpha;
+
+                for (uint u = 0u; u < v_cnt; ++u) {
+                    float p = exp(sc[u] - m_blk);
+                    l_sum[qb] += p;
+                    acc[qb][0] += p * v_sh[u][0u * 32u + lane];
+                    acc[qb][1] += p * v_sh[u][1u * 32u + lane];
+                    acc[qb][2] += p * v_sh[u][2u * 32u + lane];
+                    acc[qb][3] += p * v_sh[u][3u * 32u + lane];
+                    acc[qb][4] += p * v_sh[u][4u * 32u + lane];
+                    acc[qb][5] += p * v_sh[u][5u * 32u + lane];
+                    acc[qb][6] += p * v_sh[u][6u * 32u + lane];
+                    acc[qb][7] += p * v_sh[u][7u * 32u + lane];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (!active_q) return;
+
+    for (uint qb = 0u; qb < nb; ++qb) {
+        float inv_l = 1.0 / max(l_sum[qb], 1e-12);
+        uint out_base = ((b0 + qb) * pc.n_heads + qh) * 256u;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint idx = out_base + k * 32u + lane;
+            float g = GATE.d[idx];
+            float sig_g = 1.0 / (1.0 + exp(-g));
+            OUT.d[idx] = (acc[qb][k] * inv_l) * sig_g;
+        }
+    }
+}

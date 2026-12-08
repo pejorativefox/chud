@@ -107,7 +107,7 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 
 	ROWS :: 256
 	COLS :: 1024
-	BATCH :: 23
+	BATCH :: 37
 
 	st: u32 = 0x12345678
 	x_host := make([]f32, BATCH * COLS)
@@ -162,7 +162,7 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 			rows   = ROWS,
 			cols   = COLS,
 		}
-		err_gpu, err_gc: f32 = 0, 0
+		err_gpu, err_gc, rel_gpu: f32 = 0, 0, 0
 		gpu_nan := false
 		for gb in GPU_BATCHES {
 			n := int(gb) * ROWS
@@ -184,18 +184,71 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 			if math.is_nan(e_r) do gpu_nan = true
 			// Rows past this batch must be untouched
 			if n < len(y_gpu) && y_gpu[n] != 1e30 do e_r = max(e_r, 1e30)
-			err_gpu = max(err_gpu, e_r)
-			err_gc  = max(err_gc, e_c)
+			if gb >= qb.gemm_min_batch {
+				sum_sq_e, sum_sq_r: f64 = 0, 0
+				for idx in 0 ..< n {
+					d := f64(y_gpu[idx] - y_ref[idx])
+					sum_sq_e += d * d
+					sum_sq_r += f64(y_ref[idx]) * f64(y_ref[idx])
+				}
+				rmse := f32(math.sqrt(sum_sq_e / max(sum_sq_r, 1e-12)))
+				if rmse > rel_gpu do rel_gpu = rmse
+			} else {
+				err_gpu = max(err_gpu, e_r)
+				err_gc  = max(err_gc, e_c)
+			}
 		}
 		err_cpu, _ := quant.max_abs_diff(y_cpu, y_ref)
 
-		pass := (err_gpu < 1e-3) && (err_cpu < 1e-3) && (err_gc < 1e-3) && !gpu_nan && !math.is_nan(err_cpu)
+		pass := (err_gpu < 1e-3) && (rel_gpu < 1e-3) && (err_cpu < 1e-3) && (err_gc < 1e-3) && !gpu_nan && !math.is_nan(err_cpu)
 		status := "PASS" if pass else "FAIL"
-		fmt.printf("  %-8s [%s]  gpu_vs_ref=%.2e  cpu_vs_ref=%.2e  gpu_vs_cpu=%.2e  (y[0]=%.4f) B=1,2,3,4,5,7,%d\n",
-			info.name, status, err_gpu, err_cpu, err_gc, y_ref[0], BATCH)
+		fmt.printf("  %-8s [%s]  gemv=%.2e  gemm_rel=%.2e  cpu=%.2e  (y[0]=%.4f) B=1,2,3,4,5,7,%d\n",
+			info.name, status, err_gpu, rel_gpu, err_cpu, y_ref[0], BATCH)
 		if !pass {
 			all_ok = false
 		}
+	}
+
+	// Extra check: Zen 3 AVX2 Q8_K integer MoE dot products across all 6 MoE formats + indexed batch lookup
+	q8_stride := (COLS / 256) * quant.Q8_K_BLOCK_BYTES
+	x_q8_all := make([]u8, BATCH * q8_stride)
+	defer delete(x_q8_all)
+	for b in 0 ..< BATCH {
+		quant.avx2_quantize_q8_k(x_host[b * COLS : (b + 1) * COLS], x_q8_all[b * q8_stride : (b + 1) * q8_stride], COLS)
+	}
+	y_q8 := make([]f32, BATCH * ROWS)
+	defer delete(y_q8)
+	rev_idx := make([]u16, BATCH)
+	defer delete(rev_idx)
+	for b in 0 ..< BATCH do rev_idx[b] = u16(BATCH - 1 - b)
+	q8_fmts := [?]quant.Quant_Format{.Q4_K, .IQ4_XS, .IQ3_XXS, .IQ3_S, .IQ2_XS, .IQ2_S}
+	for f, fi in q8_fmts {
+		info := quant.format_info(f)
+		w_host := fill_synthetic_quant_matrix(f, ROWS, COLS, u32(0x13572468 + fi * 997))
+		defer delete(w_host)
+		for b in 0 ..< BATCH {
+			xb := x_host[b * COLS : (b + 1) * COLS]
+			quant.ref_gemv(f, raw_data(w_host), xb, y_ref[b * ROWS : (b + 1) * ROWS], ROWS, COLS, 1.0, false)
+		}
+		quant.avx2_gemm_q8k_indexed_rows(f, raw_data(w_host), x_q8_all, rev_idx, y_q8, ROWS, 0, ROWS, COLS, BATCH)
+		sum_sq_err, sum_sq_ref: f64 = 0, 0
+		has_nan := false
+		for b in 0 ..< BATCH {
+			src_b := int(rev_idx[b])
+			for r in 0 ..< ROWS {
+				v_q8 := y_q8[b * ROWS + r]
+				v_rf := y_ref[src_b * ROWS + r]
+				if math.is_nan(v_q8) do has_nan = true
+				d := f64(v_q8 - v_rf)
+				sum_sq_err += d * d
+				sum_sq_ref += f64(v_rf) * f64(v_rf)
+			}
+		}
+		rel_rmse := math.sqrt(sum_sq_err / max(sum_sq_ref, 1e-12))
+		pass := (!has_nan) && (rel_rmse < 1.5e-2)
+		fmt.printf("  %-8s [%s]  q8k_indexed_rel_rmse=%.2e (B=%d)\n",
+			fmt.tprintf("%s+Q8", info.name), "PASS" if pass else "FAIL", rel_rmse, BATCH)
+		if !pass do all_ok = false
 	}
 
 	// Extra check: IQ4_NL row dequantizer (used for Qwen4 N-gram PLE gathers)

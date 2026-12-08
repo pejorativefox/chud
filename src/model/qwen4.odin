@@ -129,7 +129,11 @@ Qwen4_Model :: struct {
 	mtp_verify_logits_buf:  cvk.Buffer,        // [(MTP_MAX_DRAFT + 1) * vocab_size]
 	mtp_verify_logits_host: []f32,
 	mtp_verify_argmax:      [MTP_MAX_DRAFT + 1]u32,
+	mtp_verify_dists:       [MTP_MAX_DRAFT + 1]Sampler_Dist,
 	mtp_emb_host:           []f32,             // [MTP_PREFILL_CHUNK * 2048]
+	mtp_catchup_cnt:        int,               // deferred accepted drafts waiting to merge into next draft d=0
+	mtp_catchup_pos:        u32,
+	mtp_catchup_toks:       [MTP_MAX_DRAFT]u32,
 	mtp_stats:              MTP_Stats,
 	fwd_prof:               Fwd_Prof,
 	live:                   Live_Stats, // periodic [stats] log (live_stats.odin); interval 0 = off
@@ -169,6 +173,7 @@ Qwen4_Model :: struct {
 	idx_q_buf:         cvk.Buffer, // [512]
 	idx_k_raw_buf:     cvk.Buffer, // [128]
 	idx_scores_buf:    cvk.Buffer, // [max_pools]
+	sel_tokens_buf:    cvk.Buffer, // [BMAX * (idx_top_k + 8)] u32 GPU sparse QSA selection
 	router_logits_buf: cvk.Buffer, // [256]
 	shexp_gate_buf:    cvk.Buffer, // [4]
 	logits_buf:        cvk.Buffer, // [vocab_size]
@@ -197,11 +202,14 @@ Qwen4_Model :: struct {
 	p_qsa_pool:        cvk.Compute_Pipeline,
 	p_qsa_qnorm:       cvk.Compute_Pipeline,
 	p_qsa_index:       cvk.Compute_Pipeline,
+	p_qsa_topk:        cvk.Compute_Pipeline,
 	p_qsa_attn:        cvk.Compute_Pipeline,
 	p_qsa_split:       cvk.Compute_Pipeline,
+	p_qsa_prefill:     cvk.Compute_Pipeline,
 	p_qsa_reduce:      cvk.Compute_Pipeline,
 	p_mtp_fuse:        cvk.Compute_Pipeline,
 	p_logits_argmax:   cvk.Compute_Pipeline,
+	p_logits_topk:     cvk.Compute_Pipeline,
 }
 
 @(private)
@@ -282,12 +290,15 @@ qwen4_load :: proc(
 	m.p_kv_write,    p_ok = cvk.get_pipeline(ctx, "kv_write",         4, 4 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_pool,    p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  5, 7 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_qnorm,   p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  2, 5 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_index,   p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 3 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_attn,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_split,   p_ok = cvk.get_pipeline(ctx, "qsa_attn_split",   7, 8 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_index,     p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 4 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_topk,      p_ok = cvk.get_pipeline(ctx, "qsa_topk",         2, 5 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_attn,      p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_split,     p_ok = cvk.get_pipeline(ctx, "qsa_attn_split",   7, 8 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_prefill,   p_ok = cvk.get_pipeline(ctx, "qsa_attn_prefill", 5, 6 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_reduce,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_mtp_fuse,      p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_logits_argmax, p_ok = cvk.get_pipeline(ctx, "logits_argmax",    2, size_of(u32),      true); if !p_ok do return m, false
+	m.p_logits_topk,   p_ok = cvk.get_pipeline(ctx, "logits_topk",      2, 3 * size_of(u32),  true); if !p_ok do return m, false
 
 	// RAM-resident token_embd (IQ4_NL, 273 MiB -> saves VRAM, 8 KB/tok over ReBAR!)
 	tok_ti, tok_ok := gguf.get_tensor(g, "token_embd.weight")
@@ -506,8 +517,9 @@ qwen4_load :: proc(
 	m.qsa_split_buf,     u_ok = mk_f32(ctx, u64(MTP_MAX_DRAFT + 1) * u64(m.hp.head_count) * 32 * 258); if !u_ok do return m, false
 	m.idx_q_buf,         u_ok = mk_f32(ctx, BMAX * idx_q_dim);                                 if !u_ok do return m, false
 	m.idx_k_raw_buf,     u_ok = mk_f32(ctx, BMAX * idx_dim);                                   if !u_ok do return m, false
-	idx_sc_cap := min(BMAX * max(max_pools, 64), u64(4 * 1024 * 1024)) // <= 16 MiB (fits readback_buf)
+	idx_sc_cap := min(BMAX * max(max_pools, 64), u64(4 * 1024 * 1024)) // <= 16 MiB (sub-batched on GPU for 256k ctx)
 	m.idx_scores_buf,    u_ok = mk_f32(ctx, idx_sc_cap);                                       if !u_ok do return m, false
+	m.sel_tokens_buf,    u_ok = cvk.create_buffer(ctx, vk.DeviceSize(BMAX * u64(m.idx_top_k + 8) * size_of(u32)), .VRAM_LOCAL); if !u_ok do return m, false
 	m.router_logits_buf, u_ok = mk_f32(ctx, BMAX * u64(m.hp.expert_count));                    if !u_ok do return m, false
 	m.shexp_gate_buf,    u_ok = mk_f32(ctx, BMAX);                                             if !u_ok do return m, false
 	m.logits_buf,        u_ok = mk_f32(ctx, u64(m.vocab_size));                                if !u_ok do return m, false
@@ -568,6 +580,7 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	cvk.destroy_buffer(ctx, &m.idx_q_buf)
 	cvk.destroy_buffer(ctx, &m.idx_k_raw_buf)
 	cvk.destroy_buffer(ctx, &m.idx_scores_buf)
+	cvk.destroy_buffer(ctx, &m.sel_tokens_buf)
 	cvk.destroy_buffer(ctx, &m.router_logits_buf)
 	cvk.destroy_buffer(ctx, &m.shexp_gate_buf)
 	cvk.destroy_buffer(ctx, &m.logits_buf)
@@ -594,6 +607,7 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 
 qwen4_reset_state :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) -> bool {
 	m.ple_prev_toks = {-1, -1}
+	m.mtp_catchup_cnt = 0
 	cmd, ok := cvk.begin_compute(ctx)
 	if !ok do return false
 	for &s in m.state_pool.slabs {
@@ -730,11 +744,11 @@ cmd_hc_mix_batch :: proc(
 	if !quant.gpu_gemv(qb, ctx, cmd, w_up, lo_sl, gate_sl, batch_b, 1.0, false) do return false
 	cvk.cmd_compute_barrier(cmd)
 
-	// 5. cur[b, i] = (1/hc) * sum_c xn[b, c, i] * sigmoid(gate[b, c, i])
+	// 5. cur[b, i] = (1/hc) * sum_c xn[b, c, i] * sigmoid(gate[b, c, i]) (vec4-vectorized)
 	Col_Push :: struct { stream_dim, hc: u32 }
 	cp := Col_Push{stream_dim = d_model, hc = m.hc_count}
 	col_bufs := [3]cvk.Buffer_Slice{xn_sl, gate_sl, cur_sl}
-	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_collapse, col_bufs[:], &cp, size_of(Col_Push), (d_model + 255) / 256, batch_b, 1) do return false
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_collapse, col_bufs[:], &cp, size_of(Col_Push), (d_model / 4 + 255) / 256, batch_b, 1) do return false
 	cvk.cmd_compute_barrier(cmd)
 	return true
 }
@@ -764,7 +778,7 @@ cmd_hc_combine_batch :: proc(
 		extra_sl,
 		cvk.buffer_full_slice(&m.hc_lo_inj_buf),
 	}
-	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_combine, bufs[:], &cp, size_of(Comb_Push), (d_model + 255) / 256, m.hc_count, batch_b) do return false
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_combine, bufs[:], &cp, size_of(Comb_Push), (d_model / 4 + 255) / 256, batch_b, 1) do return false
 	cvk.cmd_compute_barrier(cmd)
 	return true
 }
@@ -889,6 +903,7 @@ fwd_prof_bucket :: #force_inline proc(batch_b: int) -> int {
 qwen4_prof_reset :: proc(m: ^Qwen4_Model) {
 	m.fwd_prof = {}
 	m.moe_cache.sb_prof = {}
+	m.moe_cache.pf_prof = {}
 }
 
 qwen4_prof_print :: proc(m: ^Qwen4_Model) {
@@ -921,6 +936,17 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 				(g[0] + g[1] + g[2] + g[3] + g[4]) / gc)
 		}
 	}
+	pf := &m.moe_cache.pf_prof
+	if pf.calls > 0 {
+		n := f64(pf.calls)
+		cf := f64(max(m.fwd_prof.calls[2], 1)) * 1000.0 // per prefill chunk (40 layers)
+		fmt.printf("[prof] moe B>=8: %d layer-calls | per layer: promo=%.1f hitgrp=%.1f (%.0f tok) missgrp=%.1f (%.0f tok)\n",
+			pf.calls, f64(pf.n_promo) / n, f64(pf.n_hit_groups) / n, f64(pf.n_hit_toks) / n,
+			f64(pf.n_miss_grps) / n, f64(pf.n_miss_toks) / n)
+		fmt.printf("[prof] moe B>=8 per chunk: bucket=%.2f promo=%.2f record=%.2f pack=%.2f cpu=%.2f scatter=%.2f wait=%.2f tail=%.2f ms\n",
+			pf.bucket_us / cf, pf.promo_us / cf, pf.record_us / cf, pf.pack_us / cf,
+			pf.cpu_us / cf, pf.scatter_us / cf, pf.wait_us / cf, pf.tail_us / cf)
+	}
 }
 
 qwen4_forward_batch_ext :: proc(
@@ -935,12 +961,19 @@ qwen4_forward_batch_ext :: proc(
 	save_verify_ckpts := false,
 	run_mtp_sync := true,
 	greedy_argmax := false,
+	topk_sampler: ^Sampler = nil,
 ) -> bool {
 	batch_b := len(tokens)
 	assert(batch_b >= 1 && batch_b <= MAX_PREFILL_TOKENS)
 	if start_pos + u32(batch_b) > m.max_ctx {
 		fmt.eprintf("[qwen4 ERROR] Position %d exceeds max_ctx %d\n", start_pos + u32(batch_b), m.max_ctx)
 		return false
+	}
+
+	// If a deferred MTP catchup is still pending (e.g., entering a new prefill/turn or non-MTP call),
+	// flush it before trunk overwrites m.res_hc_buf!
+	if run_mtp_sync && m.mtp_enabled && m.mtp_catchup_cnt > 0 {
+		if !qwen4_mtp_flush_catchup(ctx, qb, pool, m) do return false
 	}
 
 	// All scratch below (routing, MoE bucketing, QSA select pairs: up to B * n_pool entries per layer) is
@@ -1037,6 +1070,7 @@ qwen4_forward_batch_ext :: proc(
 			vk.CmdCopyBuffer(cmd, res_init_rebar.buf, m.res_hc_buf.handle, 1, &copy_reg)
 			cvk.cmd_compute_barrier(cmd)
 		} else if prev_ffn_pending {
+			cvk.cmd_compute_barrier(cmd) // serialize after async MoE L-1 writes to blk_o_sl!
 			extra_sl := prev_rebar_miss if prev_has_miss else blk_o_sl
 			extra_sc: f32 = 1.0 if prev_has_miss else 0.0
 			if !cmd_hc_combine_batch(ctx, cmd, m, blk_o_sl, extra_sl, extra_sc, bu) do return false
@@ -1132,12 +1166,23 @@ qwen4_forward_batch_ext :: proc(
 			cvk.cmd_compute_barrier(cmd)
 		} else {
 			// --- Qwen Sparse Attention (QSA) ---
+			seq_len_b0 := start_pos + 1
+			n_pool_b0  := seq_len_b0 / 4
+			n_pool_max := (start_pos + bu) / 4
+			top_pools  := m.idx_top_k / 4
+			use_sparse := (n_pool_b0 > top_pools)
+
+			// Wave 1 (parallel): Q/K/V + idx_k_proj + (if sparse) idx_q_proj!
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_k_proj, cur_sl, idx_kr_sl, bu, 1.0, false) do return false
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_q,     cur_sl, qg_sl,     bu, 1.0, false) do return false
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_k,     cur_sl, k_sl,      bu, 1.0, false) do return false
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_v,     cur_sl, v_sl,      bu, 1.0, false) do return false
+			if use_sparse {
+				if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, bu, 1.0, false) do return false
+			}
 			cvk.cmd_compute_barrier(cmd)
 
+			// Wave 2 (parallel): qsa_pool + qk_rope + (if sparse) qsa_qnorm!
 			do_ck: u32 = 1 if (save_verify_ckpts && m.mtp_enabled) else 0
 			Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32 }
 			pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, save_ckpts = do_ck, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
@@ -1149,70 +1194,54 @@ qwen4_forward_batch_ext :: proc(
 			qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
 			qk_bufs := [7]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_qk_rope, qk_bufs[:], &qp, size_of(Qk_Rope_Push), n_heads + n_kv_heads, bu, 1) do return false
+
+			if use_sparse {
+				Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
+				iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
+				iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
+			}
 			cvk.cmd_compute_barrier(cmd)
 
+			// Wave 3 (parallel): kv_write + first GPU sub-batch of qsa_index!
 			Kv_Write_Push :: struct { n_kv, head_dim, pos, use_f16: u32 }
 			kwp := Kv_Write_Push{n_kv = n_kv_heads, head_dim = head_dim, pos = start_pos, use_f16 = 1 if m.kv_use_f16 else 0}
 			kw_bufs := [4]cvk.Buffer_Slice{k_sl, v_sl, lyr.k_cache, lyr.v_cache}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_kv_write, kw_bufs[:], &kwp, size_of(Kv_Write_Push), n_kv_heads * (head_dim / 32), 2, bu) do return false
-			cvk.cmd_compute_barrier(cmd)
-
-			seq_len_b0 := start_pos + 1
-			n_pool_b0 := seq_len_b0 / 4
-			n_pool_max := (start_pos + bu) / 4
-			top_pools := m.idx_top_k / 4
-			use_sparse := (n_pool_b0 > top_pools)
 
 			sel_sl := idx_sc_sl
 			n_steps := seq_len_b0
 
 			if use_sparse {
-				if !quant.gpu_gemv(qb, ctx, cmd, lyr.idx_q_proj, cur_sl, idx_q_sl, bu, 1.0, false) do return false
-				cvk.cmd_compute_barrier(cmd)
+				// Pure-GPU QSA Top-K selection: zero CPU sync, zero PCIe readback, full B=256 up to 256k+ ctx!
+				sel_stride := m.idx_top_k + 8
+				sel_buf_sl := cvk.buffer_full_slice(&m.sel_tokens_buf)
+				idx_sc_cap := u32(m.idx_scores_buf.size / size_of(f32))
+				sub_max := max(u32(1), idx_sc_cap / max(n_pool_max, u32(1)))
+				idx_q_tok_bytes := vk.DeviceSize(n_idx_h * idx_dim * size_of(f32))
 
-				Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
-				iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-				iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
-				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
-				cvk.cmd_compute_barrier(cmd)
+				Qsa_Idx_Push :: struct { n_pool, idx_dim, batch_size: u32, scale: f32 }
+				Qsa_Topk_Push :: struct { start_pos, n_pool_max, top_pools, sel_stride, out_b_off: u32 }
 
-				Qsa_Idx_Push :: struct { n_pool, idx_dim: u32, scale: f32 }
-				ip := Qsa_Idx_Push{n_pool = n_pool_max, idx_dim = idx_dim, scale = 1.0 / math.sqrt(f32(idx_dim))}
-				ix_bufs := [3]cvk.Buffer_Slice{idx_q_sl, lyr.idx_pool_cache, idx_sc_sl}
-				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool_max + 3) / 4, bu, 1) do return false
-				cvk.cmd_compute_barrier(cmd)
+				b_off: u32 = 0
+				for b_off < bu {
+					sub_b := min(sub_max, bu - b_off)
+					sub_q_sl := cvk.buffer_sub_slice(&m.idx_q_buf, vk.DeviceSize(b_off) * idx_q_tok_bytes, vk.DeviceSize(sub_b) * idx_q_tok_bytes)
+					ip := Qsa_Idx_Push{n_pool = n_pool_max, idx_dim = idx_dim, batch_size = sub_b, scale = 1.0 / math.sqrt(f32(idx_dim))}
+					ix_bufs := [3]cvk.Buffer_Slice{sub_q_sl, lyr.idx_pool_cache, idx_sc_sl}
+					if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_index, ix_bufs[:], &ip, size_of(Qsa_Idx_Push), (n_pool_max + 3) / 4, (sub_b + 3) / 4, 1) do return false
+					cvk.cmd_compute_barrier(cmd)
 
-				sc_bytes := vk.DeviceSize(bu * n_pool_max * size_of(f32))
-				cp_sc := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = sc_bytes}
-				vk.CmdCopyBuffer(cmd, m.idx_scores_buf.handle, ctx.readback_buf.handle, 1, &cp_sc)
-				t_sel0 := time.now()
-				if !cvk.end_and_submit_compute(ctx) do return false
-
-				mem.copy(raw_data(m.idx_scores_host), ctx.readback_buf.mapped, int(sc_bytes))
-				sel_stride := int(m.idx_top_k + 8)
-				pairs_all := make([]QSA_Pool_Pair, batch_b * int(n_pool_max), context.temp_allocator)
-				if batch_b == 1 {
-					select_qsa_tokens(m.idx_scores_host[:n_pool_max], pairs_all, int(n_pool_b0), int(seq_len_b0), int(top_pools), m.sel_tokens_host[:sel_stride])
-				} else {
-					sjob := QSA_Select_Job {
-						scores_all = m.idx_scores_host,
-						pairs_all  = pairs_all,
-						sel_all    = m.sel_tokens_host,
-						start_pos  = int(start_pos),
-						n_pool_max = int(n_pool_max),
-						top_pools  = int(top_pools),
-						sel_stride = sel_stride,
-					}
-					cpu.parallel_for(pool, batch_b, rawptr(&sjob), qsa_select_worker, min_chunk = 1)
+					tkp := Qsa_Topk_Push{start_pos = start_pos, n_pool_max = n_pool_max, top_pools = top_pools, sel_stride = sel_stride, out_b_off = b_off}
+					tk_bufs := [2]cvk.Buffer_Slice{idx_sc_sl, sel_buf_sl}
+					if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_topk, tk_bufs[:], &tkp, size_of(Qsa_Topk_Push), sub_b, 1, 1) do return false
+					cvk.cmd_compute_barrier(cmd)
+					b_off += sub_b
 				}
-				sel_sl = cvk.rebar_write(ctx, raw_data(m.sel_tokens_host), vk.DeviceSize(batch_b * sel_stride * size_of(u32)))
-				n_steps = u32(sel_stride)
-
-				prof.qsa_sel_us[pbk] += time.duration_microseconds(time.since(t_sel0))
-
-				cvk.reset_descriptor_pool(ctx)
-				cmd, c_ok = cvk.begin_compute(ctx)
-				if !c_ok do return false
+				sel_sl = sel_buf_sl
+				n_steps = sel_stride
+			} else {
+				cvk.cmd_compute_barrier(cmd)
 			}
 
 			split_sl := cvk.buffer_full_slice(&m.qsa_split_buf)
@@ -1226,7 +1255,20 @@ qwen4_forward_batch_ext :: proc(
 				}
 			}
 
-			if head_dim == 256 && (n_heads / n_kv_heads) <= 8 {
+			if !use_sparse && batch_b >= 8 && head_dim == 256 && (n_heads / n_kv_heads) <= 8 {
+				Qsa_Prefill_Push :: struct { n_h, n_kv, start_pos, batch_size, use_f16: u32, scale: f32 }
+				pfp := Qsa_Prefill_Push {
+					n_h        = n_heads,
+					n_kv       = n_kv_heads,
+					start_pos  = start_pos,
+					batch_size = bu,
+					use_f16    = 1 if m.kv_use_f16 else 0,
+					scale      = 1.0 / math.sqrt(f32(head_dim)),
+				}
+				pf_bufs := [5]cvk.Buffer_Slice{q_sl, gate_sl, lyr.k_cache, lyr.v_cache, attn_o_sl}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_prefill, pf_bufs[:], &pfp, size_of(Qsa_Prefill_Push), n_kv_heads, (bu + 3) / 4, 1) do return false
+				cvk.cmd_compute_barrier(cmd)
+			} else if head_dim == 256 && (n_heads / n_kv_heads) <= 8 {
 				Qsa_Split_Push :: struct { n_h, n_kv, head_dim, n_steps, use_f16, use_sparse, n_splits: u32, scale: f32 }
 				sp := Qsa_Split_Push {
 					n_h        = n_heads,
@@ -1289,6 +1331,7 @@ qwen4_forward_batch_ext :: proc(
 		vk.CmdCopyBuffer(cmd, m.shexp_gate_buf.handle, ctx.readback_buf.handle, 1, &c_shg)
 
 		if !cvk.end_and_submit_compute(ctx) do return false
+		moe_cache_mark_synced(&m.moe_cache)
 		t_route0 := time.now()
 		// For l >= 1, both ple_rebar (consumed at l==1) and prev_rebar_miss (consumed in hc_combine above) are done!
 		// Resetting the 32 MiB ReBAR ring here guarantees B=256 prefill never overflows ReBAR.
@@ -1296,12 +1339,13 @@ qwen4_forward_batch_ext :: proc(
 			cvk.reset_rebar_ring(ctx)
 		}
 
+		// Read directly from HOST_CACHED readback_buf (zero mem.copy of cur_host / router_host!)
 		rb_base := uintptr(ctx.readback_buf.mapped)
-		mem.copy(raw_data(m.cur_host), rawptr(rb_base + uintptr(RB_CUR_OFF)), int(bu * d_model * size_of(f32)))
-		mem.copy(raw_data(m.router_host), rawptr(rb_base + uintptr(RB_RTR_OFF)), batch_b * m.hp.expert_count * size_of(f32))
+		cur_rb := (cast([^]f32)(rb_base + uintptr(RB_CUR_OFF)))[:int(bu * d_model)]
+		rtr_rb := (cast([^]f32)(rb_base + uintptr(RB_RTR_OFF)))[:batch_b * m.hp.expert_count]
 
 		for b in 0 ..< batch_b {
-			r_sl := m.router_host[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
+			r_sl := rtr_rb[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
 			route_top_k(r_sl, top_k, eids_batch[b * top_k : (b + 1) * top_k], ewts_batch[b * top_k : (b + 1) * top_k])
 		}
 
@@ -1328,10 +1372,10 @@ qwen4_forward_batch_ext :: proc(
 			}
 			rebar_miss, has_miss, moe_ok = moe_forward_layer_ext(
 				&m.moe_cache, ctx, qb, pool, u16(l),
-				cur_sl, m.cur_host[:d_model], blk_o_sl,
+				cur_sl, cur_rb[:d_model], blk_o_sl,
 				eids_batch[:top_k], ewts_batch[:top_k], lyr.ram_experts,
 				shexp_desc,
-				add_to_y = false, fuse_rebar_out = true, max_promotions = 2,
+				add_to_y = false, fuse_rebar_out = true, max_promotions = 2, async_chain = true,
 			)
 		} else {
 			shexp_desc := Shared_Expert_GPU {
@@ -1344,10 +1388,11 @@ qwen4_forward_batch_ext :: proc(
 			rebar_miss, has_miss, moe_ok = moe_forward_prefill(
 				&m.moe_cache, ctx, qb, pool, u16(l),
 				batch_b, top_k,
-				cur_sl, m.cur_host[:batch_b * int(d_model)], blk_o_sl,
+				cur_sl, cur_rb[:batch_b * int(d_model)], blk_o_sl,
 				shg_sl,
 				eids_batch, ewts_batch, lyr.ram_experts,
 				shexp_desc,
+				async_chain = true,
 			)
 		}
 		if !moe_ok do return false
@@ -1365,10 +1410,14 @@ qwen4_forward_batch_ext :: proc(
 	if !c_ok do return false
 
 	if prev_ffn_pending {
+		cvk.cmd_compute_barrier(cmd) // serialize after async MoE 39 writes to blk_o_sl!
 		extra_sl := prev_rebar_miss if prev_has_miss else blk_o_sl
 		extra_sc: f32 = 1.0 if prev_has_miss else 0.0
 		if !cmd_hc_combine_batch(ctx, cmd, m, blk_o_sl, extra_sl, extra_sc, bu) do return false
 	}
+
+	use_gpu_topk := compute_all_logits && m.mtp_enabled && !greedy_argmax && topk_sampler != nil
+	topk_k := sampler_gpu_topk_k(topk_sampler, m.vocab_size) if use_gpu_topk else 0
 
 	if compute_all_logits && m.mtp_enabled {
 		// Batched output head for all B <= MTP_MAX_DRAFT+1 verify positions!
@@ -1381,6 +1430,12 @@ qwen4_forward_batch_ext :: proc(
 			vs := m.vocab_size
 			am_bufs := [2]cvk.Buffer_Slice{all_log_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, vk.DeviceSize(bu * 256 * 2 * size_of(u32)))}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_argmax, am_bufs[:], &vs, size_of(u32), 256, bu, 1) do return false
+		} else if use_gpu_topk && topk_k > 0 {
+			Topk_Push :: struct { vocab_size, k_val, n_wgs: u32 }
+			tp := Topk_Push{vocab_size = m.vocab_size, k_val = u32(topk_k), n_wgs = GPU_TOPK_WGS}
+			out_bytes := vk.DeviceSize(bu * GPU_TOPK_WGS * u32(topk_k) * size_of(Logits_Topk_Pair))
+			tk_bufs := [2]cvk.Buffer_Slice{all_log_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, out_bytes)}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_topk, tk_bufs[:], &tp, size_of(Topk_Push), GPU_TOPK_WGS, bu, 1) do return false
 		} else {
 			log_bytes := vk.DeviceSize(bu * m.vocab_size * size_of(f32))
 			cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
@@ -1399,11 +1454,18 @@ qwen4_forward_batch_ext :: proc(
 	}
 
 	if !cvk.end_and_submit_compute(ctx) do return false
+	moe_cache_mark_synced(&m.moe_cache)
 
 	if compute_all_logits && m.mtp_enabled {
 		if greedy_argmax {
 			for b in 0 ..< batch_b {
 				m.mtp_verify_argmax[b] = reduce_argmax_readback(ctx.readback_buf.mapped, b)
+			}
+		} else if use_gpu_topk && topk_k > 0 {
+			per_tok := GPU_TOPK_WGS * topk_k
+			pairs_all := (cast([^]Logits_Topk_Pair)ctx.readback_buf.mapped)[:batch_b * per_tok]
+			for b in 0 ..< batch_b {
+				m.mtp_verify_dists[b] = build_sampler_dist_from_topk(topk_sampler, pairs_all[b * per_tok : (b + 1) * per_tok], topk_k)
 			}
 		} else {
 			mem.copy(raw_data(m.mtp_verify_logits_host), ctx.readback_buf.mapped, int(bu * m.vocab_size * size_of(f32)))
@@ -1460,7 +1522,6 @@ qwen4_prefill :: proc(
 	n := len(prompt_ids)
 	live_stats_begin(m, .Prefill, n)
 	sparse_start := m.idx_top_k + 4 // first pos where (pos+1)/4 > idx_top_k/4
-	sc_cap := len(m.idx_scores_host)
 	i := 0
 	for i < n {
 		pos := start_pos + u32(i)
@@ -1470,13 +1531,8 @@ qwen4_prefill :: proc(
 			max_dense := int(sparse_start - pos)
 			chunk = min(rem, min(MAX_PREFILL_TOKENS, max_dense))
 		} else {
-			// Batched QSA sparse prefill: keep batch * n_pool_max within 16 MiB readback/scores buffer
+			// GPU qsa_index + qsa_topk sub-batches internally, so full B=256 works even at 256k+ ctx!
 			chunk = min(rem, MAX_PREFILL_TOKENS)
-			for chunk > 1 {
-				n_pool_max := int((pos + u32(chunk)) / 4)
-				if chunk * n_pool_max <= sc_cap do break
-				chunk = max(1, sc_cap / max(n_pool_max, 1))
-			}
 		}
 		is_last := (i + chunk == n)
 		if !qwen4_forward_batch(ctx, qb, pool, m, prompt_ids[i : i + chunk], pos, is_last) {
@@ -1571,6 +1627,7 @@ qwen4_save_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32, s
 qwen4_restore_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, snap: ^Qwen4_State_Snapshot) -> bool {
 	if !snap.valid do return false
 	m.ple_prev_toks = snap.ple_prev_toks
+	m.mtp_catchup_cnt = 0
 	copy(m.logits_host, snap.logits_last)
 	for l in 0 ..< m.n_layers {
 		lyr := &m.layers[l]

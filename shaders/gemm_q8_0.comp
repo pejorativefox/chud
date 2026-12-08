@@ -1,60 +1,74 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define GEMM_LDS_TILED
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-// 4 Q8_0 blocks (128 cols) per LDS tile -> 8 KB LDS (high CU occupancy) + 4x fewer barriers + zero bank conflicts!
-shared float x_tile[16][4][32];
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+// 8 rows x 32 tokens x 128 cols (4 Q8_0 blocks) in EXACT 16 KB FP32 LDS (zero precision loss, 4 FMAs/ds_read_b128!)
+shared vec4 x_tile[32][32];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint sy   = gl_LocalInvocationID.y;
+    uint tid  = sy * 32u + lane; // 0..255
     uint row  = gl_WorkGroupID.x * 8u + sy;
-    uint b0   = gl_WorkGroupID.z * 16u;
+    uint b0   = gl_WorkGroupID.z * 32u;
     if (b0 >= pc.batch_size) return;
-    uint m_rem = min(16u, pc.batch_size - b0);
+    uint m_rem = min(32u, pc.batch_size - b0);
     bool active_row = (row < pc.rows);
 
     uint nb = pc.cols >> 5u;
-    uint row_off = row * nb * 34u;
-    float acc[16];
-    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+    uint cols4 = pc.cols >> 2u;
+    uint row16 = row * nb * 17u;
+    uint blk_i = lane >> 3u; // 0..3
+    uint l4    = lane & 7u;  // 0..7
 
-    // Split the 8 waves (sy=0..7) as 4 sub-blocks x 2 token-halves for 2x faster cooperative load!
-    uint ld_s  = sy & 3u;
-    uint ld_t0 = (sy >> 2u) * 8u;
+    uint ld_t0 = tid >> 5u;  // 0..7
+    uint ld_c4 = tid & 31u;  // 0..31
+
+    float acc[32];
+    for (uint t = 0u; t < 32u; ++t) acc[t] = 0.0;
 
     for (uint b_base = 0u; b_base < nb; b_base += 4u) {
         uint n_sub = min(4u, nb - b_base);
-        if (ld_s < n_sub) {
-            uint col = (b_base + ld_s) * 32u + lane;
-            uint t_end = min(ld_t0 + 8u, m_rem);
-            for (uint t = ld_t0; t < t_end; ++t) {
-                x_tile[t][ld_s][lane] = X.x[(b0 + t) * pc.cols + col];
+        uint c4_lim = n_sub * 8u;
+        uint col4 = b_base * 8u + ld_c4;
+        if (ld_c4 < c4_lim) {
+            for (uint u = 0u; u < 4u; ++u) {
+                uint t = ld_t0 + u * 8u;
+                if (t < m_rem) {
+                    x_tile[t][ld_c4] = X4.v[(b0 + t) * cols4 + col4];
+                }
             }
         }
         barrier();
 
-        if (active_row) {
-            if (m_rem == 16u) {
-                for (uint s = 0u; s < n_sub; ++s) {
-                    uint blk = row_off + (b_base + s) * 34u;
-                    float w = rd_f16(blk) * float(rd_i8(blk + 2u + lane));
-                    for (uint t = 0u; t < 16u; ++t) {
-                        acc[t] += w * x_tile[t][s][lane];
-                    }
+        if (active_row && blk_i < n_sub) {
+            uint blk16 = row16 + (b_base + blk_i) * 17u;
+            float d = unpackHalf2x16(uint(W16.h[blk16])).x;
+            uint q01 = uint(W16.h[blk16 + 1u + l4 * 2u]);
+            uint q23 = uint(W16.h[blk16 + 2u + l4 * 2u]);
+            vec4 w = d * vec4(
+                float(bitfieldExtract(int(q01), 0, 8)),
+                float(bitfieldExtract(int(q01), 8, 8)),
+                float(bitfieldExtract(int(q23), 0, 8)),
+                float(bitfieldExtract(int(q23), 8, 8)));
+
+            if (m_rem == 32u) {
+                for (uint t = 0u; t < 32u; ++t) {
+                    acc[t] += dot(w, x_tile[t][lane]);
                 }
             } else {
-                for (uint s = 0u; s < n_sub; ++s) {
-                    uint blk = row_off + (b_base + s) * 34u;
-                    float w = rd_f16(blk) * float(rd_i8(blk + 2u + lane));
-                    for (uint t = 0u; t < m_rem; ++t) {
-                        acc[t] += w * x_tile[t][s][lane];
-                    }
+                for (uint t = 0u; t < m_rem; ++t) {
+                    acc[t] += dot(w, x_tile[t][lane]);
                 }
             }
         }
         barrier();
     }
-    store_gemm16_result(row, b0, m_rem, lane, acc);
+    store_gemm32_result(row, b0, m_rem, lane, acc);
 }

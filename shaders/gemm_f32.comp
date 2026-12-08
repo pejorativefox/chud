@@ -1,44 +1,60 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define GEMM_LDS_TILED
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
-shared float x_tile[16][32];
+layout(set = 0, binding = 0) readonly buffer WeightVec4 { vec4 v[]; } W4;
+layout(set = 0, binding = 1) readonly buffer InputVec4  { vec4 v[]; } X4;
+
+// 8 rows x 32 tokens x 128 cols in EXACT 16 KB FP32 LDS (vec4 global loads + vec4 LDS reads!)
+shared vec4 x_tile[32][32];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint sy   = gl_LocalInvocationID.y; // 0..7
+    uint sy   = gl_LocalInvocationID.y;
+    uint tid  = sy * 32u + lane;
     uint row  = gl_WorkGroupID.x * 8u + sy;
-    uint b0   = gl_WorkGroupID.z * 16u;
+    uint b0   = gl_WorkGroupID.z * 32u;
     if (b0 >= pc.batch_size) return;
-    uint m_rem = min(16u, pc.batch_size - b0);
+    uint m_rem = min(32u, pc.batch_size - b0);
     bool active_row = (row < pc.rows);
 
-    uint row_off = row * pc.cols * 4u;
-    float acc[16];
-    for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+    uint cols4 = pc.cols >> 2u;
+    uint row4  = row * cols4;
+    uint ld_t0 = tid >> 5u;
+    uint ld_c4 = tid & 31u;
 
-    uint t0 = sy * 2u;
-    uint t1 = t0 + 1u;
+    float acc[32];
+    for (uint t = 0u; t < 32u; ++t) acc[t] = 0.0;
 
-    for (uint c0 = 0u; c0 < pc.cols; c0 += 32u) {
-        uint col = c0 + lane;
-        if (col < pc.cols) {
-            if (t0 < m_rem) x_tile[t0][lane] = X.x[(b0 + t0) * pc.cols + col];
-            if (t1 < m_rem) x_tile[t1][lane] = X.x[(b0 + t1) * pc.cols + col];
-        } else {
-            if (t0 < m_rem) x_tile[t0][lane] = 0.0;
-            if (t1 < m_rem) x_tile[t1][lane] = 0.0;
+    for (uint c4_base = 0u; c4_base < cols4; c4_base += 32u) {
+        uint col4 = c4_base + ld_c4;
+        if (col4 < cols4) {
+            for (uint u = 0u; u < 4u; ++u) {
+                uint t = ld_t0 + u * 8u;
+                if (t < m_rem) {
+                    x_tile[t][ld_c4] = X4.v[(b0 + t) * cols4 + col4];
+                }
+            }
         }
         barrier();
 
-        if (active_row && col < pc.cols) {
-            float w = uintBitsToFloat(rd_u32(row_off + col * 4u));
-            for (uint t = 0u; t < m_rem; ++t) {
-                acc[t] += w * x_tile[t][lane];
+        uint w_c4 = c4_base + lane;
+        if (active_row && w_c4 < cols4) {
+            vec4 w = W4.v[row4 + w_c4];
+            if (m_rem == 32u) {
+                for (uint t = 0u; t < 32u; ++t) {
+                    acc[t] += dot(w, x_tile[t][lane]);
+                }
+            } else {
+                for (uint t = 0u; t < m_rem; ++t) {
+                    acc[t] += dot(w, x_tile[t][lane]);
+                }
             }
         }
         barrier();
     }
-    store_gemm16_result(row, b0, m_rem, lane, acc);
+    store_gemm32_result(row, b0, m_rem, lane, acc);
 }

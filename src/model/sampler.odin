@@ -125,6 +125,12 @@ sample_logits :: proc(s: ^Sampler, logits: []f32) -> u32 {
 }
 
 SAMPLER_DIST_MAX_K :: 64
+GPU_TOPK_WGS       :: 64
+
+Logits_Topk_Pair :: struct {
+	val_bits: u32,
+	idx:      u32,
+}
 
 Sampler_Cand :: struct {
 	id:   u32,
@@ -134,6 +140,86 @@ Sampler_Cand :: struct {
 Sampler_Dist :: struct {
 	cands: [SAMPLER_DIST_MAX_K]Sampler_Cand,
 	count: int,
+}
+
+sampler_gpu_topk_k :: proc(s: ^Sampler, vocab_size: u32) -> int {
+	n := int(vocab_size)
+	if n == 0 do return 0
+	return min(SAMPLER_DIST_MAX_K, s.top_k if s.top_k > 0 && s.top_k < n else min(n, 64))
+}
+
+@(private)
+finalize_sampler_dist :: proc(s: ^Sampler, d: ^Sampler_Dist) {
+	if d.count == 0 do return
+	slice.sort_by(d.cands[:d.count], proc(a, b: Sampler_Cand) -> bool {
+		return a.prob > b.prob
+	})
+
+	max_l := d.cands[0].prob
+	inv_t := 1.0 / max(s.temp, 1e-6)
+	sum_p: f32 = 0
+	for i in 0 ..< d.count {
+		d.cands[i].prob = math.exp((d.cands[i].prob - max_l) * inv_t)
+		sum_p += d.cands[i].prob
+	}
+	inv_sum := 1.0 / max(sum_p, 1e-12)
+	for i in 0 ..< d.count {
+		d.cands[i].prob *= inv_sum
+	}
+
+	cum: f32 = 0
+	cutoff := d.count
+	for i in 0 ..< d.count {
+		cum += d.cands[i].prob
+		if cum >= s.top_p {
+			cutoff = i + 1
+			break
+		}
+	}
+	d.count = cutoff
+	inv_cum := 1.0 / max(cum, 1e-12)
+	for i in 0 ..< d.count {
+		d.cands[i].prob *= inv_cum
+	}
+}
+
+// Reduce GPU Stage-1 top-K pairs (GPU_TOPK_WGS * k pairs) directly from HOST_CACHED readback into Sampler_Dist.
+build_sampler_dist_from_topk :: proc(s: ^Sampler, pairs: []Logits_Topk_Pair, k_val: int) -> (d: Sampler_Dist) {
+	k := min(SAMPLER_DIST_MAX_K, k_val)
+	if k <= 0 || len(pairs) == 0 do return d
+
+	min_idx := 0
+	min_val: f32 = -1e30
+	for p in pairs {
+		if p.idx == 0xFFFFFFFF do continue
+		v := transmute(f32)p.val_bits
+		if d.count < k {
+			d.cands[d.count] = Sampler_Cand{id = p.idx, prob = v}
+			d.count += 1
+			if d.count == k {
+				min_idx = 0
+				min_val = d.cands[0].prob
+				for j in 1 ..< k {
+					if d.cands[j].prob < min_val {
+						min_val = d.cands[j].prob
+						min_idx = j
+					}
+				}
+			}
+		} else if v > min_val {
+			d.cands[min_idx] = Sampler_Cand{id = p.idx, prob = v}
+			min_idx = 0
+			min_val = d.cands[0].prob
+			for j in 1 ..< k {
+				if d.cands[j].prob < min_val {
+					min_val = d.cands[j].prob
+					min_idx = j
+				}
+			}
+		}
+	}
+	finalize_sampler_dist(s, &d)
+	return d
 }
 
 // Compute normalized top-k + top-p probability distribution over up to 64 candidates.
@@ -173,36 +259,7 @@ build_sampler_dist :: proc(s: ^Sampler, logits: []f32) -> (d: Sampler_Dist) {
 		}
 	}
 
-	slice.sort_by(d.cands[:d.count], proc(a, b: Sampler_Cand) -> bool {
-		return a.prob > b.prob
-	})
-
-	max_l := d.cands[0].prob
-	inv_t := 1.0 / max(s.temp, 1e-6)
-	sum_p: f32 = 0
-	for i in 0 ..< d.count {
-		d.cands[i].prob = math.exp((d.cands[i].prob - max_l) * inv_t)
-		sum_p += d.cands[i].prob
-	}
-	inv_sum := 1.0 / max(sum_p, 1e-12)
-	for i in 0 ..< d.count {
-		d.cands[i].prob *= inv_sum
-	}
-
-	cum: f32 = 0
-	cutoff := d.count
-	for i in 0 ..< d.count {
-		cum += d.cands[i].prob
-		if cum >= s.top_p {
-			cutoff = i + 1
-			break
-		}
-	}
-	d.count = cutoff
-	inv_cum := 1.0 / max(cum, 1e-12)
-	for i in 0 ..< d.count {
-		d.cands[i].prob *= inv_cum
-	}
+	finalize_sampler_dist(s, &d)
 	return d
 }
 
@@ -226,9 +283,8 @@ dist_prob_of :: proc(d: ^Sampler_Dist, id: u32) -> f32 {
 
 // Exact lossless speculative rejection sampling (Leviathan et al.):
 // Accepts draft_tok with probability min(1, p(draft)/q(draft)); on reject, samples from norm(max(0, p - q)).
-verify_draft_probabilistic :: proc(s: ^Sampler, target_logits: []f32, draft_tok: u32, draft_dist: ^Sampler_Dist) -> (accepted: bool, correction_tok: u32) {
-	p_dist := build_sampler_dist(s, target_logits)
-	p_x := dist_prob_of(&p_dist, draft_tok)
+verify_draft_probabilistic_dist :: proc(s: ^Sampler, p_dist: ^Sampler_Dist, draft_tok: u32, draft_dist: ^Sampler_Dist) -> (accepted: bool, correction_tok: u32) {
+	p_x := dist_prob_of(p_dist, draft_tok)
 	q_x := dist_prob_of(draft_dist, draft_tok)
 
 	if q_x <= 0.0 {
@@ -249,7 +305,7 @@ verify_draft_probabilistic :: proc(s: ^Sampler, target_logits: []f32, draft_tok:
 		res_sum += diff
 	}
 	if res_sum <= 1e-12 {
-		return false, sample_from_dist(s, &p_dist)
+		return false, sample_from_dist(s, p_dist)
 	}
 	r := next_f32_01(s) * res_sum
 	acc: f32 = 0
@@ -258,4 +314,9 @@ verify_draft_probabilistic :: proc(s: ^Sampler, target_logits: []f32, draft_tok:
 		if r <= acc do return false, p_dist.cands[i].id
 	}
 	return false, p_dist.cands[p_dist.count - 1].id
+}
+
+verify_draft_probabilistic :: proc(s: ^Sampler, target_logits: []f32, draft_tok: u32, draft_dist: ^Sampler_Dist) -> (accepted: bool, correction_tok: u32) {
+	p_dist := build_sampler_dist(s, target_logits)
+	return verify_draft_probabilistic_dist(s, &p_dist, draft_tok, draft_dist)
 }

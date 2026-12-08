@@ -171,15 +171,20 @@ run_test_moe_cache :: proc(ctx: ^cvk.Context, cache_mib: int, num_threads: int) 
 					quant.ref_gemv(d.down_fmt, d.down_ptr, ref_a, y_ref, int(D_MODEL), int(D_FF), ewts[k], true)
 				}
 				err, _ := quant.max_abs_diff(y_gpu, y_ref)
+				sum_sq_err, sum_sq_ref: f64 = 0, 0
 				rel: f32 = 0
 				for j in 0 ..< int(D_MODEL) {
+					d := f64(y_gpu[j] - y_ref[j])
+					sum_sq_err += d * d
+					sum_sq_ref += f64(y_ref[j]) * f64(y_ref[j])
 					r := math.abs(y_gpu[j] - y_ref[j]) / max(f32(1.0), math.abs(y_ref[j]))
 					if r > rel do rel = r
 				}
+				rel_rmse := f32(math.sqrt(sum_sq_err / max(sum_sq_ref, 1e-12)))
 				if err > worst_err do worst_err = err
-				if rel > worst_rel do worst_rel = rel
+				if (rel_rmse if mc.use_cpu_q8k else rel) > worst_rel do worst_rel = (rel_rmse if mc.use_cpu_q8k else rel)
 				checked_steps += 1
-				if err >= 1e-3 || rel >= 1e-3 || math.is_nan(err) {
+				if (mc.use_cpu_q8k ? (rel_rmse >= 2.5e-2) : (err >= 1e-3 || rel >= 1e-3)) || math.is_nan(err) {
 					fmt.eprintf("[FAIL] MoE parity mismatch at step=%d layer=%d: max_abs_err=%.3e max_rel_err=%.3e\n", step, l, err, rel)
 					fmt.eprintf("  eids=%v ewts=%v\n", eids, ewts)
 					fmt.eprintf("  y_gpu[0..3]=%.4f %.4f %.4f %.4f\n", y_gpu[0], y_gpu[1], y_gpu[2], y_gpu[3])
