@@ -11,10 +11,12 @@ layout(set = 0, binding = 1) readonly buffer GatedBuf { float g[]; } G;
 layout(set = 0, binding = 2) readonly buffer ConvW    { uint8_t w[]; } W; // F16 [4, hc_dim]
 layout(set = 0, binding = 3) buffer ConvState         { float s[]; } S;   // [hc_dim * 9]
 layout(set = 0, binding = 4) buffer ResHcBuf          { float r[]; } RES;
+layout(set = 0, binding = 5) writeonly buffer CkptSt  { float c[]; } CKPT; // [K * hc_dim * 9] when save_ckpts!=0
 
 layout(push_constant) uniform PleConvPush {
     uint channels;   // 8192
-    uint batch_size; // 1..64
+    uint batch_size; // 1..256
+    uint save_ckpts; // 1 during MTP verify
 } pc;
 
 float rd_f16(uint idx) {
@@ -46,6 +48,11 @@ void main() {
 
         float conv_out = sum / (1.0 + exp(-sum));
         RES.r[idx] += G.g[idx] + conv_out;
+
+        if (pc.save_ckpts != 0u && b + 1u < pc.batch_size) {
+            uint cb = (b * pc.channels + c) * 9u;
+            for (uint k = 0u; k < 9u; ++k) CKPT.c[cb + k] = st[k];
+        }
     }
 
     for (uint k = 0u; k < 9u; ++k) S.s[sb + k] = st[k];

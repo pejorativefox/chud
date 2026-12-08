@@ -32,6 +32,7 @@ Qwen4_Layer :: struct {
 	ple_norm_conv:    cvk.Buffer_Slice,  // [8192] F32
 	ple_conv1d:       cvk.Buffer_Slice,  // [4, 8192] F16
 	ple_conv_st:      cvk.Buffer_Slice,  // [9 * 8192] F32
+	ple_conv_ckpt:    cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 9 * 8192] F32
 
 	// Gated DeltaNet weights & state (when is_recurrent)
 	dn_qkv_gate:      quant.Tensor_View, // [12288, 2048]
@@ -43,6 +44,8 @@ Qwen4_Layer :: struct {
 	dn_ssm_out:       quant.Tensor_View, // [2048, 4096]
 	dn_conv_st:       cvk.Buffer_Slice,  // [3 * 8192] F32
 	dn_rec_st:        cvk.Buffer_Slice,  // [32 * 128 * 128] F32
+	dn_conv_ckpt:     cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 3 * 8192] F32
+	dn_rec_ckpt:      cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 32 * 128 * 128] F32
 
 	// QSA Full Attention + Block Indexer weights & caches (when !is_recurrent)
 	attn_q:           quant.Tensor_View, // [8192, 2048]
@@ -58,6 +61,7 @@ Qwen4_Layer :: struct {
 	k_cache:          cvk.Buffer_Slice,
 	v_cache:          cvk.Buffer_Slice,
 	idx_raw_ring:     cvk.Buffer_Slice,  // [4 * 128] F32
+	idx_ring_ckpt:    cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 4 * 128] F32
 	idx_pool_cache:   cvk.Buffer_Slice,  // [max_pools * 128] F16
 
 	// MoE Router + Shared Expert (VRAM pinned) + Routed Experts (RAM mmap)
@@ -100,7 +104,31 @@ Qwen4_Model :: struct {
 	// VRAM allocators + Hybrid MoE Cache
 	weight_pool:       cvk.Slab_Allocator,
 	state_pool:        cvk.Slab_Allocator,
+	ckpt_pool:         cvk.Slab_Allocator,
 	moe_cache:         MoE_Cache,
+
+	// Optional blk.40 Multi-Token Prediction (MTP) head
+	has_mtp:                bool,
+	mtp_enabled:            bool,
+	mtp_layer:              Qwen4_Layer,
+	mtp_moe_cache:          MoE_Cache, // Dedicated 128 MiB cache for blk.40 Q4_K experts (preserves all 3001 trunk slots!)
+	mtp_eh_proj:            quant.Tensor_View, // [2048, 4096]
+	mtp_enorm:              cvk.Buffer_Slice,  // [2048] F32
+	mtp_hnorm:              cvk.Buffer_Slice,  // [8192] F32
+	mtp_hc_head_norm:       cvk.Buffer_Slice,  // [8192] F32
+	mtp_hc_head_down:       quant.Tensor_View, // [256, 8192]
+	mtp_hc_head_up:         quant.Tensor_View, // [8192, 256]
+	mtp_emb_buf:            cvk.Buffer,        // [MTP_PREFILL_CHUNK * 2048]
+	mtp_h_in_buf:           cvk.Buffer,        // [MTP_PREFILL_CHUNK * 8192]
+	mtp_pending_h_buf:      cvk.Buffer,        // [8192] trunk residual h_{pos-1}
+	mtp_draft_h_buf:        cvk.Buffer,        // [8192] carried h across draft steps
+	mtp_eh_buf:             cvk.Buffer,        // [MTP_PREFILL_CHUNK * 4 * 4096]
+	mtp_res_hc_buf:         cvk.Buffer,        // [MTP_PREFILL_CHUNK * 8192]
+	mtp_ring_save_buf:      cvk.Buffer,        // [4 * 128] blk.40 idx_raw_ring save before draft step 1
+	mtp_verify_logits_buf:  cvk.Buffer,        // [(MTP_MAX_DRAFT + 1) * vocab_size]
+	mtp_verify_logits_host: []f32,
+	mtp_emb_host:           []f32,             // [MTP_PREFILL_CHUNK * 2048]
+	mtp_stats:              MTP_Stats,
 
 	// Output Head (VRAM pinned)
 	out_hc_norm:       cvk.Buffer_Slice,
@@ -168,6 +196,7 @@ Qwen4_Model :: struct {
 	p_qsa_attn:        cvk.Compute_Pipeline,
 	p_qsa_split:       cvk.Compute_Pipeline,
 	p_qsa_reduce:      cvk.Compute_Pipeline,
+	p_mtp_fuse:        cvk.Compute_Pipeline,
 }
 
 @(private)
@@ -207,6 +236,7 @@ qwen4_load :: proc(
 	max_ctx: int,
 	moe_cache_mib: int,
 	kv_use_f16 := false,
+	enable_mtp := false,
 ) -> (m: Qwen4_Model, ok: bool) {
 	t0 := time.now()
 	m.hp = gguf.read_hparams(g)
@@ -226,6 +256,9 @@ qwen4_load :: proc(
 
 	m.weight_pool = cvk.slab_init(.VRAM_LOCAL, 512 * 1024 * 1024)
 	m.state_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
+	m.ckpt_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
+	m.has_mtp = (nextn >= 1)
+	m.mtp_enabled = enable_mtp && m.has_mtp
 	defer if !ok {
 		qwen4_destroy(ctx, &m)
 	}
@@ -237,17 +270,18 @@ qwen4_load :: proc(
 	m.p_hc_collapse, p_ok = cvk.get_pipeline(ctx, "hc_gate_collapse", 3, 2 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_hc_combine,  p_ok = cvk.get_pipeline(ctx, "hc_combine",       4, 5 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_ple_gate,    p_ok = cvk.get_pipeline(ctx, "ple_gate",         4, 2 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_ple_conv,    p_ok = cvk.get_pipeline(ctx, "ple_conv_add",     5, 2 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_dn_conv,     p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d",  4, 3 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_dn_step,     p_ok = cvk.get_pipeline(ctx, "deltanet_step",    9, 11 * size_of(u32), true); if !p_ok do return m, false
+	m.p_ple_conv,    p_ok = cvk.get_pipeline(ctx, "ple_conv_add",     6, 3 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_dn_conv,     p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d",  5, 4 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_dn_step,     p_ok = cvk.get_pipeline(ctx, "deltanet_step",    10, 12 * size_of(u32), true); if !p_ok do return m, false
 	m.p_qk_rope,     p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",     7, 7 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_kv_write,    p_ok = cvk.get_pipeline(ctx, "kv_write",         4, 4 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_pool,    p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  4, 6 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_pool,    p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  5, 7 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_qnorm,   p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  2, 5 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_index,   p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_attn,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_split,   p_ok = cvk.get_pipeline(ctx, "qsa_attn_split",   7, 8 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_reduce,  p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_mtp_fuse,    p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
 
 	// RAM-resident token_embd (IQ4_NL, 273 MiB -> saves VRAM, 8 KB/tok over ReBAR!)
 	tok_ti, tok_ok := gguf.get_tensor(g, "token_embd.weight")
@@ -336,6 +370,9 @@ qwen4_load :: proc(
 			lyr.ple_norm_conv,  u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ple_norm_conv.weight"));  if !u_ok do return m, false
 			lyr.ple_conv1d,     u_ok = q4_upload_raw(ctx, &m.weight_pool, g, tn(l, "ple_conv1d.weight"));     if !u_ok do return m, false
 			lyr.ple_conv_st,    u_ok = cvk.slab_alloc(ctx, &m.state_pool, ple_conv_st_bytes);                 if !u_ok do return m, false
+			if m.mtp_enabled {
+				lyr.ple_conv_ckpt, u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * ple_conv_st_bytes); if !u_ok do return m, false
+			}
 		}
 
 		if lyr.is_recurrent {
@@ -348,6 +385,10 @@ qwen4_load :: proc(
 			lyr.dn_ssm_out,    u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "ssm_out.weight"));        if !u_ok do return m, false
 			lyr.dn_conv_st,    u_ok = cvk.slab_alloc(ctx, &m.state_pool, dn_conv_bytes);                     if !u_ok do return m, false
 			lyr.dn_rec_st,     u_ok = cvk.slab_alloc(ctx, &m.state_pool, dn_rec_bytes);                      if !u_ok do return m, false
+			if m.mtp_enabled {
+				lyr.dn_conv_ckpt, u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * dn_conv_bytes); if !u_ok do return m, false
+				lyr.dn_rec_ckpt,  u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * dn_rec_bytes);  if !u_ok do return m, false
+			}
 		} else {
 			lyr.attn_q,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_q.weight"));      if !u_ok do return m, false
 			lyr.attn_k,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_k.weight"));      if !u_ok do return m, false
@@ -365,6 +406,9 @@ qwen4_load :: proc(
 			lyr.v_cache,        u_ok = cvk.slab_alloc(ctx, &m.state_pool, kv_cache_bytes); if !u_ok do return m, false
 			lyr.idx_raw_ring,   u_ok = cvk.slab_alloc(ctx, &m.state_pool, idx_ring_bytes); if !u_ok do return m, false
 			lyr.idx_pool_cache, u_ok = cvk.slab_alloc(ctx, &m.state_pool, idx_pool_bytes); if !u_ok do return m, false
+			if m.mtp_enabled {
+				lyr.idx_ring_ckpt, u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * idx_ring_bytes); if !u_ok do return m, false
+			}
 		}
 
 		// MoE Router + Shared Expert (VRAM pinned)
@@ -403,7 +447,7 @@ qwen4_load :: proc(
 		}
 	}
 
-	// Initialize Hybrid MoE VRAM LRU Cache
+	// Initialize Hybrid MoE VRAM LRU Cache for trunk (pure trunk slot size -> 3,001 slots on UD-IQ2_XS!)
 	mc_ok: bool
 	m.moe_cache, mc_ok = moe_cache_init(
 		ctx, moe_cache_mib,
@@ -412,6 +456,13 @@ qwen4_load :: proc(
 		promote_threshold = 2,
 	)
 	if !mc_ok do return m, false
+
+	// Load optional blk.40 MTP head AFTER trunk moe_cache_init with its own dedicated 128 MiB Q4_K cache!
+	if m.mtp_enabled {
+		if !qwen4_mtp_load_head(ctx, g, &m, kv_cache_bytes, idx_ring_bytes, idx_pool_bytes) {
+			return m, false
+		}
+	}
 
 	// Allocate VRAM activation scratch buffers (sized for MAX_PREFILL_TOKENS = 64!)
 	BMAX :: u64(MAX_PREFILL_TOKENS)
@@ -466,11 +517,12 @@ qwen4_load :: proc(
 	if !qwen4_reset_state(ctx, &m) do return m, false
 
 	load_ms := time.duration_milliseconds(time.since(t0))
-	total_vram := m.weight_pool.total_used + m.state_pool.total_used + m.moe_cache.slab_alloc.total_used
-	fmt.printf("[qwen4] Loaded %d layers in %.0f ms | VRAM: weights=%.1f MiB, state=%.1f MiB, moe_cache=%.1f MiB (%d slots) -> TOTAL=%.1f MiB | kv=%s ctx=%d\n",
-		m.n_layers, load_ms,
+	total_vram := m.weight_pool.total_used + m.state_pool.total_used + m.ckpt_pool.total_used + m.moe_cache.slab_alloc.total_used
+	fmt.printf("[qwen4] Loaded %d layers%s in %.0f ms | VRAM: weights=%.1f MiB, state=%.1f MiB, ckpt=%.1f MiB, moe_cache=%.1f MiB (%d slots) -> TOTAL=%.1f MiB | kv=%s ctx=%d\n",
+		m.n_layers, " + MTP(blk.40)" if m.mtp_enabled else "", load_ms,
 		f64(m.weight_pool.total_used) / (1024.0 * 1024.0),
 		f64(m.state_pool.total_used) / (1024.0 * 1024.0),
+		f64(m.ckpt_pool.total_used) / (1024.0 * 1024.0),
 		f64(m.moe_cache.slab_alloc.total_used) / (1024.0 * 1024.0),
 		m.moe_cache.num_slots,
 		f64(total_vram) / (1024.0 * 1024.0),
@@ -512,6 +564,7 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	cvk.destroy_buffer(ctx, &m.router_logits_buf)
 	cvk.destroy_buffer(ctx, &m.shexp_gate_buf)
 	cvk.destroy_buffer(ctx, &m.logits_buf)
+	qwen4_mtp_destroy(ctx, m)
 
 	moe_cache_destroy(ctx, &m.moe_cache)
 	for &l in m.layers do delete(l.ram_experts)
@@ -527,6 +580,7 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	delete(m.idx_scores_host)
 	delete(m.sel_tokens_host)
 	delete(m.logits_host)
+	cvk.slab_destroy(ctx, &m.ckpt_pool)
 	cvk.slab_destroy(ctx, &m.state_pool)
 	cvk.slab_destroy(ctx, &m.weight_pool)
 }
@@ -537,6 +591,9 @@ qwen4_reset_state :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) -> bool {
 	if !ok do return false
 	for &s in m.state_pool.slabs {
 		vk.CmdFillBuffer(cmd, s.handle, 0, s.size, 0)
+	}
+	if m.mtp_enabled && m.mtp_pending_h_buf.handle != 0 {
+		vk.CmdFillBuffer(cmd, m.mtp_pending_h_buf.handle, 0, m.mtp_pending_h_buf.size, 0)
 	}
 	return cvk.end_and_submit_compute(ctx)
 }
@@ -767,8 +824,8 @@ qsa_select_worker :: proc(ctx_raw: rawptr, start, end: int) {
 	}
 }
 
-// Unified forward pass supporting both single-token decode (len(tokens)==1) and batched prefill (len(tokens)<=64).
-qwen4_forward_batch :: proc(
+// Unified forward pass supporting decode (B=1), batched prefill (B<=256), and MTP verification (B=K+1).
+qwen4_forward_batch_ext :: proc(
 	ctx: ^cvk.Context,
 	qb: ^quant.Quant_Backend,
 	pool: ^cpu.Thread_Pool,
@@ -776,6 +833,9 @@ qwen4_forward_batch :: proc(
 	tokens: []u32,
 	start_pos: u32,
 	compute_last_logits: bool,
+	compute_all_logits := false,
+	save_verify_ckpts := false,
+	run_mtp_sync := true,
 ) -> bool {
 	batch_b := len(tokens)
 	assert(batch_b >= 1 && batch_b <= MAX_PREFILL_TOKENS)
@@ -900,9 +960,10 @@ qwen4_forward_batch :: proc(
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_norm, cn_bufs[:], &gp, size_of(Gnorm_Push), m.hc_count, bu, 1) do return false
 			cvk.cmd_compute_barrier(cmd)
 
-			Ple_Conv_Push :: struct { channels, batch_size: u32 }
-			pcp := Ple_Conv_Push{channels = hc_dim, batch_size = bu}
-			pc_bufs := [5]cvk.Buffer_Slice{ple_c_sl, ple_g_sl, lyr.ple_conv1d, lyr.ple_conv_st, res_sl}
+			Ple_Conv_Push :: struct { channels, batch_size, save_ckpts: u32 }
+			pcp := Ple_Conv_Push{channels = hc_dim, batch_size = bu, save_ckpts = 1 if (save_verify_ckpts && m.mtp_enabled) else 0}
+			ple_ck := lyr.ple_conv_ckpt if (save_verify_ckpts && m.mtp_enabled) else lyr.ple_conv_st
+			pc_bufs := [6]cvk.Buffer_Slice{ple_c_sl, ple_g_sl, lyr.ple_conv1d, lyr.ple_conv_st, res_sl, ple_ck}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_ple_conv, pc_bufs[:], &pcp, size_of(Ple_Conv_Push), (hc_dim + 255) / 256) do return false
 			cvk.cmd_compute_barrier(cmd)
 		}
@@ -917,15 +978,17 @@ qwen4_forward_batch :: proc(
 			cvk.cmd_compute_barrier(cmd)
 
 			qkvz_stride := conv_ch + u32(m.hp.ssm_inner_size) // 12288
-			Conv_Push :: struct { channels, batch_size, x_stride: u32 }
-			cp_dn := Conv_Push{channels = conv_ch, batch_size = bu, x_stride = qkvz_stride}
-			conv_bufs := [4]cvk.Buffer_Slice{qkvz_sl, lyr.dn_conv1d, lyr.dn_conv_st, qkv_c_sl}
+			do_ck: u32 = 1 if (save_verify_ckpts && m.mtp_enabled) else 0
+			Conv_Push :: struct { channels, batch_size, x_stride, save_ckpts: u32 }
+			cp_dn := Conv_Push{channels = conv_ch, batch_size = bu, x_stride = qkvz_stride, save_ckpts = do_ck}
+			dn_c_ck := lyr.dn_conv_ckpt if do_ck != 0 else lyr.dn_conv_st
+			conv_bufs := [5]cvk.Buffer_Slice{qkvz_sl, lyr.dn_conv1d, lyr.dn_conv_st, qkv_c_sl, dn_c_ck}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_dn_conv, conv_bufs[:], &cp_dn, size_of(Conv_Push), (conv_ch + 255) / 256) do return false
 			cvk.cmd_compute_barrier(cmd)
 
 			Delta_Push :: struct {
 				n_qk, n_v, d_head, repeat_mode, gate_is_sigmoid, alpha_offset: u32,
-				batch_size, z_stride, z_offset, ba_stride: u32,
+				batch_size, z_stride, z_offset, ba_stride, save_ckpts: u32,
 				eps: f32,
 			}
 			dp := Delta_Push {
@@ -939,12 +1002,14 @@ qwen4_forward_batch :: proc(
 				z_stride        = qkvz_stride,
 				z_offset        = conv_ch,
 				ba_stride       = u32(m.hp.ssm_time_step_rank * 2),
+				save_ckpts      = do_ck,
 				eps             = m.hp.rms_eps,
 			}
-			dn_bufs := [9]cvk.Buffer_Slice {
+			dn_r_ck := lyr.dn_rec_ckpt if do_ck != 0 else lyr.dn_rec_st
+			dn_bufs := [10]cvk.Buffer_Slice {
 				qkv_c_sl, qkvz_sl, ba_sl, ba_sl,
 				lyr.dn_ssm_a, lyr.dn_dt_bias, lyr.dn_ssm_norm,
-				lyr.dn_rec_st, dn_o_sl,
+				lyr.dn_rec_st, dn_o_sl, dn_r_ck,
 			}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_dn_step, dn_bufs[:], &dp, size_of(Delta_Push), dp.n_v) do return false
 			cvk.cmd_compute_barrier(cmd)
@@ -959,9 +1024,11 @@ qwen4_forward_batch :: proc(
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.attn_v,     cur_sl, v_sl,      bu, 1.0, false) do return false
 			cvk.cmd_compute_barrier(cmd)
 
-			Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size: u32, freq_base, eps: f32 }
-			pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-			pool_bufs := [4]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache}
+			do_ck: u32 = 1 if (save_verify_ckpts && m.mtp_enabled) else 0
+			Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32 }
+			pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, save_ckpts = do_ck, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
+			ring_ck := lyr.idx_ring_ckpt if do_ck != 0 else lyr.idx_raw_ring
+			pool_bufs := [5]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache, ring_ck}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_pool, pool_bufs[:], &pp, size_of(Qsa_Pool_Push), 1) do return false
 
 			Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32 }
@@ -1175,7 +1242,17 @@ qwen4_forward_batch :: proc(
 		if !cmd_hc_combine_batch(ctx, cmd, m, blk_o_sl, extra_sl, extra_sc, bu) do return false
 	}
 
-	if compute_last_logits {
+	if compute_all_logits && m.mtp_enabled {
+		// Batched output head for all B <= MTP_MAX_DRAFT+1 verify positions!
+		all_log_sl := cvk.buffer_full_slice(&m.mtp_verify_logits_buf)
+		if !cmd_hc_mix_batch(ctx, qb, cmd, m, res_sl, m.out_hc_norm, m.out_hc_down, m.out_hc_up, bu) do return false
+		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, all_log_sl, bu, 1.0, false) do return false
+		cvk.cmd_compute_barrier(cmd)
+
+		log_bytes := vk.DeviceSize(bu * m.vocab_size * size_of(f32))
+		cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
+		vk.CmdCopyBuffer(cmd, m.mtp_verify_logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
+	} else if compute_last_logits {
 		last_res_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
 		last_res_sl  := cvk.buffer_sub_slice(&m.res_hc_buf, last_res_off, vk.DeviceSize(hc_dim * size_of(f32)))
 		if !cmd_hc_mix_batch(ctx, qb, cmd, m, last_res_sl, m.out_hc_norm, m.out_hc_down, m.out_hc_up, 1) do return false
@@ -1189,10 +1266,32 @@ qwen4_forward_batch :: proc(
 
 	if !cvk.end_and_submit_compute(ctx) do return false
 
-	if compute_last_logits {
+	if compute_all_logits && m.mtp_enabled {
+		mem.copy(raw_data(m.mtp_verify_logits_host), ctx.readback_buf.mapped, int(bu * m.vocab_size * size_of(f32)))
+		copy(m.logits_host, m.mtp_verify_logits_host[int(bu - 1) * int(m.vocab_size) : int(bu) * int(m.vocab_size)])
+	} else if compute_last_logits {
 		mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
 	}
+
+	// Keep blk.40 MTP KV cache + pending_h in sync with trunk during prefill / non-verify steps!
+	if run_mtp_sync && m.mtp_enabled {
+		if !qwen4_mtp_sync_trunk_batch(ctx, qb, pool, m, tokens, start_pos) {
+			return false
+		}
+	}
 	return true
+}
+
+qwen4_forward_batch :: proc(
+	ctx: ^cvk.Context,
+	qb: ^quant.Quant_Backend,
+	pool: ^cpu.Thread_Pool,
+	m: ^Qwen4_Model,
+	tokens: []u32,
+	start_pos: u32,
+	compute_last_logits: bool,
+) -> bool {
+	return qwen4_forward_batch_ext(ctx, qb, pool, m, tokens, start_pos, compute_last_logits, false, false, true)
 }
 
 qwen4_forward_token :: proc(
@@ -1256,6 +1355,8 @@ Qwen4_State_Snapshot :: struct {
 	dn_conv_st:    [][]u8,
 	dn_rec_st:     [][]u8,
 	idx_raw_ring:  [][]u8,
+	mtp_pending_h: []u8,
+	mtp_idx_ring:  []u8,
 	logits_last:   []f32,
 }
 
@@ -1268,6 +1369,8 @@ qwen4_snapshot_destroy :: proc(snap: ^Qwen4_State_Snapshot) {
 	delete(snap.dn_rec_st)
 	for s in snap.idx_raw_ring do delete(s)
 	delete(snap.idx_raw_ring)
+	delete(snap.mtp_pending_h)
+	delete(snap.mtp_idx_ring)
 	delete(snap.logits_last)
 	snap.valid = false
 }
@@ -1293,6 +1396,10 @@ qwen4_save_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32, s
 				snap.idx_raw_ring[l] = make([]u8, int(lyr.idx_raw_ring.range))
 			}
 		}
+		if m.mtp_enabled {
+			snap.mtp_pending_h = make([]u8, int(m.mtp_pending_h_buf.size))
+			snap.mtp_idx_ring  = make([]u8, int(m.mtp_layer.idx_raw_ring.range))
+		}
 	}
 	append(&snap.tokens, ..tokens)
 	snap.ple_prev_toks = m.ple_prev_toks
@@ -1309,6 +1416,10 @@ qwen4_save_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32, s
 		} else {
 			if !cvk.download_bytes(ctx, lyr.idx_raw_ring, raw_data(snap.idx_raw_ring[l]), lyr.idx_raw_ring.range) do return false
 		}
+	}
+	if m.mtp_enabled {
+		if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&m.mtp_pending_h_buf), raw_data(snap.mtp_pending_h), m.mtp_pending_h_buf.size) do return false
+		if !cvk.download_bytes(ctx, m.mtp_layer.idx_raw_ring, raw_data(snap.mtp_idx_ring), m.mtp_layer.idx_raw_ring.range) do return false
 	}
 	snap.valid = true
 	return true
@@ -1329,6 +1440,10 @@ qwen4_restore_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, snap: ^Qwen4_
 		} else {
 			if !cvk.upload_bytes(ctx, lyr.idx_raw_ring, raw_data(snap.idx_raw_ring[l]), lyr.idx_raw_ring.range) do return false
 		}
+	}
+	if m.mtp_enabled && len(snap.mtp_pending_h) > 0 {
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&m.mtp_pending_h_buf), raw_data(snap.mtp_pending_h), m.mtp_pending_h_buf.size) do return false
+		if !cvk.upload_bytes(ctx, m.mtp_layer.idx_raw_ring, raw_data(snap.mtp_idx_ring), m.mtp_layer.idx_raw_ring.range) do return false
 	}
 	return true
 }

@@ -16,6 +16,7 @@ layout(set = 0, binding = 5) readonly buffer DtBiasBuf { float b[]; } DT_B;
 layout(set = 0, binding = 6) readonly buffer NormWBuf  { float w[]; } NORM_W;
 layout(set = 0, binding = 7) buffer StateBuf           { float s[]; } STATE;
 layout(set = 0, binding = 8) writeonly buffer OutBuf   { float o[]; } OUT;
+layout(set = 0, binding = 9) writeonly buffer CkptBuf  { float c[]; } CKPT; // [K * n_v_heads * 128 * 128] when save_ckpts!=0
 
 layout(push_constant) uniform DeltaPush {
     uint n_qk_heads;
@@ -28,6 +29,7 @@ layout(push_constant) uniform DeltaPush {
     uint z_stride;        // 4096 (Qwen3.5) or 12288 (Qwen4 fused qkvz)
     uint z_offset;        // 0 (Qwen3.5) or 8192 (Qwen4)
     uint ba_stride;       // 32 (Qwen3.5) or 64 (Qwen4)
+    uint save_ckpts;      // 1 during MTP verify
     float eps;
 } pc;
 
@@ -135,6 +137,12 @@ void main() {
             float sig_z = 1.0 / (1.0 + exp(-zv));
             float gate_z = (pc.gate_is_sigmoid != 0u) ? sig_z : (zv * sig_z);
             OUT.o[b * v_len + h * pc.d_head + j] = (o_j * inv_rms * nw_j) * gate_z;
+        }
+        if (pc.save_ckpts != 0u && b + 1u < pc.batch_size) {
+            uint ck_base = b * pc.n_v_heads * 128u * 128u + state_base;
+            for (uint r = 0u; r < 32u; ++r) {
+                CKPT.c[ck_base + (i_base + r) * 128u + j] = s_reg[r];
+            }
         }
         barrier();
     }

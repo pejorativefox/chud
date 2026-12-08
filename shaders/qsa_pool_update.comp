@@ -11,12 +11,14 @@ layout(set = 0, binding = 0) readonly buffer KRawIn   { float k[]; } K_RAW;
 layout(set = 0, binding = 1) readonly buffer KNormW   { float w[]; } K_NW;
 layout(set = 0, binding = 2) buffer RawRing           { float r[]; } RING;
 layout(set = 0, binding = 3) writeonly buffer PoolOut { uint8_t b[]; } POOL_K;
+layout(set = 0, binding = 4) writeonly buffer CkptRng { float c[]; } CKPT; // [K * 4 * idx_dim] when save_ckpts!=0
 
 layout(push_constant) uniform QsaPoolPush {
     uint idx_dim;    // 128
     uint rope_dim;   // 64
     uint pos;        // starting pos for batch[0]
-    uint batch_size; // 1..64
+    uint batch_size; // 1..256
+    uint save_ckpts; // 1 during MTP verify
     float freq_base; // 10000000.0
     float eps;       // 1e-6
 } pc;
@@ -75,6 +77,13 @@ void main() {
             uint hbits = packHalf2x16(vec2(out_v, 0.0)) & 0xFFFFu;
             POOL_K.b[off + 0u] = uint8_t(hbits & 0xFFu);
             POOL_K.b[off + 1u] = uint8_t(hbits >> 8u);
+            barrier();
+        }
+        if (pc.save_ckpts != 0u && b + 1u < pc.batch_size) {
+            uint cb = b * 4u * pc.idx_dim;
+            for (uint s_i = 0u; s_i < 4u; ++s_i) {
+                CKPT.c[cb + s_i * pc.idx_dim + tid] = RING.r[s_i * pc.idx_dim + tid];
+            }
             barrier();
         }
     }

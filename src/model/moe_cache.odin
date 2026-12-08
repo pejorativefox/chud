@@ -109,6 +109,7 @@ moe_cache_init :: proc(
 	d_model, d_ff: u32,
 	max_gate_bytes, max_up_bytes, max_down_bytes: u64,
 	promote_threshold: u8 = 2,
+	max_prefill_tokens: int = MAX_PREFILL_TOKENS,
 ) -> (mc: MoE_Cache, ok: bool) {
 	mc.d_model = d_model
 	mc.d_ff = d_ff
@@ -151,8 +152,9 @@ moe_cache_init :: proc(
 	}
 
 	b_ok: bool
-	batch_ff_bytes := vk.DeviceSize(MAX_PREFILL_ASSIGNS * d_ff * size_of(f32))
-	batch_dm_bytes := vk.DeviceSize(MAX_PREFILL_ASSIGNS * d_model * size_of(f32))
+	max_assigns := max_prefill_tokens * 8
+	batch_ff_bytes := vk.DeviceSize(max_assigns * int(d_ff) * size_of(f32))
+	batch_dm_bytes := vk.DeviceSize(max_assigns * int(d_model) * size_of(f32))
 	mc.tmp_gate,  b_ok = cvk.create_buffer(ctx, batch_ff_bytes, .VRAM_LOCAL); if !b_ok { moe_cache_destroy(ctx, &mc); return mc, false }
 	mc.tmp_up,    b_ok = cvk.create_buffer(ctx, batch_ff_bytes, .VRAM_LOCAL); if !b_ok { moe_cache_destroy(ctx, &mc); return mc, false }
 	mc.tmp_act,   b_ok = cvk.create_buffer(ctx, batch_ff_bytes, .VRAM_LOCAL); if !b_ok { moe_cache_destroy(ctx, &mc); return mc, false }
@@ -162,11 +164,11 @@ moe_cache_init :: proc(
 	mc.cpu_gate    = make([]f32, MAX_BATCH_EXPS * d_ff)
 	mc.cpu_up      = make([]f32, MAX_BATCH_EXPS * d_ff)
 	mc.cpu_act     = make([]f32, MAX_BATCH_EXPS * d_ff)
-	mc.cpu_partial = make([]f32, MAX_PREFILL_TOKENS * d_model)
-	mc.miss_x_host = make([]f32, MAX_PREFILL_ASSIGNS * d_model)
-	mc.miss_g_host = make([]f32, MAX_PREFILL_ASSIGNS * d_ff)
-	mc.miss_u_host = make([]f32, MAX_PREFILL_ASSIGNS * d_ff)
-	mc.miss_y_host = make([]f32, MAX_PREFILL_ASSIGNS * d_model)
+	mc.cpu_partial = make([]f32, max_prefill_tokens * int(d_model))
+	mc.miss_x_host = make([]f32, max_assigns * int(d_model))
+	mc.miss_g_host = make([]f32, max_assigns * int(d_ff))
+	mc.miss_u_host = make([]f32, max_assigns * int(d_ff))
+	mc.miss_y_host = make([]f32, max_assigns * int(d_model))
 	mc.promo_buf   = make([]u8, int(mc.slot_bytes))
 
 	return mc, true
@@ -596,6 +598,55 @@ prefill_cpu_miss_worker :: proc(ctx_raw: rawptr, start, end: int) {
 	}
 }
 
+// Row-parallel CPU miss workers for small batches (e.g. MTP B=4 verify where len(miss_groups) < 8!):
+// Saturates ALL 8 Zen 3 cores even when only 1-4 experts miss in a layer!
+@(private)
+prefill_cpu_miss_gu_row_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^Prefill_CPU_Job)ctx_raw
+	d_model := int(j.mc.d_model)
+	d_ff := int(j.mc.d_ff)
+	cur := start
+	for cur < end {
+		g_i := cur / d_ff
+		r0 := cur % d_ff
+		r1 := min(d_ff, r0 + (end - cur))
+		grp := j.groups[g_i]
+		desc := j.ram_experts[grp.expert_id]
+		x_sl := j.mc.miss_x_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+		g_sl := j.mc.miss_g_host[grp.off * d_ff    : (grp.off + grp.cnt) * d_ff]
+		u_sl := j.mc.miss_u_host[grp.off * d_ff    : (grp.off + grp.cnt) * d_ff]
+		quant.avx2_gemm_packed_rows(desc.gate_fmt, desc.gate_ptr, x_sl, g_sl, d_ff, r0, r1, d_model, grp.cnt)
+		quant.avx2_gemm_packed_rows(desc.up_fmt,   desc.up_ptr,   x_sl, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+		for t in 0 ..< grp.cnt {
+			base := t * d_ff
+			for r in r0 ..< r1 {
+				gv := g_sl[base + r]
+				g_sl[base + r] = (gv / (1.0 + math.exp(-gv))) * u_sl[base + r]
+			}
+		}
+		cur += (r1 - r0)
+	}
+}
+
+@(private)
+prefill_cpu_miss_down_row_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^Prefill_CPU_Job)ctx_raw
+	d_model := int(j.mc.d_model)
+	d_ff := int(j.mc.d_ff)
+	cur := start
+	for cur < end {
+		g_i := cur / d_model
+		r0 := cur % d_model
+		r1 := min(d_model, r0 + (end - cur))
+		grp := j.groups[g_i]
+		desc := j.ram_experts[grp.expert_id]
+		g_sl := j.mc.miss_g_host[grp.off * d_ff    : (grp.off + grp.cnt) * d_ff]
+		y_sl := j.mc.miss_y_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+		quant.avx2_gemm_packed_rows(desc.down_fmt, desc.down_ptr, g_sl, y_sl, d_model, r0, r1, d_ff, grp.cnt)
+		cur += (r1 - r0)
+	}
+}
+
 @(private)
 Prefill_Promo_Item :: struct {
 	expert_id:  u16,
@@ -1006,7 +1057,12 @@ moe_forward_prefill :: proc(
 			ram_experts = ram_experts,
 			groups      = miss_groups[:],
 		}
-		cpu.parallel_for(pool, len(miss_groups), rawptr(&job), prefill_cpu_miss_worker, min_chunk = 1)
+		if len(miss_groups) >= 16 {
+			cpu.parallel_for(pool, len(miss_groups), rawptr(&job), prefill_cpu_miss_worker, min_chunk = 1)
+		} else {
+			cpu.parallel_for(pool, len(miss_groups) * d_ff,    rawptr(&job), prefill_cpu_miss_gu_row_worker,   min_chunk = 32)
+			cpu.parallel_for(pool, len(miss_groups) * d_model, rawptr(&job), prefill_cpu_miss_down_row_worker, min_chunk = 64)
+		}
 
 		// Scatter-add weighted miss outputs into cpu_partial[0 .. batch_b * d_model)
 		part_sl := mc.cpu_partial[:batch_b * d_model]

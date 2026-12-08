@@ -736,27 +736,29 @@ static void dequant_row_avx2(uint32_t fmt, const uint8_t *w, float *dst, uint32_
     }
 }
 
-// Multi-token AVX2 GEMM: unpacks each weight row ONCE into L1D and computes dots against all `batch_m` inputs!
-// X layout: [batch_m, cols] contiguous. Y layout: [batch_m, rows] contiguous.
-void chud_avx2_gemm_packed(
+// Multi-token AVX2 GEMM over row range [row_start, row_end): unpacks each weight row ONCE into L1D!
+// X layout: [batch_m, cols] contiguous. Y layout: [batch_m, total_rows] contiguous.
+void chud_avx2_gemm_packed_rows(
     uint32_t format_id,
     const void *w_base,
     const float *X,
     float *Y,
-    uint32_t rows,
+    uint32_t total_rows,
+    uint32_t row_start,
+    uint32_t row_end,
     uint32_t cols,
     uint32_t batch_m
 ) {
-    if (batch_m == 0) return;
+    if (batch_m == 0 || row_start >= row_end) return;
     if (batch_m == 1) {
-        chud_avx2_gemv_rows(format_id, w_base, X, Y, 0, rows, cols, 1.0f, 0);
+        chud_avx2_gemv_rows(format_id, w_base, X, Y, row_start, row_end, cols, 1.0f, 0);
         return;
     }
     const uint8_t *base = (const uint8_t *)w_base;
     const size_t stride = format_row_bytes(format_id, cols);
     float w_row[4096]; // fits in L1D (up to cols=4096)
 
-    for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t r = row_start; r < row_end; ++r) {
         dequant_row_avx2(format_id, base + (size_t)r * stride, w_row, cols);
         uint32_t t = 0;
         for (; t + 3 < batch_m; t += 4) {
@@ -773,10 +775,10 @@ void chud_avx2_gemm_packed(
                 a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + c), a2);
                 a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + c), a3);
             }
-            Y[(size_t)(t + 0) * rows + r] = hsum256_ps(a0);
-            Y[(size_t)(t + 1) * rows + r] = hsum256_ps(a1);
-            Y[(size_t)(t + 2) * rows + r] = hsum256_ps(a2);
-            Y[(size_t)(t + 3) * rows + r] = hsum256_ps(a3);
+            Y[(size_t)(t + 0) * total_rows + r] = hsum256_ps(a0);
+            Y[(size_t)(t + 1) * total_rows + r] = hsum256_ps(a1);
+            Y[(size_t)(t + 2) * total_rows + r] = hsum256_ps(a2);
+            Y[(size_t)(t + 3) * total_rows + r] = hsum256_ps(a3);
         }
         for (; t + 1 < batch_m; t += 2) {
             const float *x0 = X + (size_t)(t + 0) * cols;
@@ -787,8 +789,8 @@ void chud_avx2_gemm_packed(
                 a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + c), a0);
                 a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + c), a1);
             }
-            Y[(size_t)(t + 0) * rows + r] = hsum256_ps(a0);
-            Y[(size_t)(t + 1) * rows + r] = hsum256_ps(a1);
+            Y[(size_t)(t + 0) * total_rows + r] = hsum256_ps(a0);
+            Y[(size_t)(t + 1) * total_rows + r] = hsum256_ps(a1);
         }
         for (; t < batch_m; ++t) {
             const float *xt = X + (size_t)t * cols;
@@ -796,7 +798,19 @@ void chud_avx2_gemm_packed(
             for (uint32_t c = 0; c < cols; c += 8) {
                 a = _mm256_fmadd_ps(_mm256_loadu_ps(w_row + c), _mm256_loadu_ps(xt + c), a);
             }
-            Y[(size_t)t * rows + r] = hsum256_ps(a);
+            Y[(size_t)t * total_rows + r] = hsum256_ps(a);
         }
     }
+}
+
+void chud_avx2_gemm_packed(
+    uint32_t format_id,
+    const void *w_base,
+    const float *X,
+    float *Y,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch_m
+) {
+    chud_avx2_gemm_packed_rows(format_id, w_base, X, Y, rows, 0, rows, cols, batch_m);
 }

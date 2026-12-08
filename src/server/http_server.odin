@@ -26,6 +26,7 @@ Server_Config :: struct {
 	port:        int,
 	model_alias: string,
 	is_qwen4:    bool,
+	mtp_draft:   int,
 }
 
 Server_State :: struct {
@@ -505,19 +506,96 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			break
 		}
 
-		// Advance model state by 1 token (keeping live_tokens in exact sync for next-turn prefix reuse!)
-		if st.cfg.is_qwen4 {
+		// Advance model state (using MTP speculative step when enabled!)
+		if st.cfg.is_qwen4 && st.q4.mtp_enabled && st.cfg.mtp_draft > 0 {
+			rem_after := max_gen - gen_count
+			k_step := min(st.cfg.mtp_draft, max(0, rem_after - 1))
+			sres, sok := model.qwen4_mtp_step(
+				st.ctx, st.qb, st.pool, st.q4, &sampler, next_id, pos, k_step,
+				st.tok.eos_id, st.tok.im_end_id, st.tok.has_im_tokens,
+			)
+			if !sok do break
+			for ci in 0 ..< sres.n_committed {
+				append(&st.live_tokens, sres.committed[ci])
+			}
+			pos += u32(sres.n_committed)
+
+			stop_early := false
+			for j in 1 ..< sres.n_committed {
+				acc_id := sres.committed[j]
+				if acc_id == st.tok.eos_id || (st.tok.has_im_tokens && acc_id == st.tok.im_end_id) {
+					finish_reason = "stop"
+					stop_early = true
+					break
+				}
+				acc_piece := tokenizer.decode_token(st.tok, acc_id, context.temp_allocator)
+				gen_count += 1
+
+				acc_hit_stop := false
+				if max_stop_len > 0 {
+					for bi in 0 ..< len(acc_piece) do append(&stop_tail, acc_piece[bi])
+					ts := string(stop_tail[:])
+					for stp in req.stop {
+						if strings.contains(ts, stp) {
+							acc_hit_stop = true
+							break
+						}
+					}
+					if len(stop_tail) > max_stop_len * 2 {
+						shift_buf(&stop_tail, len(stop_tail) - max_stop_len * 2)
+					}
+				}
+				clear(&events)
+				if !acc_hit_stop {
+					stream_parser_feed(&parser, acc_piece, &events)
+				}
+				for ev in events {
+					if req.stream {
+						if !emit_sse_event(sock, cmpl_id, now_s, model_name, ev) {
+							client_alive = false
+							break
+						}
+					} else {
+						switch ev.kind {
+						case .REASONING: strings.write_string(&acc_reasoning, ev.text)
+						case .CONTENT:   strings.write_string(&acc_content, ev.text)
+						case .TOOL_CALL:
+							append(&acc_tools, Tool_Call_Info {
+								id        = strings.clone(ev.tool_call.id),
+								name      = strings.clone(ev.tool_call.name),
+								arguments = strings.clone(ev.tool_call.arguments),
+							})
+						}
+					}
+				}
+				if !client_alive || acc_hit_stop {
+					stop_early = true
+					break
+				}
+				if gen_count >= max_gen {
+					finish_reason = "length"
+					stop_early = true
+					break
+				}
+			}
+			if stop_early || pos >= u32(max_ctx) {
+				break
+			}
+			next_id = sres.next_cur_tok
+		} else if st.cfg.is_qwen4 {
 			if !model.qwen4_forward_token(st.ctx, st.qb, st.pool, st.q4, next_id, pos, true) {
 				break
 			}
 			append(&st.live_tokens, next_id)
+			pos += 1
+			next_id = model.sample_logits(&sampler, logits)
 		} else {
 			if !model.qwen35_forward_token(st.ctx, st.qb, st.q35, next_id, pos, true) {
 				break
 			}
+			pos += 1
+			next_id = model.sample_logits(&sampler, logits)
 		}
-		pos += 1
-		next_id = model.sample_logits(&sampler, logits)
 
 		// Periodically reset temp allocator during long generations so memory stays flat
 		if (gen_count & 63) == 0 {
@@ -634,10 +712,11 @@ run_http_server :: proc(st: ^Server_State) -> bool {
 	}
 	defer net.close(listen_sock)
 
-	fmt.printf("[server] Listening on http://%s:%d/v1 (model=%s, arch=%s, ctx=%d)\n",
+	fmt.printf("[server] Listening on http://%s:%d/v1 (model=%s, arch=%s, ctx=%d, mtp=%d)\n",
 		st.cfg.host, st.cfg.port, st.cfg.model_alias,
 		"qwen4exp" if st.cfg.is_qwen4 else "qwen35",
-		st.q4.max_ctx if st.cfg.is_qwen4 else st.q35.max_ctx)
+		st.q4.max_ctx if st.cfg.is_qwen4 else st.q35.max_ctx,
+		st.cfg.mtp_draft)
 
 	for {
 		client, _, aerr := net.accept_tcp(listen_sock)

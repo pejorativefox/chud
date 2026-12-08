@@ -31,6 +31,17 @@ foreign avx2 {
 		cols: u32,
 		batch_m: u32,
 	) ---
+	chud_avx2_gemm_packed_rows :: proc(
+		format_id: u32,
+		w_base: rawptr,
+		X: [^]f32,
+		Y: [^]f32,
+		total_rows: u32,
+		row_start: u32,
+		row_end: u32,
+		cols: u32,
+		batch_m: u32,
+	) ---
 }
 
 Gemv_Push :: struct {
@@ -284,6 +295,16 @@ avx2_gemm_packed :: proc(
 	rows, cols, batch_m: int,
 ) {
 	chud_avx2_gemm_packed(u32(format), w_ptr, raw_data(x), raw_data(y), u32(rows), u32(cols), u32(batch_m))
+}
+
+avx2_gemm_packed_rows :: proc(
+	format: Quant_Format,
+	w_ptr: rawptr,
+	x: []f32,
+	y: []f32,
+	total_rows, row_start, row_end, cols, batch_m: int,
+) {
+	chud_avx2_gemm_packed_rows(u32(format), w_ptr, raw_data(x), raw_data(y), u32(total_rows), u32(row_start), u32(row_end), u32(cols), u32(batch_m))
 }
 
 avx2_gemv_row_range :: proc(

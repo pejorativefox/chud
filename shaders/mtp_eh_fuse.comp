@@ -1,0 +1,75 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4 MTP (blk.40) input fusion:
+//   e_norm = RMSNorm(E[b, 0..d_model), enorm_w)            (RMS over d_model=2048)
+//   h_norm = RMSNorm(H[b, 0..hc*d_model), hnorm_w)         (ONE RMS over all hc*d_model=8192!)
+//   EH_OUT[(b*hc + s), 0..2*d_model) = concat(e_norm, h_norm[s*d_model .. (s+1)*d_model))
+// Dispatch: gx = batch_size (B), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbBuf    { float e[]; } E;       // [B * d_model]
+layout(set = 0, binding = 1) readonly buffer HidBuf    { float h[]; } H;       // [B * hc * d_model]
+layout(set = 0, binding = 2) readonly buffer ENormW    { float w[]; } ENORM_W; // [d_model]
+layout(set = 0, binding = 3) readonly buffer HNormW    { float w[]; } HNORM_W; // [hc * d_model]
+layout(set = 0, binding = 4) writeonly buffer EhOutBuf { float o[]; } EH_OUT;  // [B * hc * 2 * d_model]
+
+layout(push_constant) uniform MtpFusePush {
+    uint d_model; // 2048
+    uint hc;      // 4
+    float eps;    // 1e-6
+} pc;
+
+shared float sg_tmp[8];
+shared float sh_inv_e;
+shared float sh_inv_h;
+
+float reduce256(float v, uint tid) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sg_tmp[gl_SubgroupID] = s;
+    barrier();
+    float tot = (tid < 8u) ? sg_tmp[tid] : 0.0;
+    tot = subgroupAdd(tot);
+    return tot;
+}
+
+void main() {
+    uint b   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint hc_dim = pc.hc * pc.d_model;
+
+    uint e_base = b * pc.d_model;
+    float e_ss = 0.0;
+    for (uint i = tid; i < pc.d_model; i += 256u) {
+        float v = E.e[e_base + i];
+        e_ss += v * v;
+    }
+    float e_tot = reduce256(e_ss, tid);
+    if (tid == 0u) sh_inv_e = inversesqrt(e_tot / float(pc.d_model) + pc.eps);
+    barrier();
+
+    uint h_base = b * hc_dim;
+    float h_ss = 0.0;
+    for (uint i = tid; i < hc_dim; i += 256u) {
+        float v = H.h[h_base + i];
+        h_ss += v * v;
+    }
+    float h_tot = reduce256(h_ss, tid);
+    if (tid == 0u) sh_inv_h = inversesqrt(h_tot / float(hc_dim) + pc.eps);
+    barrier();
+
+    float inv_e = sh_inv_e;
+    float inv_h = sh_inv_h;
+    uint out_stride = 2u * pc.d_model;
+
+    for (uint i = tid; i < pc.d_model; i += 256u) {
+        float en = E.e[e_base + i] * inv_e * ENORM_W.w[i];
+        for (uint s = 0u; s < pc.hc; ++s) {
+            uint h_off = s * pc.d_model + i;
+            float hn = H.h[h_base + h_off] * inv_h * HNORM_W.w[h_off];
+            uint o_base = (b * pc.hc + s) * out_stride;
+            EH_OUT.o[o_base + i]              = en;
+            EH_OUT.o[o_base + pc.d_model + i] = hn;
+        }
+    }
+}

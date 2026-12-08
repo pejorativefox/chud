@@ -207,3 +207,94 @@ Quant_Linear_VTable :: struct {
 ### Manual Verification
 - Run `./chud --vk-validation --test-quant` to confirm zero Vulkan synchronization hazards or out-of-bounds descriptor accesses.
 - Compare coherent multi-turn text generation output on `darksun` against your current `llama-server` instance.
+
+---
+
+## Active Handoff: Qwen4 `blk.40` MTP Speculative Decoding (Gitea Issue #1)
+
+**Session Handoff Snapshot (2026-12-08)**
+- **Repo:** `/home/daspork/repos/chud` on `main` (HEAD `2f00a96`, **dirty / uncommitted** with working MTP v2 implementation).
+- **Goal:** Implement & optimize Qwen4 `blk.40` Multi-Token Prediction (MTP) speculative decoding (Gitea issue #1: `https://pjfox.xyz/git/daspork/chud/issues/1`) to beat `llama.cpp` 3-token MTP (~45 tok/s) and reach **~50–65+ tok/s** on `Qwen4-35B-A3B-UD-IQ2_XS` @ 131k ctx on `darksun`.
+- **Completed & Pushed Prior Milestones (`origin/main`):**
+  - `2b128c5`: Phases 1–3 (Vulkan 1.3 Wave32 + ReBAR, multi-shard GGUF loader, 14-format GPU/AVX2 Quant Backend, Hybrid MoE VRAM LRU Cache, `Qwen3.5-4B` 32/32 exact match, `Qwen4-35B-A3B` 131k ctx).
+  - `0091e7b`: Batched `B=256` prefill (`8x16` XOR-swizzled LDS-tiled Wave32 GEMM, VGPR-resident DeltaNet, expert-grouped hybrid MoE prefill + batched async pre-promotion -> `158.8–184.6 tok/s`, beating `llama-completion` b12977 by +73.6%).
+  - `b18ed9a`: OpenAI HTTP/SSE server (`--serve --port 8095 --alias qwen4-35b`), exact Qwen4 chat template + canonical sorted-key `<tools>` JSON + XML `<tool_call>` parser, 3-level prefix cache, batched QSA sparse prefill (`pos >= 2052`), `pi` agent integration (`~/.pi/agent/models.json` `local-chud`).
+  - `2f00a96`: FlashDecoding Split-K + GQA-grouped Wave32 QSA attention (`qsa_attn_split.comp` / `qsa_attn_reduce.comp`), boosting 2,391-tok sparse context decode `18.72 -> 32.30 tok/s` (+72.5%).
+- **Strict Boundary:** NEVER read `/home/daspork/models/exl3-vulkan/src/models/qwen4exp.cpp`. (Reading GGUF headers in `~/models` and fetching public upstream `ggml-org/llama.cpp` is fine.)
+- **Build Note (Sandbox):** Shaders (`glslangValidator`), AVX2 C kernels (`gcc`), and Vulkan self-tests (`--test-vk`, `--test-quant`, `--test-moe-cache`) run inside the sandbox. `odin` (`/home/daspork/repos/Odin/odin`) and `/home/daspork/models/...` are outside the workspace sandbox mount, so run `odin build src -out:chud -o:speed -no-bounds-check -extra-linker-flags:"-lm -lpthread"` and model runs with `BypassSandbox: true`.
+
+### 1. What Is Already Implemented & Verified Working (Uncommitted)
+
+**Modified / New Files:**
+- **New:**
+  - `shaders/mtp_eh_fuse.comp` — RMSNorm `enorm` (2048), single RMSNorm `hnorm` over all 8192 floats of trunk `res_hc`, concat `[e_norm ; h_norm[s]]` -> `[B*4, 4096]`
+  - `src/model/qwen4_mtp.odin` — `qwen4_mtp_load_head`, `qwen4_mtp_destroy`, `qwen4_mtp_forward_block`, `qwen4_mtp_sync_trunk_batch`, `qwen4_restore_verify_ckpt`, `qwen4_mtp_step`
+- **Modified:**
+  - `shaders/{deltanet_conv1d,deltanet_step,ple_conv_add,qsa_pool_update}.comp` — GPU verify checkpoint writes via `save_ckpts` + `CKPT` binding
+  - `src/model/qwen35.odin` — updated dummy checkpoint bindings for `deltanet_*`
+  - `src/model/sampler.odin` — lossless speculative rejection sampling (`Sampler_Dist`, `build_sampler_dist`, `sample_from_dist`, `verify_draft_probabilistic`)
+  - `src/model/qwen4.odin` — `blk.40` loader, `ckpt_pool` (252.5 MiB for `MTP_MAX_DRAFT=4`), dedicated 128 MiB `mtp_moe_cache` (`~75` `Q4_K` slots, restoring all **3,001** trunk slots in `m.moe_cache`), `qwen4_forward_batch_ext`, MTP snapshot save/restore (`mtp_pending_h`, `mtp_idx_ring`)
+  - `src/cpu/avx2_kernels.c`, `src/quant/backend.odin`, `src/model/moe_cache.odin` — `chud_avx2_gemm_packed_rows` + 8-core row-parallel CPU miss workers when `len(miss_groups) < 16`
+  - `src/main.odin` — `--mtp <N>` (default `3`, `0` to disable) + per-phase `[mtp]` timing printout
+  - `src/server/http_server.odin` — wired MTP decode path into `--serve`
+
+**Verified Passing on Current Binary (`./chud`):**
+- `./chud --test-vk` — **PASS**
+- `./chud --test-quant --threads 8` — **PASS** (all 14 formats + `IQ4_NL` PLE)
+- `./chud --test-moe-cache --moe-cache-mib 256 --threads 8` — **PASS** (`637.7 us/lyr`)
+- `Qwen4-35B-A3B-UD-IQ2_XS` @ 131k ctx, 3072 MiB cache, `--mtp 3`:
+  - Loads in **370 ms**, **3,001 trunk slots** restored (`TOTAL=6193.6 MiB` + 128 MiB `mtp_moe_cache`, ~1.8 GiB headroom on 8 GB VRAM).
+  - Trunk MoE GPU hit rate restored to **85.2%** (`avg_gpu=6.9ms/tok`, `avg_cpu=5.2ms/tok`, CPU misses fully hidden behind GPU).
+  - Verified **67–81.5% acceptance rate (`3.00–3.44 tok/step`)** on chat/code prompts in v1 runs.
+
+### 2. Current Profiling Findings (Why Decode Is Still `24.4 tok/s` Instead of `55+ tok/s`)
+
+Latest benchmark (`UD-IQ2_XS`, 131k ctx, 147-tok raw completion prompt + 256 tok decode, `--mtp 3 --greedy --bench`):
+```text
+[perf] prefill: 147 tok in 1390.7 ms (105.70 tok/s) | decode: 256 tok in 10452.9 ms (24.40 tok/s)
+[mtp]  steps=112 | drafted=333 | accepted=142 (42.6%) | avg_tok/step=2.27 | draft=9.3ms verify=82.4ms rb=0.4ms catchup=1.0ms /step
+[moe]  routed=189760 | gpu_hits=161650 (85.2%) | cpu_misses=28110 | promotions=5634 | evictions=2633 | avg_gpu=6.9ms/tok avg_cpu=5.2ms/tok
+```
+
+**The Bottleneck Is Overwhelmingly `verify = 82.4 ms/step` for `B = 4` tokens** (`rb = 0.4 ms` and `catchup = 1.0 ms` are already negligible):
+- Compare against `B = 1` decode (`~29.5 ms/tok` = `33.9 tok/s`):
+  - `B = 1` MoE GPU = `~9.1 ms`, non-MoE trunk = `~20.4 ms`.
+  - `B = 4` MoE GPU = `6.9 ms/tok * 4 = 27.6 ms/step`, **non-MoE trunk = `82.4 - 27.6 = 54.8 ms/step` (`2.69x` of `B = 1`!)**.
+- Target: cut `verify` from **`82.4 ms` -> `~38–45 ms`** and `draft` from **`9.3 ms` -> `~5–6 ms`**. At `45–50 ms/step`:
+  - `2.27 tok/step` (raw prompt) -> **`~46–50 tok/s`**
+  - `3.00–3.20 tok/step` (`--chat` / code prompts) -> **`~60–70 tok/s`**!
+
+### 3. Root Causes Identified & Concrete Optimization Plan (Start Here!)
+
+1. **`use_gemm` threshold in `src/quant/backend.odin:151` (`batch_size > 1`):**
+   - Currently `use_gemm := (batch_size > 1) && (len(vt.gemm_shader) > 0)` forces our `8x16` LDS-tiled `gemm_*` kernels for `B = 2, 3, 4`!
+   - Those `gemm_*` shaders allocate **16 FP32 accumulators/thread**, load a full **16 KB LDS tile** with `barrier()` per K-block, launch **2x fewer workgroups** (`rows/8` vs `rows/4`), and execute 16-wide FMA loops when only 2–4 tokens exist (75–87.5% wasted work + massive VGPR/occupancy drop).
+   - This hits EVERY dense projection (`hc_*`, `attn_qkv_gate`, `dn_ssm_out`, `attn_q/k/v/output`, `output.weight` `248,320x2048` `Q6_K`) AND every `moe_forward_prefill` hit group with `hg.cnt == 2..4`!
+   - **Action:**
+     1. First instrument `qwen4_forward_batch_ext` at `B = 4` (dense/HC/DeltaNet, QSA, MoE, `save_verify_ckpts`, `output.weight` `Q6_K`, readback) to see exact ms per component.
+     2. Test raising `use_gemm` threshold (e.g. `batch_size >= 8`) vs adding a dedicated small-batch **`4x4` register-only Wave32 micro-GEMM** (`gemv4_*` or specialized `B <= 4` path: zero 16 KB LDS, 1 weight load reused across `B <= 4` tokens in VGPRs, `rows/4` workgroups for full 40-CU occupancy!).
+2. **`output.weight` (`248,320 x 2048` `Q6_K`) at `B = 4`:**
+   - With `--mtp 3`, `compute_all_logits = true` evaluates `output.weight` (`~160 MiB`) for `B = 4` tokens. Plain `gemv_q6_k` (`gz = 4`) reads `output.weight` **4 times (`640 MiB`)**, whereas a `B <= 4` weight-reusing kernel reads `160 MiB` **ONCE** (saving `~3–6 ms` on `output.weight` alone, and similarly across all 40 layers of dense `Q8_0`/`Q4_K`/`Q5_K`/`IQ2_XS` weights).
+3. **`save_verify_ckpts` overhead inside `shaders/deltanet_step.comp`:**
+   - Verify whether saving `3 * 60 MiB = 180 MiB` of DeltaNet recurrent state checkpoints during `B = 4` verify adds noticeable latency, and check store coalescing in `deltanet_step.comp`.
+4. **`moe_forward_prefill` at `B = 4` (`src/model/moe_cache.odin:688-1108`) & Split-K QSA at `B <= 5` (`src/model/qwen4.odin:1103`):**
+   - Use the `B <= 4` weight-reusing kernel for `hg.cnt = 2..4` hit groups (avoiding both 16-wide LDS `gemm_*` waste and repeated weight reads) and trim redundant dispatches/barriers at small `B`.
+   - Extend Split-K FlashDecoding (`qsa_attn_split` / `qsa_attn_reduce`) from `batch_b == 1` to `batch_b <= 5` (adding batch dimension to `qsa_split_buf` / `qsa_reduce`) so **2k–131k sparse context** stays fast under MTP.
+5. **Fuse extra `vkQueueSubmit` round-trips in `src/model/qwen4_mtp.odin` (`draft = 9.3 ms/step`):**
+   - Fuse `mtp_res_hc_buf -> mtp_draft_h_buf` and `idx_raw_ring -> mtp_ring_save_buf` copies into `qwen4_mtp_forward_block`'s final command buffer (eliminating 4+ extra submits/step).
+   - Fuse `mtp_pending_h_buf` copy + `mtp_ring_save_buf` restore into `qwen4_restore_verify_ckpt` (1 submit instead of 2).
+6. **Tune default `--mtp K` (`K = 2, 3, 4`):**
+   - Benchmark `--mtp 0`, `2`, `3`, `4` on both raw completion and `--chat` / coding prompts (where acceptance is 67–81%) to choose the fastest default on `darksun`.
+
+### 4. Remaining Verification Before Commit & Closing Issue #1
+1. **Parity & Regression Tests:**
+   - `--test-vk`, `--test-quant --threads 8`, `--test-moe-cache --moe-cache-mib 256 --threads 8`.
+   - `Qwen3.5-4B` greedy 32/32 exact match vs `llama.cpp` (verifies `qwen35.odin` `deltanet_*` binding changes).
+   - `Qwen4-35B-A3B-UD-IQ2_XS` & `UD-IQ3_XXS`: greedy parity (`--mtp 0` vs `--mtp 3`, plus `--kv-f16`).
+2. **Benchmarks (Warm):**
+   - 158+512-tok (`UD-IQ2_XS` & `UD-IQ3_XXS`, `--mtp 0` vs `--mtp 3`, `--chat` and raw) vs `llama-completion` b12977.
+   - 2,400-tok sparse context (`--mtp 3`) verifying Split-K QSA stays fast under MTP.
+3. **Live `--serve` + `pi` Agent Verification:**
+   - Test `--serve --mtp 3` streaming SSE + tool calls + 3-level prefix cache (`live_tokens`, `prev_prompt_snap`, `sys_snap`) across multi-turn requests.
+4. **Cleanup & Docs:**
+   - Remove `/tmp/mtp0.txt` and `/tmp/mtp3.txt`, update walkthrough, and commit/push + close Gitea issue #1 when requested.

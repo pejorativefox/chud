@@ -40,6 +40,7 @@ CLI_Args :: struct {
 	host:          string,
 	port:          int,
 	alias:         string,
+	mtp_draft:     int,
 }
 
 parse_args :: proc() -> CLI_Args {
@@ -53,6 +54,7 @@ parse_args :: proc() -> CLI_Args {
 		top_k         = 20,
 		host          = "127.0.0.1",
 		port          = 8095,
+		mtp_draft     = 3,
 	}
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -83,6 +85,8 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.port, _ = strconv.parse_int(args[i]) }
 		case "--alias":
 			if i + 1 < len(args) { i += 1; a.alias = args[i] }
+		case "--mtp":
+			if i + 1 < len(args) { i += 1; a.mtp_draft, _ = strconv.parse_int(args[i]) }
 		case "--model":
 			if i + 1 < len(args) { i += 1; a.model_path = args[i] }
 		case "--prompt":
@@ -119,8 +123,8 @@ print_usage :: proc() {
 	fmt.println("  ./chud --test-vk [--vk-validation]")
 	fmt.println("  ./chud --test-quant")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
-	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--kv-f16] [--ctx-size 4096] [--chat] [--bench]")
-	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--threads 8]")
+	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench]")
+	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8]")
 }
 
 run_test_vk :: proc(ctx: ^cvk.Context) -> bool {
@@ -337,14 +341,15 @@ run_model_qwen4 :: proc(
 	defer cpu.pool_destroy(pool)
 
 	cache_mib := args.moe_cache_mib if args.moe_cache_mib_set else 3072
-	m, m_ok := model.qwen4_load(ctx, g, args.ctx_size, cache_mib, args.kv_f16)
+	mtp_k := clamp(args.mtp_draft, 0, model.MTP_MAX_DRAFT)
+	m, m_ok := model.qwen4_load(ctx, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0))
 	if !m_ok do return false
 	defer model.qwen4_destroy(ctx, &m)
 
 	if args.serve {
 		alias := args.alias if len(args.alias) > 0 else "qwen4-35b"
 		st := server.Server_State {
-			cfg         = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = true},
+			cfg         = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = true, mtp_draft = mtp_k if m.mtp_enabled else 0},
 			ctx         = ctx,
 			qb          = qb,
 			tok         = tok,
@@ -400,11 +405,41 @@ run_model_qwen4 :: proc(
 		if gen_count >= args.max_tokens || pos >= m.max_ctx {
 			break
 		}
-		if !model.qwen4_forward_token(ctx, qb, pool, &m, next_id, pos, true) {
-			return false
+
+		if m.mtp_enabled && mtp_k > 0 {
+			rem_after := args.max_tokens - gen_count
+			k_step := min(mtp_k, max(0, rem_after - 1))
+			sres, sok := model.qwen4_mtp_step(
+				ctx, qb, pool, &m, &sampler, next_id, pos, k_step,
+				tok.eos_id, tok.im_end_id, tok.has_im_tokens,
+			)
+			if !sok do return false
+			pos += u32(sres.n_committed)
+
+			hit_stop := false
+			for j in 1 ..< sres.n_committed {
+				acc_id := sres.committed[j]
+				acc_piece := tokenizer.decode_token(tok, acc_id)
+				if !args.bench {
+					fmt.print(acc_piece)
+				}
+				gen_count += 1
+				if acc_id == tok.eos_id || (tok.has_im_tokens && acc_id == tok.im_end_id) || gen_count >= args.max_tokens {
+					hit_stop = true
+					break
+				}
+			}
+			if hit_stop || pos >= m.max_ctx {
+				break
+			}
+			next_id = sres.next_cur_tok
+		} else {
+			if !model.qwen4_forward_token(ctx, qb, pool, &m, next_id, pos, true) {
+				return false
+			}
+			pos += 1
+			next_id = model.sample_logits(&sampler, m.logits_host)
 		}
-		pos += 1
-		next_id = model.sample_logits(&sampler, m.logits_host)
 	}
 	dec_ms := time.duration_milliseconds(time.since(t_dec))
 	if !args.bench {
@@ -418,6 +453,15 @@ run_model_qwen4 :: proc(
 	dec_tps := f64(dec_toks) / max(dec_ms / 1000.0, 1e-6)
 	fmt.printf("[perf] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s)\n",
 		len(prompt_ids), pre_ms, pre_tps, gen_count, dec_ms, dec_tps)
+	if m.mtp_enabled && m.mtp_stats.steps > 0 {
+		ms := m.mtp_stats
+		acc_pct := 100.0 * f64(ms.total_accepted) / f64(max(ms.total_drafted, 1))
+		tok_per_step := f64(ms.total_accepted + ms.steps) / f64(ms.steps)
+		sf := f64(ms.steps) * 1000.0
+		fmt.printf("[mtp]  steps=%d | drafted=%d | accepted=%d (%.1f%%) | avg_tok/step=%.2f | draft=%.1fms verify=%.1fms rb=%.1fms catchup=%.1fms /step\n",
+			ms.steps, ms.total_drafted, ms.total_accepted, acc_pct, tok_per_step,
+			ms.draft_us / sf, ms.verify_us / sf, ms.rollback_us / sf, ms.catchup_us / sf)
+	}
 	fmt.printf("[moe]  routed=%d | gpu_hits=%d (%.1f%%) | cpu_misses=%d | promotions=%d | evictions=%d | avg_gpu=%.1fms/tok avg_cpu=%.1fms/tok\n",
 		st.total_routed, st.gpu_hits, hit_rate, st.cpu_misses, st.promotions, st.evictions,
 		(st.gpu_time_us / 1000.0) / f64(len(prompt_ids) + dec_toks),
