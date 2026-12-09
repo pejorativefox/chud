@@ -626,6 +626,7 @@ qwen4_mtp_sync_trunk_batch :: proc(
 //   - Restore blk.40 idx_raw_ring to exact pos+0
 @(private)
 qwen4_mtp_finish_verify :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, n_acc: int, need_rollback: bool) -> bool {
+	if need_rollback do cvk.reset_descriptor_pool(ctx)
 	cmd, c_ok := cvk.begin_compute(ctx)
 	if !c_ok do return false
 
@@ -642,9 +643,15 @@ qwen4_mtp_finish_verify :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, n_acc: int, 
 				cp1 := vk.BufferCopy{srcOffset = lyr.dn_conv_ckpt.offset + vk.DeviceSize(n_acc) * csz, dstOffset = lyr.dn_conv_st.offset, size = csz}
 				vk.CmdCopyBuffer(cmd, lyr.dn_conv_ckpt.buf, lyr.dn_conv_st.buf, 1, &cp1)
 
-				rsz := lyr.dn_rec_st.range
-				cp2 := vk.BufferCopy{srcOffset = lyr.dn_rec_ckpt.offset + vk.DeviceSize(n_acc) * rsz, dstOffset = lyr.dn_rec_st.offset, size = rsz}
-				vk.CmdCopyBuffer(cmd, lyr.dn_rec_ckpt.buf, lyr.dn_rec_st.buf, 1, &cp2)
+				rsz_f16 := lyr.dn_rec_st.range / 2
+				src_sl := cvk.Buffer_Slice {
+					buf    = lyr.dn_rec_ckpt.buf,
+					offset = lyr.dn_rec_ckpt.offset + vk.DeviceSize(n_acc) * rsz_f16,
+					range  = rsz_f16,
+				}
+				n_vec4 := u32(lyr.dn_rec_st.range / 16)
+				f16_bufs := [2]cvk.Buffer_Slice{src_sl, lyr.dn_rec_st}
+				if !cvk.cmd_dispatch(ctx, cmd, m.p_f16_to_f32, f16_bufs[:], &n_vec4, size_of(u32), (n_vec4 + 255) / 256, 1, 1) do return false
 			} else {
 				isz := lyr.idx_raw_ring.range
 				cp := vk.BufferCopy{srcOffset = lyr.idx_ring_ckpt.offset + vk.DeviceSize(n_acc) * isz, dstOffset = lyr.idx_raw_ring.offset, size = isz}

@@ -1,0 +1,19 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Vectorized FP16 -> FP32 state restore for DeltaNet MTP verify checkpoints.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer SrcF16 { f16vec4 s[]; } SRC;
+layout(set = 0, binding = 1) writeonly buffer DstF32 { vec4    d[]; } DST;
+
+layout(push_constant) uniform F16ToF32Push {
+    uint n_vec4;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_vec4) return;
+    DST.d[i] = vec4(SRC.s[i]);
+}

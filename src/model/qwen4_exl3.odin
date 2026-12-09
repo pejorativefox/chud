@@ -384,7 +384,7 @@ qwen4_load_exl3 :: proc(
 
 	m.weight_pool = cvk.slab_init(.VRAM_LOCAL, 512 * 1024 * 1024)
 	m.state_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
-	m.ckpt_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
+	m.ckpt_pool = cvk.slab_init(.VRAM_LOCAL, 144 * 1024 * 1024)
 	_, has_mtp_head := safetensors.get_tensor(sf, "mtp.fc_embedding.weight")
 	m.has_mtp = has_mtp_head
 	m.mtp_enabled = enable_mtp && m.has_mtp
@@ -414,6 +414,7 @@ qwen4_load_exl3 :: proc(
 	m.p_qsa_reduce,     p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_mtp_fuse,       p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_logits_argmax,  p_ok = cvk.get_pipeline(ctx, "logits_argmax",    2, size_of(u32),      true); if !p_ok do return m, false
+	m.p_f16_to_f32,     p_ok = cvk.get_pipeline(ctx, "f16_to_f32",       2, size_of(u32),      true); if !p_ok do return m, false
 	m.p_logits_topk,    p_ok = cvk.get_pipeline(ctx, "logits_topk",      2, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_logits_penalty, p_ok = cvk.get_pipeline(ctx, "logits_penalty",   2, 4 * size_of(u32),  true); if !p_ok do return m, false
 
@@ -522,7 +523,7 @@ qwen4_load_exl3 :: proc(
 			lyr.dn_rec_st,     u_ok = cvk.slab_alloc(ctx, &m.state_pool, dn_rec_bytes);  if !u_ok do return m, false
 			if m.mtp_enabled {
 				lyr.dn_conv_ckpt, u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * dn_conv_bytes); if !u_ok do return m, false
-				lyr.dn_rec_ckpt,  u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * dn_rec_bytes);  if !u_ok do return m, false
+				lyr.dn_rec_ckpt,  u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * (dn_rec_bytes / 2));  if !u_ok do return m, false
 			}
 		} else {
 			lyr.attn_q,      u_ok = sf_upload_exl3_tv(ctx,  &m.weight_pool, sf, fmt.tprintf("%s.self_attn.q_proj", lp)); if !u_ok do return m, false

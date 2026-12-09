@@ -49,7 +49,7 @@ Qwen4_Layer :: struct {
 	dn_conv_st:       cvk.Buffer_Slice,  // [3 * 8192] F32
 	dn_rec_st:        cvk.Buffer_Slice,  // [32 * 128 * 128] F32
 	dn_conv_ckpt:     cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 3 * 8192] F32
-	dn_rec_ckpt:      cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 32 * 128 * 128] F32
+	dn_rec_ckpt:      cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 32 * 128 * 128] F16
 
 	// QSA Full Attention + Block Indexer weights & caches (when !is_recurrent)
 	attn_q:           quant.Tensor_View, // [8192, 2048]
@@ -215,6 +215,7 @@ Qwen4_Model :: struct {
 	p_qsa_reduce:      cvk.Compute_Pipeline,
 	p_mtp_fuse:        cvk.Compute_Pipeline,
 	p_logits_argmax:   cvk.Compute_Pipeline,
+	p_f16_to_f32:      cvk.Compute_Pipeline,
 	p_logits_topk:     cvk.Compute_Pipeline,
 	p_logits_penalty:  cvk.Compute_Pipeline,
 }
@@ -276,7 +277,7 @@ qwen4_load :: proc(
 
 	m.weight_pool = cvk.slab_init(.VRAM_LOCAL, 512 * 1024 * 1024)
 	m.state_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
-	m.ckpt_pool = cvk.slab_init(.VRAM_LOCAL, 256 * 1024 * 1024)
+	m.ckpt_pool = cvk.slab_init(.VRAM_LOCAL, 144 * 1024 * 1024)
 	m.has_mtp = (nextn >= 1)
 	m.mtp_enabled = enable_mtp && m.has_mtp
 	defer if !ok {
@@ -305,6 +306,7 @@ qwen4_load :: proc(
 	m.p_qsa_reduce,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_mtp_fuse,      p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_logits_argmax,  p_ok = cvk.get_pipeline(ctx, "logits_argmax",    2, size_of(u32),      true); if !p_ok do return m, false
+	m.p_f16_to_f32,     p_ok = cvk.get_pipeline(ctx, "f16_to_f32",       2, size_of(u32),      true); if !p_ok do return m, false
 	m.p_logits_topk,    p_ok = cvk.get_pipeline(ctx, "logits_topk",      2, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_logits_penalty, p_ok = cvk.get_pipeline(ctx, "logits_penalty",   2, 4 * size_of(u32),  true); if !p_ok do return m, false
 
@@ -413,7 +415,7 @@ qwen4_load :: proc(
 			lyr.dn_rec_st,     u_ok = cvk.slab_alloc(ctx, &m.state_pool, dn_rec_bytes);                      if !u_ok do return m, false
 			if m.mtp_enabled {
 				lyr.dn_conv_ckpt, u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * dn_conv_bytes); if !u_ok do return m, false
-				lyr.dn_rec_ckpt,  u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * dn_rec_bytes);  if !u_ok do return m, false
+				lyr.dn_rec_ckpt,  u_ok = cvk.slab_alloc(ctx, &m.ckpt_pool, vk.DeviceSize(MTP_MAX_DRAFT) * (dn_rec_bytes / 2));  if !u_ok do return m, false
 			}
 		} else {
 			lyr.attn_q,      u_ok = q4_upload_tv(ctx,  &m.weight_pool, g, tn(l, "attn_q.weight"));      if !u_ok do return m, false

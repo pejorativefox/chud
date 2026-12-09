@@ -438,3 +438,8 @@ Follow-up to commit `9e1873c` (tiered VRAM cache, single-scale `Q8_K`, 2-row `_r
      - `CHUD_MTP_DRAFT_VOCAB=32768`: `draft = 3.2 ms/step`, `50.9%` accept (`2.52 tok/step`), `57.34 tok/s` (**+7.6%**)
      - `CHUD_MTP_DRAFT_VOCAB=65536` (**default**): `draft = 3.7 ms/step`, `50.2%` accept (`2.50 tok/step`), **`57.85 tok/s`** (**+8.5%**)
      - `CHUD_MTP_DRAFT_VOCAB=98304`: `draft = 4.3 ms/step`, `52.0%` accept (`2.56 tok/step`), **`58.46 tok/s`** (**+9.7%**)
+6. **Phase 5d: FP16 DeltaNet Verify Checkpoints (`shaders/deltanet_step.comp`, `shaders/f16_to_f32.comp`, `src/model/qwen4*.odin`, `run-qwen4-iq3.sh`) — DONE & VERIFIED (2026-12-09):**
+   - [x] Stored `dn_rec_ckpt` (30 DeltaNet layers × `MTP_MAX_DRAFT=4` × `32×128×128`) in FP16 (`float16_t`), halving verify checkpoint VRAM writes (`180 -> 90 MiB/step`) and shrinking `ckpt_pool` from **`252.5 MiB -> 132.5 MiB`** (**`-120.0 MiB` VRAM freed** across both GGUF and EXL3 loaders).
+   - [x] Added vectorized `f16vec4 -> vec4` restore shader `shaders/f16_to_f32.comp` in `qwen4_mtp_finish_verify` (`rb = 0.4 ms/step`).
+   - [x] Verified parity (`--parity-check --mtp 3 --max-tokens 128` on `UD-IQ3_XXS`: `B=1 vs B=4` `argmax_agree=124/128`, `mean_pos_max=1.0028` vs `B=1` noise floor `123/128`, `mean_pos_max=1.0067`).
+   - [x] Reclaimed `+128 MiB` into MoE cache (`run-qwen4-iq3.sh`: `2560 -> 2688 MiB` @ 256k = `1,939 -> 2,051` slots at `6,824.6 MiB` total VRAM; `3072 -> 3200 MiB` @ 131k = `2,344 -> 2,442` slots at `6,456.8 MiB` total VRAM).
