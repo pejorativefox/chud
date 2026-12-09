@@ -395,3 +395,46 @@ Diagnosed from a real `pi` agent session running `run-qwen4-256k.sh` (`UD-IQ2_XS
 - **BDA-fused EXL3 MoE shader (`moe_gu`/`moe_dn` for EXL3):** eliminate the `~2.7 ms/step` CPU Vulkan command-recording overhead (~1,400 individual `vkCmdDispatch` calls/step) and `down` barriers on EXL3 (~+3–4 tok/s).
 - Expose `--preserve-thinking` / server default control (currently hardcoded `true` in `qwen_chat.odin`).
 - Keep `UD-IQ3_XXS` (`run-qwen4-iq3.sh`) and `EXL3-16GB` (`run-qwen4-exl3.sh` / `run-qwen4-exl3-256k.sh`) as higher-precision alternatives to `UD-IQ2_XS` for long agentic coding sessions.
+
+---
+
+### Phase 5: `UD-IQ3_XXS` Targeted Performance Pass (2026-12-09)
+Follow-up to commit `9e1873c` (tiered VRAM cache, single-scale `Q8_K`, 2-row `_r2` AVX2 for `IQ3_XXS`/`IQ3_S`/`IQ4_XS`, AVX2 SwiGLU). Targets the remaining `UD-IQ3_XXS`-specific bottlenecks where ~30% fewer VRAM cache slots and mixed `IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`Q4_K` experts put heavier pressure on CPU misses and GPU IQ3 kernels:
+
+1. **CPU AVX2 `Q8_K` Miss Kernels (`src/cpu/avx2_kernels.c`) — DONE (compiled cleanly, `-Wall -Wextra`):**
+   - [x] Added `dot_q4_k_q8k_r2_m1` / `dot_q4_k_q8k_r2_m2` (2-row simultaneous `Q4_K`, covering the 25 `Q4_K` MoE tensors in `UD-IQ3_XXS`).
+   - [x] Extended 2-row `_r2` path across all 4 `UD-IQ3_XXS` formats (`IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`) for both `chud_avx2_gemv_q8k_rows` (`--mtp 0` / `B=1` decode misses) and `batch_m == 1, 2` in `chud_avx2_gemm_q8k_indexed_rows` (MTP verify miss groups).
+   - [x] Vectorized `IQ3XXS_GRID` (1 KB) and `IQ3S_GRID` (2 KB) LUT loads with `gather_iq3xxs_grid8` / `gather_iq3s_grid8` (`_mm256_i32gather_epi32`) in `dot_iq3_xxs_q8k*` and `dot_iq3_s_q8k*`.
+2. **GPU IQ3 Wave32 Shaders (`shaders/gemv_iq3_{xxs,s}.comp`, `shaders/gemm_iq3_{xxs,s}.comp`) — DONE (all 129 SPIR-V variants compiled cleanly):**
+   - [x] Deduplicated shared per-block metadata loads (`d`, `aux32`, `sc_nib`, `qhb`, `signs`) into a single coalesced wave-wide `uint16_t` fetch + `subgroupShuffle` (`GL_KHR_shader_subgroup_shuffle`) in `gemv_iq3_xxs.comp`, `gemv_iq3_s.comp`, `gemm_iq3_xxs.comp`, and `gemm_iq3_s.comp` (dropping `IQ3_S` from 5 global loads/block to 2).
+   - [x] Switched `gemm_iq3_xxs.comp` and `gemm_iq3_s.comp` inner 32-token dot loops to packed `f16vec2` FMA (`fma(w_lo.xy, x0.xy, ...)`), scaling by `db` and accumulating in FP32.
+3. **Verification & Benchmark Results (`darksun`, 2026-12-09):**
+   - [x] `./chud --test-quant --threads 8` — **PASS** (all 14 quant formats + `Q8_K` indexed `Q4_K`/`IQ4_XS`/`IQ3_XXS`/`IQ3_S`/`IQ2_XS`/`IQ2_S` + `IQ4_NL` PLE verified; `IQ3_XXS` `gemv=7.63e-06`, `gemm_rel=3.74e-04`, `cpu=7.63e-06`, `Q8_K=3.88e-03`; `IQ3_S` `gemv=7.63e-06`, `gemm_rel=3.79e-04`, `cpu=1.14e-05`, `Q8_K=3.92e-03`).
+   - [x] `./chud --test-moe-cache --moe-cache-mib 256 --threads 8` — **PASS** (`wall=563.4 us/lyr` vs `637.7 us/lyr` baseline, `-11.7%`).
+   - [x] `UD-IQ3_XXS` (`262k ctx`, `2560 MiB` = 1,939 tiered slots, `--chat --mtp 3 --greedy --bench --max-tokens 256`, warm):
+     - `CHUD_SMALLB_PROMO=0`: `40.49 tok/s` (`verify=56.5 ms`, `moe cpu=22.31 ms`)
+     - `CHUD_SMALLB_PROMO=2`: `41.77 tok/s` (`verify=47.4 ms`, `moe cpu=17.02 ms`)
+     - `CHUD_SMALLB_PROMO=3`: `46.75 tok/s` (`verify=45.5 ms`, `moe cpu=16.19 ms`)
+     - `CHUD_SMALLB_PROMO=4`: `44.76 tok/s` (`verify=42.0 ms`, `moe cpu=15.90 ms`)
+     - `CHUD_SMALLB_PROMO=6`: `49.63 tok/s` (`verify=42.7 ms`, `moe cpu=16.98 ms`)
+   - [x] `UD-IQ3_XXS` (`131k ctx`, `3072 MiB` = 2,326 tiered slots, `--max-tokens 512`, warm):
+     - `CHUD_SMALLB_PROMO=2`: **`55.59 tok/s`** (`verify=39.23 ms`, `moe=18.54 ms`, `cpu=15.32 ms`, `wait=0.03 ms`, `72.4%` GPU hits)
+     - `CHUD_SMALLB_PROMO=4`: **`57.28 tok/s`** (`verify=39.02 ms`, `moe=18.40 ms`, `cpu=15.24 ms`, `wait=0.03 ms`, `72.6%` GPU hits)
+   - [ ] Remaining observation: `moe cpu = 15.24 ms/verify` vs `gpu wait = 0.03 ms` — CPU misses remain 39% of `UD-IQ3_XXS` verify time (TinyLFU `admit_rej ~43k` keeps steady-state `promo ~0.6/layer` even at `PROMO=4`).
+4. **Phase 5b: Shrinking the `15.2 ms` CPU Miss Wall (Verified & Measured, 2026-12-09):**
+   - [x] **4-row (`_r4`) AVX2 + Fused `gate + up + SwiGLU` (`src/cpu/avx2_kernels.c`, `src/quant/backend.odin`, `src/model/moe_cache.odin`):** added `dot_{iq3_xxs,iq3_s,iq4_xs,q4_k}_q8k_r4` (4 rows sharing 1 `x_q8` load for `down` & `B=1` decode) and `chud_avx2_gemm_q8k_gu_swiglu_indexed_rows` (computes 2 gate + 2 up rows for `m==1` or 1 gate + 1 up for `m==2` in a single `x_q8` pass + immediate L1D-hot AVX2 SwiGLU).
+   - [x] **Inline `act_q8` quantization (`prefill_cpu_miss_gu_q8_blk_worker` in `src/model/moe_cache.odin`):** when `len(miss_groups)*(d_ff/256) >= 8`, quantizes each 256-row `Q8_K` block inline right after fused `gate+up+SwiGLU`, eliminating 40 mid-layer `quant_x_worker` thread-pool barriers/verify.
+   - [x] **Cost-weighted tiered cache budgeting (`CHUD_TIER_BIAS` in `src/model/moe_cache.odin`, default `0.5`):** weights per-layer tier slot counts by `(max_slot_bytes / slot_bytes)^bias` (`2,326 -> 2,344` slots at `3072 MiB`).
+   - [x] **Ping-pong small-B ephemeral VRAM streaming (`CHUD_SMALLB_EPHEM`, kept opt-in default `0`):** measured `EPHEM=0..4` (`verify = 42.4 / 42.2 / 43.1 / 45.8 / 49.9 ms`): staging memcpy (`+4.7 to +8.1 ms/verify`) + PCIe DMA stall on next layer's `rec`/`attn` (`+1.6 to +5.9 ms`) cost more than Zen 3 AVX2 evaluation because both are DDR4-bandwidth bound. Kept behind `CHUD_SMALLB_EPHEM=N` (default `0`).
+   - [x] **Verification & Benchmark Results (`UD-IQ3_XXS`, 131k ctx, `3072 MiB`, `--max-tokens 512`, `EPHEM=0`):**
+     - `--test-quant`: **PASS** (all 14 formats + `Q8_K` + PLE); `--test-moe-cache`: **PASS** (`wall = 539.5 us/lyr` vs `637.7 us/lyr` pre-Phase-5, **`-15.4%`**).
+     - `CHUD_TIER_BIAS=0.5` (default): **`verify = 38.22 ms/step`** (down from `39.23 ms`, `moe = 18.11 ms`, `cpu = 15.00 ms`, `73.5%` GPU hits, `54.59 tok/s` @ `2.48 tok/step`).
+     - `CHUD_TIER_BIAS=0.0`: `verify = 39.37 ms/step` (`moe = 18.32 ms`, `cpu = 15.20 ms`, `73.3%` GPU hits).
+     - `CHUD_TIER_BIAS=-0.5`: `verify = 39.03 ms/step` (`moe = 16.43 ms`, `cpu = 13.54 ms`, `76.7%` GPU hits).
+5. **Phase 5c: Lossless MTP Draft Vocab Shortlist (`src/model/qwen4_mtp.odin`, `src/model/qwen4.odin`) — DONE & VERIFIED (2026-12-09):**
+   - [x] Truncates `blk.40` draft `output.weight` GEMV + argmax/top-K to `CHUD_MTP_DRAFT_VOCAB` (default **`65536`**, rounded to multiple of 128; `0` = full 248,320 vocab) with **zero extra VRAM** and **100% lossless** full-vocab verification. Cuts `K=3` draft `output.weight` GDDR6 traffic by **75%** (`1.25 GiB -> 313 MiB/step`).
+   - [x] Benchmark (`UD-IQ3_XXS`, 131k ctx, `3072 MiB`, `--chat --mtp 3 --greedy --bench --max-tokens 512`):
+     - `CHUD_MTP_DRAFT_VOCAB=0` (248,320): `draft = 6.7 ms/step`, `50.3%` accept (`2.50 tok/step`), `53.31 tok/s`
+     - `CHUD_MTP_DRAFT_VOCAB=32768`: `draft = 3.2 ms/step`, `50.9%` accept (`2.52 tok/step`), `57.34 tok/s` (**+7.6%**)
+     - `CHUD_MTP_DRAFT_VOCAB=65536` (**default**): `draft = 3.7 ms/step`, `50.2%` accept (`2.50 tok/step`), **`57.85 tok/s`** (**+8.5%**)
+     - `CHUD_MTP_DRAFT_VOCAB=98304`: `draft = 4.3 ms/step`, `52.0%` accept (`2.56 tok/step`), **`58.46 tok/s`** (**+9.7%**)

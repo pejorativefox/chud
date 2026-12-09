@@ -116,6 +116,7 @@ Qwen4_Model :: struct {
 	// Optional blk.40 Multi-Token Prediction (MTP) head
 	has_mtp:                bool,
 	mtp_enabled:            bool,
+	mtp_draft_vocab:        u32, // 0 = uninitialized; env CHUD_MTP_DRAFT_VOCAB (default 65536, 0 = full vocab)
 	mtp_layer:              Qwen4_Layer,
 	mtp_moe_cache:          MoE_Cache, // Dedicated 128 MiB cache for blk.40 Q4_K experts (preserves all 3001 trunk slots!)
 	mtp_eh_proj:            quant.Tensor_View, // [2048, 4096]

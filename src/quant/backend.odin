@@ -69,6 +69,20 @@ foreign avx2 {
 		cols: u32,
 		batch_m: u32,
 	) ---
+	chud_avx2_gemm_q8k_gu_swiglu_indexed_rows :: proc(
+		format_id: u32,
+		gate_base: rawptr,
+		up_base: rawptr,
+		x_q8_pool: rawptr,
+		tok_indices: [^]u16,
+		G_out: [^]f32,
+		U_tmp: [^]f32,
+		total_rows: u32,
+		row_start: u32,
+		row_end: u32,
+		cols: u32,
+		batch_m: u32,
+	) ---
 	chud_avx2_axpy_f32 :: proc(dst: [^]f32, src: [^]f32, weight: f32, n: u32) ---
 	chud_avx2_swiglu_f32 :: proc(gate_io: [^]f32, up: [^]f32, n: u32) ---
 	chud_avx2_exl3_fwht_in :: proc(x: [^]f32, suh_f16: [^]u16, xh_out: [^]f32, cols: u32, batch_m: u32) ---
@@ -557,6 +571,21 @@ avx2_gemm_q8k_indexed_rows :: proc(
 	tptr: [^]u16 = raw_data(tok_indices) if len(tok_indices) > 0 else nil
 	chud_avx2_gemm_q8k_indexed_rows(
 		u32(format), w_ptr, raw_data(x_q8_pool), tptr, raw_data(y),
+		u32(total_rows), u32(row_start), u32(row_end), u32(cols), u32(batch_m),
+	)
+}
+
+avx2_gemm_q8k_gu_swiglu_indexed_rows :: proc(
+	format: Quant_Format,
+	gate_ptr, up_ptr: rawptr,
+	x_q8_pool: []u8,
+	tok_indices: []u16,
+	g_out, u_tmp: []f32,
+	total_rows, row_start, row_end, cols, batch_m: int,
+) {
+	tptr: [^]u16 = raw_data(tok_indices) if len(tok_indices) > 0 else nil
+	chud_avx2_gemm_q8k_gu_swiglu_indexed_rows(
+		u32(format), gate_ptr, up_ptr, raw_data(x_q8_pool), tptr, raw_data(g_out), raw_data(u_tmp),
 		u32(total_rows), u32(row_start), u32(row_end), u32(cols), u32(batch_m),
 	)
 }

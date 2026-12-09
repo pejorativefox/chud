@@ -216,10 +216,13 @@ MoE_Cache :: struct {
 	split_dma:         bool, // submit resident hits before promo copy+DMA (env CHUD_MOE_SPLIT_DMA=0 disables)
 	use_cpu_q8k:       bool, // Zen 3 AVX2 integer Q8_K dot products for CPU MoE misses (env CHUD_CPU_Q8K=0 disables)
 	gpu_ts_enabled:    bool, // per-layer GPU timestamp queries (env CHUD_MOE_TS=1 enables; forces sync wait)
-	ephem_enabled:     bool, // ephemeral VRAM streaming for B>=32 prefill misses (env CHUD_EPHEM_PREFILL=0 disables)
-	ephem_in_flight:   bool,
-	ephem_slots:       int,
-	ephem_buf:         cvk.Buffer,
+	ephem_enabled:        bool, // ephemeral VRAM streaming for prefill & small-B misses (env CHUD_EPHEM_PREFILL=0 disables)
+	ephem_in_flight:      bool,
+	ephem_bank_in_flight: [2]bool,
+	ephem_bank:           int,
+	small_b_ephem:        int,  // max cold misses/layer streamed to ping-pong ephem_buf at 2<=B<8 (env CHUD_SMALLB_EPHEM)
+	ephem_slots:          int,
+	ephem_buf:            cvk.Buffer,
 
 	slab_alloc:        cvk.Slab_Allocator,
 	slots:             []Cache_Slot,
@@ -316,6 +319,13 @@ moe_cache_init :: proc(
 		mc.ephem_enabled = (env != "0") && (budget_mib >= 512 && max_prefill_tokens >= 64)
 		fmt.printf("[moe] ephem_prefill = %v (CHUD_EPHEM_PREFILL)\n", mc.ephem_enabled)
 	}
+	mc.small_b_ephem = 0 // opt-in via CHUD_SMALLB_EPHEM=N (measured net-slower on DDR4+PCIe vs Zen 3 AVX2)
+	if env, found := os.lookup_env("CHUD_SMALLB_EPHEM", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
+			mc.small_b_ephem = v
+			fmt.printf("[moe] small_b_ephem = %d (CHUD_SMALLB_EPHEM)\n", v)
+		}
+	}
 
 	budget_bytes := vk.DeviceSize(budget_mib) * 1024 * 1024
 
@@ -370,16 +380,36 @@ moe_cache_init :: proc(
 		for l in 0 ..< len(mc.layer_tier) do mc.layer_tier[l] = 0
 	}
 
-	// Allocate equal slots-per-layer across all tiers within budget_bytes
-	unit_bytes: vk.DeviceSize = 0
+	// Allocate slots across tiers within budget_bytes.
+	// CHUD_TIER_BIAS controls per-layer slot weighting by (max_slot_bytes / slot_bytes)^bias:
+	//   0.0 = equal slots/layer, +0.5 (default) = favor smaller tiers for more total VRAM slots,
+	//   -0.5 = favor heavier Q4_K/IQ4_XS tiers with higher CPU miss cost.
+	tier_bias: f64 = 0.5
+	if env, found := os.lookup_env("CHUD_TIER_BIAS", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_f64(env); v_ok {
+			tier_bias = v
+			fmt.printf("[moe] tier_bias = %.2f (CHUD_TIER_BIAS)\n", v)
+		}
+	}
+	max_tier_sz: vk.DeviceSize = 1
 	for ti in 0 ..< mc.num_tiers {
-		unit_bytes += vk.DeviceSize(tier_layers[ti]) * mc.tiers[ti].slot_bytes
+		if mc.tiers[ti].slot_bytes > max_tier_sz do max_tier_sz = mc.tiers[ti].slot_bytes
+	}
+	tier_w: [MAX_CACHE_TIERS]f64
+	weighted_bytes: f64 = 0.0
+	for ti in 0 ..< mc.num_tiers {
+		w := 1.0
+		if tier_bias != 0.0 && mc.num_tiers > 1 {
+			w = math.pow(f64(max_tier_sz) / f64(mc.tiers[ti].slot_bytes), tier_bias)
+		}
+		tier_w[ti] = f64(tier_layers[ti]) * w
+		weighted_bytes += tier_w[ti] * f64(mc.tiers[ti].slot_bytes)
 	}
 	tier_slots: [MAX_CACHE_TIERS]int
 	used_bytes: vk.DeviceSize = 0
 	num_slots := 0
 	for ti in 0 ..< mc.num_tiers {
-		cnt := int((f64(budget_bytes) * f64(tier_layers[ti])) / f64(unit_bytes))
+		cnt := int((f64(budget_bytes) * tier_w[ti]) / weighted_bytes)
 		if cnt < 1 do cnt = 1
 		tier_slots[ti] = cnt
 		used_bytes += vk.DeviceSize(cnt) * mc.tiers[ti].slot_bytes
@@ -524,6 +554,7 @@ moe_cache_init :: proc(
 
 moe_cache_mark_synced :: proc(mc: ^MoE_Cache) {
 	mc.ephem_in_flight = false
+	mc.ephem_bank_in_flight = {}
 }
 
 moe_cache_destroy :: proc(ctx: ^cvk.Context, mc: ^MoE_Cache) {
@@ -1255,12 +1286,19 @@ prefill_cpu_miss_worker :: proc(ctx_raw: rawptr, start, end: int) {
 			quant.avx2_exl3_gemm_cols(desc.down_ptr, ah_sl, svh_d, y_sl, d_model, d_ff, 0, d_model / 128, grp.cnt, int(desc.down_ka), exl3_cb_of(desc.down_fmt), 1.0, false)
 		} else if j.use_q8k {
 			toks := j.tok_ids[grp.off : grp.off + grp.cnt]
-			quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, 0, d_ff, d_model, grp.cnt)
-			quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, 0, d_ff, d_model, grp.cnt)
+			if desc.gate_fmt == desc.up_fmt {
+				quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, 0, d_ff, d_model, grp.cnt)
+			} else {
+				quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, 0, d_ff, d_model, grp.cnt)
+				quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, 0, d_ff, d_model, grp.cnt)
+				for t in 0 ..< grp.cnt {
+					base := t * d_ff
+					quant.avx2_swiglu_f32(g_sl[base : base + d_ff], u_sl[base : base + d_ff])
+				}
+			}
 			act_q8 := j.mc.cpu_act_q8[grp.off * act_q8_stride : (grp.off + grp.cnt) * act_q8_stride]
 			for t in 0 ..< grp.cnt {
 				base := t * d_ff
-				quant.avx2_swiglu_f32(g_sl[base : base + d_ff], u_sl[base : base + d_ff])
 				quant.avx2_quantize_q8_k(g_sl[base : base + d_ff], act_q8[t * act_q8_stride : (t + 1) * act_q8_stride], d_ff)
 			}
 			quant.avx2_gemm_q8k_indexed_rows(desc.down_fmt, desc.down_ptr, act_q8, nil, y_sl, d_model, 0, d_model, d_ff, grp.cnt)
@@ -1292,18 +1330,63 @@ prefill_cpu_miss_gu_row_worker :: proc(ctx_raw: rawptr, start, end: int) {
 		u_sl := j.mc.miss_u_host[grp.off * d_ff    : (grp.off + grp.cnt) * d_ff]
 		if j.use_q8k {
 			toks := j.tok_ids[grp.off : grp.off + grp.cnt]
-			quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, r0, r1, d_model, grp.cnt)
-			quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+			if desc.gate_fmt == desc.up_fmt {
+				quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+			} else {
+				quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, r0, r1, d_model, grp.cnt)
+				quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+				for t in 0 ..< grp.cnt {
+					base := t * d_ff
+					quant.avx2_swiglu_f32(g_sl[base + r0 : base + r1], u_sl[base + r0 : base + r1])
+				}
+			}
 		} else {
 			x_sl := j.mc.miss_x_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
 			quant.avx2_gemm_packed_rows(desc.gate_fmt, desc.gate_ptr, x_sl, g_sl, d_ff, r0, r1, d_model, grp.cnt)
 			quant.avx2_gemm_packed_rows(desc.up_fmt,   desc.up_ptr,   x_sl, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+			for t in 0 ..< grp.cnt {
+				base := t * d_ff
+				quant.avx2_swiglu_f32(g_sl[base + r0 : base + r1], u_sl[base + r0 : base + r1])
+			}
+		}
+		cur += (r1 - r0)
+	}
+}
+
+// 256-row-block fused gate + up + SwiGLU + inline Q8_K quantization worker:
+// eliminates the mid-layer quant_x_worker thread-pool barrier when len(miss_groups)*(d_ff/256) >= 8!
+@(private)
+prefill_cpu_miss_gu_q8_blk_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^Prefill_CPU_Job)ctx_raw
+	d_model := int(j.mc.d_model)
+	d_ff := int(j.mc.d_ff)
+	n_blks := d_ff / 256
+	act_q8_stride := n_blks * quant.Q8_K_BLOCK_BYTES
+	for idx in start ..< end {
+		g_i := idx / n_blks
+		blk_i := idx % n_blks
+		r0 := blk_i * 256
+		r1 := r0 + 256
+		grp := j.groups[g_i]
+		desc := j.ram_experts[grp.expert_id]
+		g_sl := j.mc.miss_g_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+		u_sl := j.mc.miss_u_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+		toks := j.tok_ids[grp.off : grp.off + grp.cnt]
+		if desc.gate_fmt == desc.up_fmt {
+			quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+		} else {
+			quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, r0, r1, d_model, grp.cnt)
+			quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+			for t in 0 ..< grp.cnt {
+				base := t * d_ff
+				quant.avx2_swiglu_f32(g_sl[base + r0 : base + r1], u_sl[base + r0 : base + r1])
+			}
 		}
 		for t in 0 ..< grp.cnt {
 			base := t * d_ff
-			quant.avx2_swiglu_f32(g_sl[base + r0 : base + r1], u_sl[base + r0 : base + r1])
+			dst_off := (grp.off + t) * act_q8_stride + blk_i * quant.Q8_K_BLOCK_BYTES
+			quant.avx2_quantize_q8_k(g_sl[base + r0 : base + r1], j.mc.cpu_act_q8[dst_off : dst_off + quant.Q8_K_BLOCK_BYTES], 256)
 		}
-		cur += (r1 - r0)
 	}
 }
 
@@ -1773,8 +1856,9 @@ moe_forward_prefill :: proc(
 	promo_tok_map: []u32
 	do_split_dma := false
 	ephem_used := 0
+	ephem_bank_used := -1
 
-	small_promo := batch_b < 8 && mc.small_b_promo > 0
+	small_promo := batch_b < 8 && (mc.small_b_promo > 0 || (mc.ephem_enabled && mc.small_b_ephem > 0 && mc.ephem_slots >= 2))
 	t_layer := layer_tier_ptr(mc, layer_idx)
 	if len(miss_cands) > 0 && (batch_b >= 8 || small_promo) {
 		slice.sort_by(miss_cands[:], proc(a, b: Miss_Cand) -> bool {
@@ -1850,8 +1934,10 @@ moe_forward_prefill :: proc(
 			})
 		}
 
-		// Ephemeral GPU prefill streaming (B >= 32): stream top remaining miss experts into dedicated
-		// 48 MiB ephemeral VRAM scratch without evicting or polluting the 3072 MiB decode LRU cache!
+		// Ephemeral GPU streaming:
+		//  - Prefill (B >= 32): stream top remaining miss experts (cnt >= 2) into all ephem_slots.
+		//  - MTP verify (2 <= B < 8): ping-pong across 2 halves of ephem_buf to offload 1..small_b_ephem
+		//    cold misses onto the GPU without evicting hot LRU slots or stalling between adjacent layers!
 		if batch_b >= 32 && mc.ephem_enabled && mc.ephem_slots > 0 && cur_src_off + mc.slot_bytes <= staging_slot_bytes {
 			for cand in miss_cands {
 				if ephem_used >= mc.ephem_slots || cur_src_off + mc.slot_bytes > staging_slot_bytes || cand.cnt < 2 do break
@@ -1874,6 +1960,35 @@ moe_forward_prefill :: proc(
 					size       = mc.slot_bytes,
 				})
 			}
+		} else if batch_b < 8 && mc.ephem_enabled && mc.small_b_ephem > 0 && mc.ephem_slots >= 2 && cur_src_off + mc.slot_bytes <= staging_slot_bytes {
+			rem_misses := len(miss_cands) - len(promo_items)
+			bank_slots := mc.ephem_slots / 2
+			ephem_target := min(mc.small_b_ephem, min(bank_slots, max(0, rem_misses - 1)))
+			if ephem_target > 0 {
+				ephem_bank_used = mc.ephem_bank
+				base_slot := mc.num_slots + ephem_bank_used * bank_slots
+				for cand in miss_cands {
+					if ephem_used >= ephem_target || cur_src_off + mc.slot_bytes > staging_slot_bytes do break
+					if picked_cand[cand.expert_id] do continue
+					picked_cand[cand.expert_id] = true
+					slot_idx := base_slot + ephem_used
+					ephem_used += 1
+					src_off := cur_src_off
+					cur_src_off += mc.slot_bytes
+					append(&promo_items, Prefill_Promo_Item {
+						expert_id  = cand.expert_id,
+						slot_idx   = slot_idx,
+						cnt        = cand.cnt,
+						src_offset = src_off,
+					})
+					append(&copy_ops, cvk.Staging_Copy_Op {
+						dst_buf    = mc.slots[slot_idx].gate_slice.buf,
+						dst_offset = mc.slots[slot_idx].gate_slice.offset,
+						src_offset = src_off,
+						size       = mc.slot_bytes,
+					})
+				}
+			}
 		}
 
 		if len(promo_items) > 0 {
@@ -1882,9 +1997,11 @@ moe_forward_prefill :: proc(
 
 			tl_promo: u64 = 0
 			if !do_split_dma {
-				if ephem_used > 0 && mc.ephem_in_flight {
+				need_ephem_wait := ephem_used > 0 && (mc.ephem_in_flight || (ephem_bank_used >= 0 ? mc.ephem_bank_in_flight[ephem_bank_used] : (mc.ephem_bank_in_flight[0] || mc.ephem_bank_in_flight[1])))
+				if need_ephem_wait {
 					if !cvk.wait_compute_moe_both(ctx) do return rebar_partial, false, false
 					mc.ephem_in_flight = false
+					mc.ephem_bank_in_flight = {}
 				}
 				t_pc0 := time.now()
 				if sbp_on {
@@ -2053,9 +2170,11 @@ moe_forward_prefill :: proc(
 	// staging, kick async DMA, and submit cmd2 (waiting on tl_promo) so DMA overlaps completely with GPU compute!
 	submitted_cmd2 := false
 	if do_split_dma {
-		if ephem_used > 0 && mc.ephem_in_flight {
+		need_ephem_wait := ephem_used > 0 && (mc.ephem_in_flight || (ephem_bank_used >= 0 ? mc.ephem_bank_in_flight[ephem_bank_used] : (mc.ephem_bank_in_flight[0] || mc.ephem_bank_in_flight[1])))
+		if need_ephem_wait {
 			if !cvk.wait_compute_moe_both(ctx) do return rebar_partial, false, false
 			mc.ephem_in_flight = false
+			mc.ephem_bank_in_flight = {}
 		}
 		t_pc0 := time.now()
 		if sbp_on {
@@ -2183,14 +2302,19 @@ moe_forward_prefill :: proc(
 			n_dm_blks := d_model / 128
 			cpu.parallel_for(pool, len(miss_groups) * n_dm_blks, rawptr(&job), prefill_cpu_miss_exl3_dn_worker, min_chunk = 1)
 		} else {
-			cpu.parallel_for(pool, len(miss_groups) * d_ff, rawptr(&job), prefill_cpu_miss_gu_row_worker, min_chunk = 32)
-			if use_q8 {
-				act_q8_stride := (d_ff / 256) * quant.Q8_K_BLOCK_BYTES
-				qact := Quant_X_Job{x_cpu = mc.miss_g_host, x_q8 = mc.cpu_act_q8, d_model = d_ff, q8_stride = act_q8_stride}
-				if total_misses >= 4 {
-					cpu.parallel_for(pool, total_misses, rawptr(&qact), quant_x_worker, min_chunk = 1)
-				} else {
-					quant_x_worker(rawptr(&qact), 0, total_misses)
+			n_q8_blks := len(miss_groups) * (d_ff / 256)
+			if use_q8 && n_q8_blks >= 8 {
+				cpu.parallel_for(pool, n_q8_blks, rawptr(&job), prefill_cpu_miss_gu_q8_blk_worker, min_chunk = 1)
+			} else {
+				cpu.parallel_for(pool, len(miss_groups) * d_ff, rawptr(&job), prefill_cpu_miss_gu_row_worker, min_chunk = 32)
+				if use_q8 {
+					act_q8_stride := (d_ff / 256) * quant.Q8_K_BLOCK_BYTES
+					qact := Quant_X_Job{x_cpu = mc.miss_g_host, x_q8 = mc.cpu_act_q8, d_model = d_ff, q8_stride = act_q8_stride}
+					if total_misses >= 4 {
+						cpu.parallel_for(pool, total_misses, rawptr(&qact), quant_x_worker, min_chunk = 1)
+					} else {
+						quant_x_worker(rawptr(&qact), 0, total_misses)
+					}
 				}
 			}
 			cpu.parallel_for(pool, len(miss_groups) * d_model, rawptr(&job), prefill_cpu_miss_down_row_worker, min_chunk = 64)
@@ -2225,8 +2349,14 @@ moe_forward_prefill :: proc(
 			if !cvk.wait_compute_moe(ctx) do return rebar_partial, false, false
 		}
 		mc.ephem_in_flight = false
+		mc.ephem_bank_in_flight = {}
 	} else if ephem_used > 0 {
-		mc.ephem_in_flight = true
+		if ephem_bank_used >= 0 {
+			mc.ephem_bank_in_flight[ephem_bank_used] = true
+			mc.ephem_bank = 1 - ephem_bank_used
+		} else {
+			mc.ephem_in_flight = true
+		}
 	}
 	mc.stats.gpu_time_us += time.duration_microseconds(time.since(t_gpu_sub))
 	t_tail0 := time.now()

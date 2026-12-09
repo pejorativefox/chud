@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #define GEMM_LDS_TILED
 #define USE_IQ_LUTS
 #define WEIGHT_BUF_CUSTOM
@@ -50,24 +51,30 @@ void main() {
 
         if (active_row) {
             uint blk16 = row16 + b * 55u;
-            float d = unpackHalf2x16(uint(W16.h[blk16])).x;
-            uint sc_nib = (uint(W16.h[blk16 + 53u + (ib32 >> 2u)]) >> sc_sh) & 0xFu;
+            uint meta = 0u;
+            if (lane < 22u) {
+                meta = uint(W16.h[blk16 + 33u + lane]);
+            } else if (lane == 22u) {
+                meta = uint(W16.h[blk16]);
+            }
+            float d = unpackHalf2x16(subgroupShuffle(meta, 22u)).x;
+            uint sc_nib = (subgroupShuffle(meta, 20u + (ib32 >> 2u)) >> sc_sh) & 0xFu;
             float db = d * float(1u + 2u * sc_nib);
 
-            uint qhb = (uint(W16.h[blk16 + 33u + (ib32 >> 1u)]) >> qh_sh) & 0xFFu;
-            uint q16 = uint(W16.h[blk16 + 1u + 4u * ib32 + l]);
+            uint qhb = (subgroupShuffle(meta, ib32 >> 1u) >> qh_sh) & 0xFFu;
+            uint q16 = uint(W16.h[blk16 + 1u + lane]);
             uint i1  = (q16 & 0xFFu) | ((qhb << (8u - 2u * l)) & 256u);
             uint i2  = (q16 >> 8u)   | ((qhb << (7u - 2u * l)) & 256u);
             uint g1  = LUT.d[OFF_IQ3S + i1];
             uint g2  = LUT.d[OFF_IQ3S + i2];
-            uint signs = (uint(W16.h[blk16 + 37u + 2u * ib32 + (l >> 1u)]) >> sg_sh) & 0xFFu;
+            uint signs = (subgroupShuffle(meta, 4u + 2u * ib32 + (l >> 1u)) >> sg_sh) & 0xFFu;
 
-            vec4 w_lo = db * vec4(
+            f16vec4 w_lo = f16vec4(
                 uintBitsToFloat(floatBitsToUint(float( g1         & 0xFFu)) | ((signs << 31u) & 0x80000000u)),
                 uintBitsToFloat(floatBitsToUint(float((g1 >>  8u) & 0xFFu)) | ((signs << 30u) & 0x80000000u)),
                 uintBitsToFloat(floatBitsToUint(float((g1 >> 16u) & 0xFFu)) | ((signs << 29u) & 0x80000000u)),
                 uintBitsToFloat(floatBitsToUint(float((g1 >> 24u) & 0xFFu)) | ((signs << 28u) & 0x80000000u)));
-            vec4 w_hi = db * vec4(
+            f16vec4 w_hi = f16vec4(
                 uintBitsToFloat(floatBitsToUint(float( g2         & 0xFFu)) | ((signs << 27u) & 0x80000000u)),
                 uintBitsToFloat(floatBitsToUint(float((g2 >>  8u) & 0xFFu)) | ((signs << 26u) & 0x80000000u)),
                 uintBitsToFloat(floatBitsToUint(float((g2 >> 16u) & 0xFFu)) | ((signs << 25u) & 0x80000000u)),
@@ -75,11 +82,17 @@ void main() {
 
             if (m_rem == 32u) {
                 for (uint t = 0u; t < 32u; ++t) {
-                    acc[t] += dot(w_lo, vec4(x_tile[t][xi4])) + dot(w_hi, vec4(x_tile[t][xi4 + 1u]));
+                    f16vec4 x0 = x_tile[t][xi4];
+                    f16vec4 x1 = x_tile[t][xi4 + 1u];
+                    f16vec2 p = fma(w_lo.xy, x0.xy, w_lo.zw * x0.zw) + fma(w_hi.xy, x1.xy, w_hi.zw * x1.zw);
+                    acc[t] += db * (float(p.x) + float(p.y));
                 }
             } else {
                 for (uint t = 0u; t < m_rem; ++t) {
-                    acc[t] += dot(w_lo, vec4(x_tile[t][xi4])) + dot(w_hi, vec4(x_tile[t][xi4 + 1u]));
+                    f16vec4 x0 = x_tile[t][xi4];
+                    f16vec4 x1 = x_tile[t][xi4 + 1u];
+                    f16vec2 p = fma(w_lo.xy, x0.xy, w_lo.zw * x0.zw) + fma(w_hi.xy, x1.xy, w_hi.zw * x1.zw);
+                    acc[t] += db * (float(p.x) + float(p.y));
                 }
             }
         }

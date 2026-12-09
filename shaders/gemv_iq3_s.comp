@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #define USE_IQ_LUTS
 #define WEIGHT_BUF_CUSTOM
 #define INPUT_BUF_CUSTOM
@@ -28,17 +29,24 @@ void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc
 
     for (uint b = 0u; b < nb; ++b) {
         uint blk16 = row16 + b * 55u;
-        float d = unpackHalf2x16(uint(W16.h[blk16])).x;
-        uint sc_nib = (uint(W16.h[blk16 + 53u + (ib32 >> 2u)]) >> sc_sh) & 0xFu;
+        // Single coalesced wave-wide metadata fetch: lanes 0..21 load qh+signs+scales, lane 22 loads d.
+        uint meta = 0u;
+        if (lane < 22u) {
+            meta = uint(W16.h[blk16 + 33u + lane]);
+        } else if (lane == 22u) {
+            meta = uint(W16.h[blk16]);
+        }
+        float d = unpackHalf2x16(subgroupShuffle(meta, 22u)).x;
+        uint sc_nib = (subgroupShuffle(meta, 20u + (ib32 >> 2u)) >> sc_sh) & 0xFu;
         float db = d * float(1u + 2u * sc_nib);
 
-        uint qhb   = (uint(W16.h[blk16 + 33u + (ib32 >> 1u)]) >> ib_sh) & 0xFFu;
-        uint q16   = uint(W16.h[blk16 + 1u + 4u * ib32 + l]);
+        uint qhb   = (subgroupShuffle(meta, ib32 >> 1u) >> ib_sh) & 0xFFu;
+        uint q16   = uint(W16.h[blk16 + 1u + lane]);
         uint i1    = (q16 & 0xFFu) | ((qhb << qh_s1) & 256u);
         uint i2    = (q16 >> 8u)   | ((qhb << qh_s2) & 256u);
         uint g_lo  = LUT.d[OFF_IQ3S + i1];
         uint g_hi  = LUT.d[OFF_IQ3S + i2];
-        uint signs = (uint(W16.h[blk16 + 37u + 2u * ib32 + (l >> 1u)]) >> b_sh) & 0xFFu;
+        uint signs = (subgroupShuffle(meta, 4u + 2u * ib32 + (l >> 1u)) >> b_sh) & 0xFFu;
 
         vec4 w_lo = vec4(
             uintBitsToFloat(floatBitsToUint(float( g_lo         & 0xFFu)) | ((signs << 31u) & 0x80000000u)),

@@ -3,6 +3,8 @@ package chud_model
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
+import "core:strconv"
 import "core:time"
 import vk "vendor:vulkan"
 
@@ -216,6 +218,26 @@ reduce_argmax_readback :: proc(mapped: rawptr, batch_idx: int) -> u32 {
 // Leaves blk.40 output residual in `m.mtp_res_hc_buf` (never touches trunk `m.res_hc_buf`!).
 // If `compute_logits` is true (B==1 draft), computes nextn.hc_head_mix + output_w -> `m.logits_host`
 // (or directly into `out_argmax` via GPU argmax when `greedy_argmax` is true).
+@(private)
+mtp_effective_draft_vocab :: proc(m: ^Qwen4_Model) -> u32 {
+	if m.mtp_draft_vocab == 0 {
+		dv: u32 = 65536
+		if env, found := os.lookup_env("CHUD_MTP_DRAFT_VOCAB", context.temp_allocator); found {
+			if v, ok := strconv.parse_int(env); ok {
+				if v <= 0 {
+					dv = m.vocab_size
+				} else {
+					dv = u32((v + 127) & ~int(127))
+				}
+				fmt.printf("[mtp] draft_vocab = %d (CHUD_MTP_DRAFT_VOCAB)\n", min(dv, m.vocab_size))
+			}
+		}
+		if dv == 0 || dv > m.vocab_size do dv = m.vocab_size
+		m.mtp_draft_vocab = dv
+	}
+	return m.mtp_draft_vocab
+}
+
 @(private)
 qwen4_mtp_forward_block :: proc(
 	ctx: ^cvk.Context,
@@ -496,29 +518,32 @@ qwen4_mtp_forward_block :: proc(
 		}
 	}
 
+	draft_vocab := mtp_effective_draft_vocab(m) if compute_logits else m.vocab_size
 	use_gpu_topk := compute_logits && !greedy_argmax && topk_sampler != nil && out_dist != nil
-	topk_k := sampler_gpu_topk_k(topk_sampler, m.vocab_size) if use_gpu_topk else 0
+	topk_k := sampler_gpu_topk_k(topk_sampler, draft_vocab) if use_gpu_topk else 0
 
 	if compute_logits {
 		last_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
 		last_sl  := cvk.buffer_sub_slice(&m.mtp_res_hc_buf, last_off, vk.DeviceSize(hc_dim * size_of(f32)))
 		if !cmd_hc_mix_batch(ctx, qb, cmd, m, last_sl, m.mtp_hc_head_norm, m.mtp_hc_head_down, m.mtp_hc_head_up, 1) do return false
-		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, logits_sl, 1, 1.0, false) do return false
+		out_w := m.output_w
+		out_w.rows = draft_vocab
+		if !quant.gpu_gemv(qb, ctx, cmd, out_w, cur_sl, logits_sl, 1, 1.0, false) do return false
 		cvk.cmd_compute_barrier(cmd)
 		if !cmd_apply_logits_penalty(ctx, cmd, m, logits_sl, topk_sampler, 1, pen_extra_toks, false) do return false
 
 		if greedy_argmax && out_argmax != nil {
-			vs := m.vocab_size
+			vs := draft_vocab
 			am_bufs := [2]cvk.Buffer_Slice{logits_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, vk.DeviceSize(256 * 2 * size_of(u32)))}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_argmax, am_bufs[:], &vs, size_of(u32), 256, 1, 1) do return false
 		} else if use_gpu_topk && topk_k > 0 {
 			Topk_Push :: struct { vocab_size, k_val, n_wgs: u32 }
-			tp := Topk_Push{vocab_size = m.vocab_size, k_val = u32(topk_k), n_wgs = GPU_TOPK_WGS}
+			tp := Topk_Push{vocab_size = draft_vocab, k_val = u32(topk_k), n_wgs = GPU_TOPK_WGS}
 			out_bytes := vk.DeviceSize(GPU_TOPK_WGS * u32(topk_k) * size_of(Logits_Topk_Pair))
 			tk_bufs := [2]cvk.Buffer_Slice{logits_sl, cvk.buffer_sub_slice(&ctx.readback_buf, 0, out_bytes)}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_topk, tk_bufs[:], &tp, size_of(Topk_Push), GPU_TOPK_WGS, 1, 1) do return false
 		} else {
-			log_bytes := vk.DeviceSize(m.vocab_size * size_of(f32))
+			log_bytes := vk.DeviceSize(draft_vocab * size_of(f32))
 			cp_log := vk.BufferCopy{srcOffset = 0, dstOffset = 0, size = log_bytes}
 			vk.CmdCopyBuffer(cmd, m.logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
 		}
@@ -532,7 +557,10 @@ qwen4_mtp_forward_block :: proc(
 			pairs := (cast([^]Logits_Topk_Pair)ctx.readback_buf.mapped)[:GPU_TOPK_WGS * topk_k]
 			out_dist^ = build_sampler_dist_from_topk(topk_sampler, pairs, topk_k)
 		} else {
-			mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(m.vocab_size * size_of(f32)))
+			mem.copy(raw_data(m.logits_host), ctx.readback_buf.mapped, int(draft_vocab * size_of(f32)))
+			for i in int(draft_vocab) ..< int(m.vocab_size) {
+				m.logits_host[i] = -1e30
+			}
 		}
 	}
 	return true
