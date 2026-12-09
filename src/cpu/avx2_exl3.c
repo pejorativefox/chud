@@ -184,6 +184,178 @@ static inline void exl3_decode_tile_f32(
     }
 }
 
+// Register-only 8-wide AVX2 + F16C mcg codebook decode (zero 256 KiB LUT, zero L2 misses).
+// Exact bit-for-bit parity with exl3_cb2 (CB == 1) in shaders/exl3_gemv.comp.
+static inline __m256 exl3_cb_mcg_avx2(__m256i st) {
+    const __m256i mul_c  = _mm256_set1_epi32((int)0xCBAC1FEDu);
+    const __m256i mask_c = _mm256_set1_epi32((int)0x8fff8fffu);
+    const __m256i xor_c  = _mm256_set1_epi32((int)0x3b603b60u);
+    const __m128i shuf   = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+
+    __m256i x = _mm256_mullo_epi32(st, mul_c);
+    x = _mm256_xor_si256(_mm256_and_si256(x, mask_c), xor_c);
+
+    __m128i s0   = _mm_shuffle_epi8(_mm256_castsi256_si128(x), shuf);
+    __m128i s1   = _mm_shuffle_epi8(_mm256_extracti128_si256(x, 1), shuf);
+    __m128i lo_h = _mm_unpacklo_epi64(s0, s1);
+    __m128i hi_h = _mm_unpackhi_epi64(s0, s1);
+    __m256  sum  = _mm256_add_ps(_mm256_cvtph_ps(lo_h), _mm256_cvtph_ps(hi_h));
+    return _mm256_cvtph_ps(_mm256_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+}
+
+// Helper: FMA 8 decoded weights (f0..f3 -> lo, f4..f7 -> hi) into acc_lo[bt], acc_hi[bt] for bm=1..4
+static inline void exl3_fma_rl_bm(
+    __m256i s0, __m256i s1, __m256i s2, __m256i s3,
+    __m256i s4, __m256i s5, __m256i s6, __m256i s7,
+    const float *xh_b0, uint32_t cols, uint32_t bm, uint32_t r0,
+    __m256 acc_lo[4], __m256 acc_hi[4]
+) {
+    const __m256 f0 = exl3_cb_mcg_avx2(s0);
+    const __m256 f1 = exl3_cb_mcg_avx2(s1);
+    const __m256 f2 = exl3_cb_mcg_avx2(s2);
+    const __m256 f3 = exl3_cb_mcg_avx2(s3);
+    const __m256 f4 = exl3_cb_mcg_avx2(s4);
+    const __m256 f5 = exl3_cb_mcg_avx2(s5);
+    const __m256 f6 = exl3_cb_mcg_avx2(s6);
+    const __m256 f7 = exl3_cb_mcg_avx2(s7);
+
+    for (uint32_t bt = 0; bt < bm; ++bt) {
+        const float *xp = xh_b0 + (size_t)bt * cols;
+        const __m256 x0 = _mm256_set1_ps(xp[r0]);
+        const __m256 x1 = _mm256_set1_ps(xp[r0 + 1u]);
+        const __m256 x8 = _mm256_set1_ps(xp[r0 + 8u]);
+        const __m256 x9 = _mm256_set1_ps(xp[r0 + 9u]);
+        acc_lo[bt] = _mm256_fmadd_ps(f0, x0, acc_lo[bt]);
+        acc_lo[bt] = _mm256_fmadd_ps(f1, x1, acc_lo[bt]);
+        acc_lo[bt] = _mm256_fmadd_ps(f2, x8, acc_lo[bt]);
+        acc_lo[bt] = _mm256_fmadd_ps(f3, x9, acc_lo[bt]);
+        acc_hi[bt] = _mm256_fmadd_ps(f4, x0, acc_hi[bt]);
+        acc_hi[bt] = _mm256_fmadd_ps(f5, x1, acc_hi[bt]);
+        acc_hi[bt] = _mm256_fmadd_ps(f6, x8, acc_hi[bt]);
+        acc_hi[bt] = _mm256_fmadd_ps(f7, x9, acc_hi[bt]);
+    }
+}
+
+// 8-wide AVX2 direct-dot for K=2, half_rate=0, cb=mcg (zero LUT, zero W[16][16] staging)
+static inline void exl3_dot_tile_avx2_k2_mcg(
+    const uint32_t *tile,
+    const float *xh_b0,
+    uint32_t cols,
+    uint32_t bm,
+    float acc[4][128],
+    uint32_t co
+) {
+    const __m256i mask16 = _mm256_set1_epi32(0xffff);
+    const __m256i even   = _mm256_setr_epi32(
+        (int)tile[0], (int)tile[2], (int)tile[4],  (int)tile[6],
+        (int)tile[8], (int)tile[10], (int)tile[12], (int)tile[14]);
+    const __m256i odd    = _mm256_setr_epi32(
+        (int)tile[1], (int)tile[3], (int)tile[5],  (int)tile[7],
+        (int)tile[9], (int)tile[11], (int)tile[13], (int)tile[15]);
+    const __m256i odd_r1 = _mm256_setr_epi32(
+        (int)tile[15], (int)tile[1], (int)tile[3],  (int)tile[5],
+        (int)tile[7],  (int)tile[9], (int)tile[11], (int)tile[13]);
+    const __m256i even_l1 = _mm256_setr_epi32(
+        (int)tile[2],  (int)tile[4],  (int)tile[6],  (int)tile[8],
+        (int)tile[10], (int)tile[12], (int)tile[14], (int)tile[0]);
+
+    __m256 acc_lo[4], acc_hi[4];
+    for (uint32_t bt = 0; bt < bm; ++bt) {
+        acc_lo[bt] = _mm256_loadu_ps(acc[bt] + co);
+        acc_hi[bt] = _mm256_loadu_ps(acc[bt] + co + 8u);
+    }
+
+    const __m256i a0_rl[4] = {
+        _mm256_or_si256(_mm256_slli_epi32(odd_r1, 18), _mm256_srli_epi32(even,    14)),
+        _mm256_or_si256(_mm256_slli_epi32(even,    2), _mm256_srli_epi32(odd,     30)),
+        _mm256_or_si256(_mm256_slli_epi32(even,   18), _mm256_srli_epi32(odd,     14)),
+        _mm256_or_si256(_mm256_slli_epi32(odd,     2), _mm256_srli_epi32(even_l1, 30)),
+    };
+    for (uint32_t rl = 0; rl < 4u; ++rl) {
+        const __m256i a0 = a0_rl[rl];
+        exl3_fma_rl_bm(
+            _mm256_and_si256(_mm256_srli_epi32(a0, 16), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 14), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 12), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 10), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  8), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  6), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  4), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  2), mask16),
+            xh_b0, cols, bm, rl << 1u, acc_lo, acc_hi);
+    }
+
+    for (uint32_t bt = 0; bt < bm; ++bt) {
+        _mm256_storeu_ps(acc[bt] + co,      acc_lo[bt]);
+        _mm256_storeu_ps(acc[bt] + co + 8u, acc_hi[bt]);
+    }
+}
+
+// 8-wide AVX2 direct-dot for K=3, half_rate=0, cb=mcg (zero LUT, zero W[16][16] staging)
+static inline void exl3_dot_tile_avx2_k3_mcg(
+    const uint32_t *tile,
+    const float *xh_b0,
+    uint32_t cols,
+    uint32_t bm,
+    float acc[4][128],
+    uint32_t co
+) {
+    const __m256i mask16 = _mm256_set1_epi32(0xffff);
+    const __m256i v0 = _mm256_setr_epi32(
+        (int)tile[0],  (int)tile[3],  (int)tile[6],  (int)tile[9],
+        (int)tile[12], (int)tile[15], (int)tile[18], (int)tile[21]);
+    const __m256i v1 = _mm256_setr_epi32(
+        (int)tile[1],  (int)tile[4],  (int)tile[7],  (int)tile[10],
+        (int)tile[13], (int)tile[16], (int)tile[19], (int)tile[22]);
+    const __m256i v2 = _mm256_setr_epi32(
+        (int)tile[2],  (int)tile[5],  (int)tile[8],  (int)tile[11],
+        (int)tile[14], (int)tile[17], (int)tile[20], (int)tile[23]);
+    const __m256i v2_r1 = _mm256_setr_epi32(
+        (int)tile[23], (int)tile[2],  (int)tile[5],  (int)tile[8],
+        (int)tile[11], (int)tile[14], (int)tile[17], (int)tile[20]);
+    const __m256i v0_l1 = _mm256_setr_epi32(
+        (int)tile[3],  (int)tile[6],  (int)tile[9],  (int)tile[12],
+        (int)tile[15], (int)tile[18], (int)tile[21], (int)tile[0]);
+
+    __m256 acc_lo[4], acc_hi[4];
+    for (uint32_t bt = 0; bt < bm; ++bt) {
+        acc_lo[bt] = _mm256_loadu_ps(acc[bt] + co);
+        acc_hi[bt] = _mm256_loadu_ps(acc[bt] + co + 8u);
+    }
+
+    const __m256i a0_rl[4] = {
+        _mm256_or_si256(_mm256_slli_epi32(v2_r1, 19), _mm256_srli_epi32(v0,    13)),
+        _mm256_or_si256(_mm256_slli_epi32(v0,    11), _mm256_srli_epi32(v1,    21)),
+        _mm256_or_si256(_mm256_slli_epi32(v1,     3), _mm256_srli_epi32(v2,    29)),
+        _mm256_or_si256(_mm256_slli_epi32(v1,    27), _mm256_srli_epi32(v2,     5)),
+    };
+    const __m256i a1_rl[4] = {
+        _mm256_or_si256(_mm256_slli_epi32(v0,    19), _mm256_srli_epi32(v1,    13)),
+        _mm256_or_si256(_mm256_slli_epi32(v1,    11), _mm256_srli_epi32(v2,    21)),
+        _mm256_or_si256(_mm256_slli_epi32(v2,     3), _mm256_srli_epi32(v0_l1, 29)),
+        _mm256_or_si256(_mm256_slli_epi32(v2,    27), _mm256_srli_epi32(v0_l1,  5)),
+    };
+    for (uint32_t rl = 0; rl < 4u; ++rl) {
+        const __m256i a0 = a0_rl[rl];
+        const __m256i a1 = a1_rl[rl];
+        exl3_fma_rl_bm(
+            _mm256_and_si256(_mm256_srli_epi32(a0, 16), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 13), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 10), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  7), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  4), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  1), mask16),
+            _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(a0, 2), _mm256_srli_epi32(a1, 30)), mask16),
+            _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(a0, 5), _mm256_srli_epi32(a1, 27)), mask16),
+            xh_b0, cols, bm, rl << 1u, acc_lo, acc_hi);
+    }
+
+    for (uint32_t bt = 0; bt < bm; ++bt) {
+        _mm256_storeu_ps(acc[bt] + co,      acc_lo[bt]);
+        _mm256_storeu_ps(acc[bt] + co + 8u, acc_hi[bt]);
+    }
+}
+
 // Fast bm=1..4 direct-dot for K=2 (half_rate=0): zero W[16][16] staging, 1-word aligned window
 static inline void exl3_dot_tile_bm_k2(
     const uint32_t *tile,
@@ -323,7 +495,11 @@ void chud_avx2_exl3_gemm_cols(
                         _mm_prefetch((const char *)(tptr + tile_u32), _MM_HINT_T0);
                     }
                     const uint32_t co = ti * 16u;
-                    if (half_rate == 0u && ka == 2u) {
+                    if (half_rate == 0u && cb_id == 1u && ka == 2u) {
+                        exl3_dot_tile_avx2_k2_mcg(tptr, xh + (size_t)b0 * cols + k0, cols, bm, acc, co);
+                    } else if (half_rate == 0u && cb_id == 1u && ka == 3u) {
+                        exl3_dot_tile_avx2_k3_mcg(tptr, xh + (size_t)b0 * cols + k0, cols, bm, acc, co);
+                    } else if (half_rate == 0u && ka == 2u) {
                         exl3_dot_tile_bm_k2(tptr, xh + (size_t)b0 * cols + k0, cols, bm, lut, acc, co);
                     } else if (half_rate == 0u && ka == 3u) {
                         exl3_dot_tile_bm_k3(tptr, xh + (size_t)b0 * cols + k0, cols, bm, lut, acc, co);

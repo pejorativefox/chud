@@ -389,7 +389,7 @@ Diagnosed from a real `pi` agent session running `run-qwen4-256k.sh` (`UD-IQ2_XS
   - 65,536-entry exact FP16-rounded LUTs (`3inst`, `mcg`, `mul1`), AVX2 `fwht128_avx2`, and specialized `bm = 1..4` direct-dot for `K = 2, 3` (zero `W[16][16]` staging). Verified bit-accurate (`max_abs_err <= 2.10e-05`) via `--test-exl3`.
 - **Zero-Copy Safetensors Loader + Qwen4 EXL3 (`src/safetensors/loader.odin`, `src/model/qwen4_exl3.odin`, `src/model/moe_cache.odin`, `run-qwen4-exl3.sh`):**
   - Loads all 128,514 tensors of `Qwen4-35B-A3B-EXL3-16GB` (`2.67 bpw mcg`) in ~460 ms paired with `--ple-gguf` for the 11 GiB `IQ4_NL` PLE table, with split `hc_attn_inj`/`hc_ffn_inj`, split `dn_in_z`, grouped DeltaNet head order (`dn_repeat_mode = 1`), tiered EXL3 MoE VRAM cache (`3,532` slots at `3584 MiB`), and full `mtp.layers.0` (`--mtp 3`) support.
-  - Verified on `darksun` (145 W cap, 131k ctx, `6,621 MiB` total VRAM): coherent generation, `71.0%` MTP acceptance (`avg_tok/step = 3.13`), `92.9%` GPU hit rate, **~37.0 tok/s** warm decode (**33.57 tok/s** incl. cold fill).
+  - Verified on `darksun` (145 W cap, 131k ctx, `6,621 MiB` total VRAM): coherent generation, `67.6%` MTP acceptance (`avg_tok/step = 3.02`), `92.7%` GPU hit rate, **64.49 tok/s** decode (512 tok incl. cold fill, `verify=38.6 ms`, `moe cpu=7.4 ms`), and **204.6 tok/s** cold prefill (700 tok).
 
 ### Remaining Optional / Future Items
 - Expose `--preserve-thinking` / server default control (currently hardcoded `true` in `qwen_chat.odin`).

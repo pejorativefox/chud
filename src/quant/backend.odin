@@ -253,8 +253,10 @@ exl3_gpu_gemv :: proc(
 ) -> bool {
 	cb := Exl3_Codebook.MUL1 if w.format == .EXL3_MUL1 else Exl3_Codebook.MCG
 	split_k: u32 = 1
-	if w.rows <= 512 && w.cols >= 4096 {
+	if (w.rows <= 512 && w.cols >= 4096) || (w.rows == 128 && w.cols >= 2048) {
 		split_k = 8
+	} else if w.rows == 2048 && w.cols >= 4096 {
+		split_k = 2
 	}
 	part_sl: cvk.Buffer_Slice
 	if split_k > 1 {

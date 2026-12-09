@@ -1123,6 +1123,9 @@ Prefill_CPU_Job :: struct {
 	groups:      []Prefill_Miss_Group,
 	tok_ids:     []u16,
 	use_q8k:     bool,
+	exl3_xh_g:   []f32, // [total_misses * d_model] for parallel EXL3 gate/up block split
+	exl3_xh_u:   []f32, // [total_misses * d_model]
+	exl3_xh_d:   []f32, // [total_misses * d_ff]
 }
 
 @(private)
@@ -1170,6 +1173,53 @@ prefill_cpu_scatter_worker :: proc(ctx_raw: rawptr, start, end: int) {
 			src := j.miss_y[idx * dm : (idx + 1) * dm]
 			quant.avx2_axpy_f32(dst, src, w)
 		}
+	}
+}
+
+// Fine-grained 128-col block workers for EXL3 when len(miss_groups) < 16 (saturates all 8 cores even on 1 miss!)
+@(private)
+prefill_cpu_miss_exl3_gu_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^Prefill_CPU_Job)ctx_raw
+	d_model := int(j.mc.d_model)
+	d_ff := int(j.mc.d_ff)
+	n_ff_blks := d_ff / 128
+	tasks_per_grp := 2 * n_ff_blks
+	for t in start ..< end {
+		g_i := t / tasks_per_grp
+		rem := t % tasks_per_grp
+		is_up := rem >= n_ff_blks
+		blk := rem - n_ff_blks if is_up else rem
+		grp := j.groups[g_i]
+		desc := j.ram_experts[grp.expert_id]
+		if !is_up {
+			xh := j.exl3_xh_g[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+			svh := (cast([^]u16)desc.gate_svh_ptr)[:d_ff]
+			out := j.mc.miss_g_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+			quant.avx2_exl3_gemm_cols(desc.gate_ptr, xh, svh, out, d_ff, d_model, blk, blk + 1, grp.cnt, int(desc.gate_ka), exl3_cb_of(desc.gate_fmt), 1.0, false)
+		} else {
+			xh := j.exl3_xh_u[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+			svh := (cast([^]u16)desc.up_svh_ptr)[:d_ff]
+			out := j.mc.miss_u_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+			quant.avx2_exl3_gemm_cols(desc.up_ptr, xh, svh, out, d_ff, d_model, blk, blk + 1, grp.cnt, int(desc.up_ka), exl3_cb_of(desc.up_fmt), 1.0, false)
+		}
+	}
+}
+
+@(private)
+prefill_cpu_miss_exl3_dn_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^Prefill_CPU_Job)ctx_raw
+	d_model := int(j.mc.d_model)
+	d_ff := int(j.mc.d_ff)
+	n_dm_blks := d_model / 128
+	for t in start ..< end {
+		g_i := t / n_dm_blks
+		blk := t % n_dm_blks
+		grp := j.groups[g_i]
+		desc := j.ram_experts[grp.expert_id]
+		xh := j.exl3_xh_d[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+		svh := (cast([^]u16)desc.down_svh_ptr)[:d_model]
+		out := j.mc.miss_y_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+		quant.avx2_exl3_gemm_cols(desc.down_ptr, xh, svh, out, d_model, d_ff, blk, blk + 1, grp.cnt, int(desc.down_ka), exl3_cb_of(desc.down_fmt), 1.0, false)
 	}
 }
 
@@ -2109,8 +2159,29 @@ moe_forward_prefill :: proc(
 			use_q8k     = use_q8,
 		}
 		is_exl3_layer := len(ram_experts) > 0 && is_exl3_fmt(ram_experts[0].gate_fmt)
-		if len(miss_groups) >= 16 || is_exl3_layer {
+		if len(miss_groups) >= 16 {
 			cpu.parallel_for(pool, len(miss_groups), rawptr(&job), prefill_cpu_miss_worker, min_chunk = 1)
+		} else if is_exl3_layer {
+			job.exl3_xh_g = make([]f32, total_misses * d_model, context.temp_allocator)
+			job.exl3_xh_u = make([]f32, total_misses * d_model, context.temp_allocator)
+			job.exl3_xh_d = make([]f32, total_misses * d_ff, context.temp_allocator)
+			for grp in miss_groups {
+				desc := ram_experts[grp.expert_id]
+				x_sl := mc.miss_x_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+				quant.avx2_exl3_fwht_in(x_sl, (cast([^]u16)desc.gate_suh_ptr)[:d_model], job.exl3_xh_g[grp.off * d_model : (grp.off + grp.cnt) * d_model], d_model, grp.cnt)
+				quant.avx2_exl3_fwht_in(x_sl, (cast([^]u16)desc.up_suh_ptr)[:d_model],   job.exl3_xh_u[grp.off * d_model : (grp.off + grp.cnt) * d_model], d_model, grp.cnt)
+			}
+			n_ff_blks := d_ff / 128
+			cpu.parallel_for(pool, len(miss_groups) * (2 * n_ff_blks), rawptr(&job), prefill_cpu_miss_exl3_gu_worker, min_chunk = 1)
+			for grp in miss_groups {
+				desc := ram_experts[grp.expert_id]
+				g_sl := mc.miss_g_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+				u_sl := mc.miss_u_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
+				quant.avx2_swiglu_f32(g_sl, u_sl)
+				quant.avx2_exl3_fwht_in(g_sl, (cast([^]u16)desc.down_suh_ptr)[:d_ff], job.exl3_xh_d[grp.off * d_ff : (grp.off + grp.cnt) * d_ff], d_ff, grp.cnt)
+			}
+			n_dm_blks := d_model / 128
+			cpu.parallel_for(pool, len(miss_groups) * n_dm_blks, rawptr(&job), prefill_cpu_miss_exl3_dn_worker, min_chunk = 1)
 		} else {
 			cpu.parallel_for(pool, len(miss_groups) * d_ff, rawptr(&job), prefill_cpu_miss_gu_row_worker, min_chunk = 32)
 			if use_q8 {

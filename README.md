@@ -20,7 +20,7 @@ Engineered and benchmarked on **`darksun`**:
 | **3.8k Sparse Decode (`--mtp 3 --greedy`)** | **~68 tok/s** | Pure-GPU sparse QSA selection + Split-K FlashDecoding |
 | **Non-Speculative Decode (`--mtp 0 --greedy`)** | **~50 tok/s** | `19.9 ms/tok` (`B=1` BDA-fused MoE + async queue chaining) |
 | **`Qwen4-35B-A3B-UD-IQ3_XXS` (`--mtp 3`, 256k ctx)** | **~60 tok/s** | Tiered MoE cache (2,326 slots), single-scale Q8_K AVX2 misses |
-| **`Qwen4-35B-A3B-EXL3-16GB` (`--mtp 3`, 131k ctx)** | **~37 tok/s** | `2.67 bpw mcg` safetensors + paired PLE GGUF, 3,532 MoE slots (`6.6 GiB` VRAM) |
+| **`Qwen4-35B-A3B-EXL3-16GB` (`--mtp 3`, 131k ctx)** | **~64.5 tok/s** | `2.67 bpw mcg` safetensors + paired PLE GGUF, 3,532 MoE slots (`6.6 GiB` VRAM, ~205 tok/s prefill) |
 | **Dense `Qwen3.5-4B-Q4_K_M` (`--greedy`)** | **~77 tok/s** | Full VRAM resident |
 
 ---
