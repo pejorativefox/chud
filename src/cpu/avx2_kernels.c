@@ -1982,10 +1982,12 @@ void chud_avx2_swiglu_f32(float *gate_io, const float *up, uint32_t n) {
     }
 }
 
-// Fused gate + up + SwiGLU over [row_start, row_end):
-// Reuses x_q8 loads across BOTH gate and up rows in one pass (2 gate + 2 up via r4 for m==1;
-// 1 gate + 1 up via r2_m2 for m==2) and runs AVX2 SwiGLU immediately while results are hot in L1D.
-// Writes SwiGLU(gate, up) into G_out ([batch_m, total_rows]); uses U_tmp ([batch_m, total_rows]) as scratch.
+// Fused gate + up + SwiGLU over [row_start, row_end) with optional SiLU-gated `up` row skipping:
+// When gate_skip_thresh > -99.0f:
+//   1. Computes gate[row_start..row_end) with 4-row/2-row AVX2 Q8_K.
+//   2. Any row where all tokens have gate <= gate_skip_thresh (silu(gate) ~ 0) is zeroed and skipped
+//      in `up` completely — saving DDR4 weight reads for dead SwiGLU rows!
+//   3. Evaluates `up` ONLY on active rows using packed 4-row/2-row AVX2 Q8_K, then runs AVX2 SwiGLU.
 void chud_avx2_gemm_q8k_gu_swiglu_indexed_rows(
     uint32_t format_id,
     const void *gate_base,
@@ -1998,9 +2000,103 @@ void chud_avx2_gemm_q8k_gu_swiglu_indexed_rows(
     uint32_t row_start,
     uint32_t row_end,
     uint32_t cols,
-    uint32_t batch_m
+    uint32_t batch_m,
+    float gate_skip_thresh
 ) {
     if (batch_m == 0 || row_start >= row_end) return;
+    const uint32_t n_rows = row_end - row_start;
+    if (gate_skip_thresh > -99.0f && n_rows <= 1024 && (batch_m == 1 || batch_m == 2)) {
+        // 1. Compute gate rows
+        chud_avx2_gemm_q8k_indexed_rows(format_id, gate_base, x_q8_pool, tok_indices, G_out, total_rows, row_start, row_end, cols, batch_m);
+        // 2. Collect rows where at least one token survives the SiLU gate threshold
+        uint32_t act_rows[1024];
+        uint32_t n_act = 0;
+        if (batch_m == 1) {
+            for (uint32_t r = row_start; r < row_end; ++r) {
+                if (G_out[r] > gate_skip_thresh) {
+                    act_rows[n_act++] = r;
+                } else {
+                    G_out[r] = 0.0f;
+                    U_tmp[r] = 0.0f;
+                }
+            }
+        } else {
+            for (uint32_t r = row_start; r < row_end; ++r) {
+                if (G_out[r] > gate_skip_thresh || G_out[(size_t)total_rows + r] > gate_skip_thresh) {
+                    act_rows[n_act++] = r;
+                } else {
+                    G_out[r] = 0.0f; G_out[(size_t)total_rows + r] = 0.0f;
+                    U_tmp[r] = 0.0f; U_tmp[(size_t)total_rows + r] = 0.0f;
+                }
+            }
+        }
+        // 3. Evaluate `up` ONLY on active rows
+        if (n_act > 0) {
+            const uint8_t *ub = (const uint8_t *)up_base;
+            const size_t stride = format_row_bytes(format_id, cols);
+            const chud_block_q8_k *pool = (const chud_block_q8_k *)x_q8_pool;
+            const size_t nb = (size_t)(cols / 256);
+            const chud_block_q8_k *ptrs[2];
+            ptrs[0] = pool + (tok_indices ? (size_t)tok_indices[0] : (size_t)0) * nb;
+            if (batch_m == 2) {
+                ptrs[1] = pool + (tok_indices ? (size_t)tok_indices[1] : (size_t)1) * nb;
+            }
+            uint32_t k = 0;
+            if (format_has_q8k_r2(format_id)) {
+                if (batch_m == 1) {
+                    for (; k + 3 < n_act; k += 4) {
+                        const uint8_t *w4[4] = {
+                            ub + (size_t)act_rows[k + 0] * stride,
+                            ub + (size_t)act_rows[k + 1] * stride,
+                            ub + (size_t)act_rows[k + 2] * stride,
+                            ub + (size_t)act_rows[k + 3] * stride,
+                        };
+                        if (k + 7 < n_act) {
+                            for (int p = 0; p < 4; ++p) {
+                                const uint8_t *pf = ub + (size_t)act_rows[k + 4 + p] * stride;
+                                _mm_prefetch((const char *)(pf), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(pf + 128), _MM_HINT_T0);
+                            }
+                        }
+                        float u4[4];
+                        dispatch_q8k_r4(format_id, w4, ptrs[0], cols, u4);
+                        U_tmp[act_rows[k + 0]] = u4[0];
+                        U_tmp[act_rows[k + 1]] = u4[1];
+                        U_tmp[act_rows[k + 2]] = u4[2];
+                        U_tmp[act_rows[k + 3]] = u4[3];
+                    }
+                }
+                for (; k + 1 < n_act; k += 2) {
+                    const uint8_t *rp0 = ub + (size_t)act_rows[k + 0] * stride;
+                    const uint8_t *rp1 = ub + (size_t)act_rows[k + 1] * stride;
+                    if (k + 3 < n_act) {
+                        _mm_prefetch((const char *)(ub + (size_t)act_rows[k + 2] * stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(ub + (size_t)act_rows[k + 3] * stride), _MM_HINT_T0);
+                    }
+                    float u0[2] = {0.0f, 0.0f}, u1[2] = {0.0f, 0.0f};
+                    dispatch_q8k_r2(format_id, rp0, rp1, ptrs, cols, batch_m, u0, u1);
+                    U_tmp[act_rows[k + 0]] = u0[0];
+                    U_tmp[act_rows[k + 1]] = u1[0];
+                    if (batch_m == 2) {
+                        U_tmp[(size_t)total_rows + act_rows[k + 0]] = u0[1];
+                        U_tmp[(size_t)total_rows + act_rows[k + 1]] = u1[1];
+                    }
+                }
+            }
+            for (; k < n_act; ++k) {
+                float tmp[2] = {0.0f, 0.0f};
+                dispatch_q8k_tile(format_id, ub + (size_t)act_rows[k] * stride, ptrs, cols, batch_m, tmp);
+                U_tmp[act_rows[k]] = tmp[0];
+                if (batch_m == 2) U_tmp[(size_t)total_rows + act_rows[k]] = tmp[1];
+            }
+        }
+        // 4. Vectorized SwiGLU (skipped rows have G=0, U=0 -> exact 0)
+        for (uint32_t t = 0; t < batch_m; ++t) {
+            chud_avx2_swiglu_f32(G_out + (size_t)t * total_rows + row_start, U_tmp + (size_t)t * total_rows + row_start, n_rows);
+        }
+        return;
+    }
+
     if ((batch_m == 1 || batch_m == 2) && format_has_q8k_r2(format_id)) {
         const uint8_t *gb = (const uint8_t *)gate_base;
         const uint8_t *ub = (const uint8_t *)up_base;

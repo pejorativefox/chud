@@ -445,6 +445,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	}
 
 	t_dec := time.now()
+	last_sse_send := t_dec
 	logits := st.q4.logits_host if st.cfg.is_qwen4 else st.q35.logits_host
 	pos := u32(len(prompt_ids))
 	if st.cfg.is_qwen4 {
@@ -502,6 +503,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 					client_alive = false
 					break
 				}
+				last_sse_send = time.now()
 			} else {
 				switch ev.kind {
 				case .REASONING: strings.write_string(&acc_reasoning, ev.text)
@@ -513,6 +515,13 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 						arguments = strings.clone(ev.tool_call.arguments),
 					})
 				}
+			}
+		}
+		if req.stream && client_alive && time.duration_seconds(time.since(last_sse_send)) >= 5.0 {
+			if !send_str(sock, ": keepalive\n\n") {
+				client_alive = false
+			} else {
+				last_sse_send = time.now()
 			}
 		}
 		if !client_alive || hit_stop {
@@ -572,6 +581,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 							client_alive = false
 							break
 						}
+						last_sse_send = time.now()
 					} else {
 						switch ev.kind {
 						case .REASONING: strings.write_string(&acc_reasoning, ev.text)
@@ -639,6 +649,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 					client_alive = false
 					break
 				}
+				last_sse_send = time.now()
 			} else {
 				switch ev.kind {
 				case .REASONING: strings.write_string(&acc_reasoning, ev.text)

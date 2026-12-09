@@ -443,3 +443,9 @@ Follow-up to commit `9e1873c` (tiered VRAM cache, single-scale `Q8_K`, 2-row `_r
    - [x] Added vectorized `f16vec4 -> vec4` restore shader `shaders/f16_to_f32.comp` in `qwen4_mtp_finish_verify` (`rb = 0.4 ms/step`).
    - [x] Verified parity (`--parity-check --mtp 3 --max-tokens 128` on `UD-IQ3_XXS`: `B=1 vs B=4` `argmax_agree=124/128`, `mean_pos_max=1.0028` vs `B=1` noise floor `123/128`, `mean_pos_max=1.0067`).
    - [x] Reclaimed `+128 MiB` into MoE cache (`run-qwen4-iq3.sh`: `2560 -> 2688 MiB` @ 256k = `1,939 -> 2,051` slots at `6,824.6 MiB` total VRAM; `3072 -> 3200 MiB` @ 131k = `2,344 -> 2,442` slots at `6,456.8 MiB` total VRAM).
+7. **Phase 5e: SiLU-Gated `up` Row Skipping on CPU Misses (`src/cpu/avx2_kernels.c`, `src/quant/backend.odin`, `src/model/moe_cache.odin`) — DONE & VERIFIED (2026-12-09):**
+   - [x] Computes `gate` first in `chud_avx2_gemm_q8k_gu_swiglu_indexed_rows` and skips reading `up[r]` from DDR4 whenever all tokens in the miss group have `gate[r] <= CHUD_SILU_SKIP` (default **`-3.0`**, where `silu(-3.0) = -0.142`; `-100` disables), then runs packed 4-row/2-row AVX2 `Q8_K` ONLY on active `up` rows.
+   - [x] Sweep (`UD-IQ3_XXS`, `131k ctx`, `3200 MiB` = 2,442 slots, `--chat --mtp 3 --greedy --bench --max-tokens 512`):
+     - `CHUD_SILU_SKIP=-100` (off): `verify = 40.10 ms`, `moe cpu = 15.84 ms`, `59.91 tok/s`, parity `mean_pos_max=0.9749` (`124/128`)
+     - `CHUD_SILU_SKIP=-3.0` (**default**): `verify = 38.72 ms`, `moe cpu = 14.58 ms` (**`-1.26 ms`**), parity `mean_pos_max=0.8872` (below `B=1` noise floor `0.9728`, `121/128`)
+     - `CHUD_SILU_SKIP=-2.0`: `verify = 38.46 ms`, `moe cpu = 14.84 ms`, **`60.99 tok/s`**, parity `mean_pos_max=1.1263` (`120/128`)

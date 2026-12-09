@@ -214,7 +214,8 @@ MoE_Cache :: struct {
 	small_b_promo:     int,
 	fused_small_b:     bool, // BDA-unified grouped gate/up/down dispatches for B < 8 (env CHUD_FUSED_MOE=0 disables)
 	split_dma:         bool, // submit resident hits before promo copy+DMA (env CHUD_MOE_SPLIT_DMA=0 disables)
-	use_cpu_q8k:       bool, // Zen 3 AVX2 integer Q8_K dot products for CPU MoE misses (env CHUD_CPU_Q8K=0 disables)
+	use_cpu_q8k:          bool, // Zen 3 AVX2 integer Q8_K dot products for CPU MoE misses (env CHUD_CPU_Q8K=0 disables)
+	silu_skip_thresh:     f32,  // Skip CPU `up` row when gate <= thresh (env CHUD_SILU_SKIP; <= -99 disables)
 	gpu_ts_enabled:    bool, // per-layer GPU timestamp queries (env CHUD_MOE_TS=1 enables; forces sync wait)
 	ephem_enabled:        bool, // ephemeral VRAM streaming for prefill & small-B misses (env CHUD_EPHEM_PREFILL=0 disables)
 	ephem_in_flight:      bool,
@@ -310,6 +311,13 @@ moe_cache_init :: proc(
 	if env, found := os.lookup_env("CHUD_CPU_Q8K", context.temp_allocator); found {
 		mc.use_cpu_q8k = (env != "0") && (d_model % 256 == 0) && (d_ff % 256 == 0)
 		fmt.printf("[moe] use_cpu_q8k = %v (CHUD_CPU_Q8K)\n", mc.use_cpu_q8k)
+	}
+	mc.silu_skip_thresh = -3.0 // silu(-3.0) = -0.142; tunable via CHUD_SILU_SKIP (-100 disables)
+	if env, found := os.lookup_env("CHUD_SILU_SKIP", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_f64(env); v_ok {
+			mc.silu_skip_thresh = f32(v)
+			fmt.printf("[moe] silu_skip_thresh = %.2f (CHUD_SILU_SKIP)\n", v)
+		}
 	}
 	if env, found := os.lookup_env("CHUD_MOE_TS", context.temp_allocator); found && env != "0" {
 		mc.gpu_ts_enabled = true
@@ -1287,7 +1295,7 @@ prefill_cpu_miss_worker :: proc(ctx_raw: rawptr, start, end: int) {
 		} else if j.use_q8k {
 			toks := j.tok_ids[grp.off : grp.off + grp.cnt]
 			if desc.gate_fmt == desc.up_fmt {
-				quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, 0, d_ff, d_model, grp.cnt)
+				quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, 0, d_ff, d_model, grp.cnt, j.mc.silu_skip_thresh)
 			} else {
 				quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, 0, d_ff, d_model, grp.cnt)
 				quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, 0, d_ff, d_model, grp.cnt)
@@ -1331,7 +1339,7 @@ prefill_cpu_miss_gu_row_worker :: proc(ctx_raw: rawptr, start, end: int) {
 		if j.use_q8k {
 			toks := j.tok_ids[grp.off : grp.off + grp.cnt]
 			if desc.gate_fmt == desc.up_fmt {
-				quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, r0, r1, d_model, grp.cnt)
+				quant.avx2_gemm_q8k_gu_swiglu_indexed_rows(desc.gate_fmt, desc.gate_ptr, desc.up_ptr, j.mc.cpu_x_q8, toks, g_sl, u_sl, d_ff, r0, r1, d_model, grp.cnt, j.mc.silu_skip_thresh)
 			} else {
 				quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, r0, r1, d_model, grp.cnt)
 				quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, r0, r1, d_model, grp.cnt)

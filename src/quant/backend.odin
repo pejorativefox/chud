@@ -82,6 +82,7 @@ foreign avx2 {
 		row_end: u32,
 		cols: u32,
 		batch_m: u32,
+		gate_skip_thresh: f32,
 	) ---
 	chud_avx2_axpy_f32 :: proc(dst: [^]f32, src: [^]f32, weight: f32, n: u32) ---
 	chud_avx2_swiglu_f32 :: proc(gate_io: [^]f32, up: [^]f32, n: u32) ---
@@ -582,11 +583,12 @@ avx2_gemm_q8k_gu_swiglu_indexed_rows :: proc(
 	tok_indices: []u16,
 	g_out, u_tmp: []f32,
 	total_rows, row_start, row_end, cols, batch_m: int,
+	gate_skip_thresh: f32 = -100.0,
 ) {
 	tptr: [^]u16 = raw_data(tok_indices) if len(tok_indices) > 0 else nil
 	chud_avx2_gemm_q8k_gu_swiglu_indexed_rows(
 		u32(format), gate_ptr, up_ptr, raw_data(x_q8_pool), tptr, raw_data(g_out), raw_data(u_tmp),
-		u32(total_rows), u32(row_start), u32(row_end), u32(cols), u32(batch_m),
+		u32(total_rows), u32(row_start), u32(row_end), u32(cols), u32(batch_m), gate_skip_thresh,
 	)
 }
 
