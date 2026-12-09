@@ -224,6 +224,7 @@ MoE_Cache :: struct {
 	silu_skip_thresh:     f32,  // Skip CPU `up` row when gate <= thresh (env CHUD_SILU_SKIP; <= -99 disables)
 	gpu_ts_enabled:    bool, // per-layer GPU timestamp queries (env CHUD_MOE_TS=1 enables; forces sync wait)
 	ephem_enabled:        bool, // ephemeral VRAM streaming for prefill & small-B misses (env CHUD_EPHEM_PREFILL=0 disables)
+	prefill_evict:        bool, // legacy prefill persistent eviction + freq/LRU updates (env CHUD_PREFILL_EVICT=1 enables)
 	ephem_in_flight:      bool,
 	ephem_bank_in_flight: [2]bool,
 	ephem_bank:           int,
@@ -332,6 +333,11 @@ moe_cache_init :: proc(
 	if env, found := os.lookup_env("CHUD_EPHEM_PREFILL", context.temp_allocator); found {
 		mc.ephem_enabled = (env != "0") && (budget_mib >= 512 && max_prefill_tokens >= 64)
 		fmt.printf("[moe] ephem_prefill = %v (CHUD_EPHEM_PREFILL)\n", mc.ephem_enabled)
+	}
+	mc.prefill_evict = false
+	if env, found := os.lookup_env("CHUD_PREFILL_EVICT", context.temp_allocator); found {
+		mc.prefill_evict = (env != "0")
+		fmt.printf("[moe] prefill_evict = %v (CHUD_PREFILL_EVICT)\n", mc.prefill_evict)
 	}
 	mc.small_b_ephem = 0 // opt-in via CHUD_SMALLB_EPHEM=N (measured net-slower on DDR4+PCIe vs Zen 3 AVX2)
 	if env, found := os.lookup_env("CHUD_SMALLB_EPHEM", context.temp_allocator); found {
@@ -1830,15 +1836,20 @@ moe_forward_prefill :: proc(
 	is_promoted := make([]bool, n_exp, context.temp_allocator)
 	active_hit_slot := make([]bool, mc.num_slots, context.temp_allocator)
 
+	update_policy := (batch_b < 8) || mc.prefill_evict
 	max_wait_tl: u64 = 0
 	for e in 0 ..< n_exp {
 		cnt := counts[e]
 		if cnt == 0 do continue
 		key := Expert_Key{layer_idx = layer_idx, expert_id = u16(e)}
 		mc.stats.total_routed += u64(cnt)
-		moe_freq_bump(mc, key, cnt)
+		if update_policy {
+			moe_freq_bump(mc, key, cnt)
+		}
 		if slot_idx, found := mc.lookup[key]; found && mc.slots[slot_idx].valid {
-			lru_touch(mc, slot_idx)
+			if update_policy {
+				lru_touch(mc, slot_idx)
+			}
 			active_hit_slot[slot_idx] = true
 			mc.stats.gpu_hits += u64(cnt)
 			rt := mc.slots[slot_idx].ready_timeline
@@ -1901,8 +1912,10 @@ moe_forward_prefill :: proc(
 				min_cnt = 1
 			}
 		} else if batch_b >= 24 {
-			max_promo = min(max(layer_quota / 3, 16), staging_cap)
-			min_cnt = 4
+			if mc.prefill_evict {
+				max_promo = min(max(layer_quota / 3, 16), staging_cap)
+				min_cnt = 4
+			}
 		} else if small_promo {
 			max_promo = min(mc.small_b_promo, staging_cap)
 			min_cnt = 1
@@ -1918,11 +1931,13 @@ moe_forward_prefill :: proc(
 				slot_idx = t_layer.free_cursor
 				t_layer.free_cursor += 1
 			} else {
+				cand_key := Expert_Key{layer_idx = layer_idx, expert_id = cand.expert_id}
+				if small_promo && !mc.prefill_evict && mc.freq[cand_key] < u16(mc.promote_threshold) do continue
 				for evict_cur != -1 && active_hit_slot[evict_cur] {
 					evict_cur = mc.slots[evict_cur].lru_prev
 				}
 				if evict_cur == -1 do break
-				if !moe_admit(mc, Expert_Key{layer_idx = layer_idx, expert_id = cand.expert_id}, evict_cur) do continue
+				if !moe_admit(mc, cand_key, evict_cur) do continue
 				slot_idx = evict_cur
 				evict_cur = mc.slots[slot_idx].lru_prev
 				old_key := mc.slots[slot_idx].key
@@ -1953,10 +1968,10 @@ moe_forward_prefill :: proc(
 		}
 
 		// Ephemeral GPU streaming:
-		//  - Prefill (B >= 32): stream top remaining miss experts (cnt >= 2) into all ephem_slots.
+		//  - Prefill (B >= 24): stream top remaining miss experts (cnt >= 2) into all ephem_slots.
 		//  - MTP verify (2 <= B < 8): ping-pong across 2 halves of ephem_buf to offload 1..small_b_ephem
 		//    cold misses onto the GPU without evicting hot LRU slots or stalling between adjacent layers!
-		if batch_b >= 32 && mc.ephem_enabled && mc.ephem_slots > 0 && cur_src_off + mc.slot_bytes <= staging_slot_bytes {
+		if batch_b >= 24 && mc.ephem_enabled && mc.ephem_slots > 0 && cur_src_off + mc.slot_bytes <= staging_slot_bytes {
 			for cand in miss_cands {
 				if ephem_used >= mc.ephem_slots || cur_src_off + mc.slot_bytes > staging_slot_bytes || cand.cnt < 2 do break
 				if picked_cand[cand.expert_id] do continue

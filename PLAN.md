@@ -497,3 +497,43 @@ Previously, every `Qwen4_Layer` stored only a single `ram_experts: []Expert_RAM_
     - `--cpu-gguf-fallback`: **`41.19 tok/s`** (**2.25x faster**; `B=1 = 24.18 ms`, `moe = 6.04 ms`, `avg_cpu = 3.2 ms/tok` — **7.25x faster** CPU miss path).
   - Coherence check (`--cpu-gguf-fallback --mtp 3 --greedy --max-tokens 160`): clean, accurate technical output.
   - Note: first run after boot incurs one-time OS page-cache faults for GGUF shard 1 (`~94 ms` `moe cpu` cold -> `6.8 ms` warm).
+
+---
+
+### Phase 7: Prefill-Safe MoE Cache Isolation (Stop Prefill/Decode Cache Thrashing) (2026-12-09)
+
+#### Architecture & Handoff Explainer
+When alternating between **prefill** (`batch_b >= 24`, e.g., `B = 256` chunks for tool outputs/user turns) and **decode / MTP verify** (`B = 1` or `2 <= B < 8`), the live MoE GPU cache hit rate repeatedly crashed back to ~60% on state transitions.
+
+**Root causes in `src/model/moe_cache.odin`:**
+1. **`mc.freq` halving storm during prefill:** `moe_freq_bump` (`freq_window = num_slots * 16`, ~48k events) was called for every routed expert in `moe_forward_prefill`. A single 256-token prefill chunk touches ~200+ distinct experts/layer × 40 layers, adding ~32k events/chunk and halving the entire `mc.freq` map every ~384 prefill tokens. Decode's hot working set was halved down to `0–1`, while every prefill expert received a fresh `+4` right before admission.
+2. **Aggressive persistent evictions before `ephem_buf`:** Once the cache was full (`free_rem == 0`), prefill (`batch_b >= 24`) set `max_promo = min(max(layer_quota / 3, 16), staging_cap)` (~25 slots/layer/chunk → up to ~1,000 evictions/chunk across 40 layers) *before* falling back to `mc.ephem_buf`. Yet `mc.ephem_buf` is already allocated at 48 MiB (matching a full staging slot `STAGING_BUF_BYTES / 2 = 48 MiB`) and runs on the exact same GPU + split-DMA path with zero persistent evictions.
+3. **Cross-layer LRU thrashing & recency scrambling:** All layers in a quant tier share one `Cache_Tier` LRU list. Calling `lru_touch` on every prefill hit and evicting from `t_layer.lru_tail` caused layer `L` to evict slots belonging to layers `L+1..39` and pushed decode-hot experts toward `lru_tail`.
+4. **Unguarded 1-hit evictions in MTP verify (`small_promo`):** Unlike `B=1` decode (`moe_forward_layer_ext`), `small_promo` (`2 <= B < 8`) did not check `mc.freq[key] >= promote_threshold` before evicting when full, allowing one-off cold misses to evict previously hot experts whenever `mc.freq` was low.
+
+**Design (zero extra VRAM, reversible via env toggle):**
+- **Env toggle `CHUD_PREFILL_EVICT` (default `0` / disabled):** `CHUD_PREFILL_EVICT=1` restores the legacy prefill eviction + `freq`/LRU update behavior for A/B benchmarking.
+- **Cold startup (`free_rem > 0`):** Prefill still fills free slots (sorted by `cand.cnt`, balanced by `layer_quota`) so the cache warms up immediately on the first prompt.
+- **Warm prefill (`batch_b >= 8`, `free_rem == 0`, `!mc.prefill_evict`):**
+  - Skip `moe_freq_bump` and `lru_touch` for `batch_b >= 8` so decode's `mc.freq` histogram and LRU ordering survive prefill completely intact.
+  - Set `max_promo = 0` for `batch_b >= 24` when `free_rem == 0` so prefill performs **zero persistent evictions** and streams all hot miss experts (`cnt >= 2`) straight into `mc.ephem_buf` (lowering the ephemeral threshold from `batch_b >= 32` to `batch_b >= 24` so 24–31 token prompts still get GPU streaming).
+- **MTP verify (`2 <= B < 8`, `small_promo`):** When evicting (`free_rem == 0`) and `!mc.prefill_evict`, require `mc.freq[key] >= u16(mc.promote_threshold)` to match `B=1` decode.
+
+#### Implementation & Verification Checklist
+- [x] **1. Add `prefill_evict` config & `CHUD_PREFILL_EVICT` env toggle (`src/model/moe_cache.odin`):**
+  - Add `prefill_evict: bool` to `MoE_Cache` (default `false`; `CHUD_PREFILL_EVICT=1` enables legacy behavior).
+- [x] **2. Isolate `mc.freq` & LRU from prefill scans (`src/model/moe_cache.odin`):**
+  - In `moe_forward_prefill`, skip `moe_freq_bump` and `lru_touch` when `batch_b >= 8 && !mc.prefill_evict`.
+- [x] **3. Route warm prefill misses to `ephem_buf` instead of evicting (`src/model/moe_cache.odin`):**
+  - When `free_rem == 0 && batch_b >= 24 && !mc.prefill_evict`, leave `max_promo = 0` so all hot misses stream into `mc.ephem_buf` (lower `ephem_buf` prefill threshold from `batch_b >= 32` to `batch_b >= 24`).
+- [x] **4. Guard `small_promo` (MTP verify) evictions with `promote_threshold` (`src/model/moe_cache.odin`):**
+  - Require `mc.freq[key] >= u16(mc.promote_threshold)` before evicting a resident slot when `small_promo && !mc.prefill_evict`.
+- [x] **5. Build Binary (`./build.sh`):**
+  - Verify clean Odin compilation with zero errors/warnings.
+- [x] **6. Verification & A/B Benchmarks (Verified 2026-12-09):**
+  - `--test-moe-cache --moe-cache-mib 256 --threads 8`: **PASS** (`wall=567.0 us/lyr`, `max_rel_err=2.06e-02`).
+  - **3-turn alternating prefill ↔ decode A/B** (`Qwen4-35B-A3B-EXL3-16GB` + `UD-IQ2_XS`, `CHUD_EXL3_CPU_GGUF=all`, `131k ctx`, `3712 MiB` = 3,686 slots, `--mtp 3`, `--stats-interval 1`, `temp=0`, 200 gen tok/turn):
+    - **Turn 2 Prefill (1,967 new code tok):** `296.7 tok/s` (`6629 ms`, `1168` promos) → **`319.7 tok/s`** (`6153 ms`, `0` promos, **`+7.8%`**).
+    - **Turn 2 Decode (first 1.0s after prefill):** `74.5%` hit (`6,368` CPU misses, `64.9 tok/s`, turn avg `62.0 tok/s`) → **`81.5%` hit** (`+7.0%`, `5,188` CPU misses, `73.6 tok/s`, turn avg **`68.4 tok/s`**, **`+10.3%`**).
+    - **Turn 3 Prefill (2,232 new code tok):** `311.2 tok/s` (`7172 ms`, `1190` promos) → **`325.5 tok/s`** (`6857 ms`, `0` promos, **`+4.6%`**).
+    - **Turn 3 Decode (first 1.0s after prefill):** `76.3%` hit (`6,124` CPU misses, `665` promos, `64.6 tok/s`) → **`90.1%` hit** (**`+13.8%`**, `3,048` CPU misses **`-50.2%`**, `282` promos, **`69.9 tok/s`**).
