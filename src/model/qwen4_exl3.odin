@@ -3,6 +3,8 @@ package chud_model
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
+import "core:strings"
 import "core:time"
 import vk "vendor:vulkan"
 
@@ -359,6 +361,59 @@ sf_build_exl3_experts :: proc(
 	return descs, max_g, max_u, max_d, true
 }
 
+CPU_GGUF_Fallback_Mode :: enum {
+	OFF,
+	DECODE, // B=1 decode + small-B MTP verify (B < 8)
+	ALL,    // decode + prefill (all CPU misses)
+}
+
+@(private)
+resolve_cpu_gguf_mode :: proc(cli_enable: bool) -> CPU_GGUF_Fallback_Mode {
+	mode := CPU_GGUF_Fallback_Mode.DECODE if cli_enable else CPU_GGUF_Fallback_Mode.OFF
+	if env, found := os.lookup_env("CHUD_EXL3_CPU_GGUF", context.temp_allocator); found {
+		v := strings.to_lower(strings.trim_space(env), context.temp_allocator)
+		switch v {
+		case "0", "off", "false", "no":
+			mode = .OFF
+		case "1", "decode", "true", "yes":
+			mode = .DECODE
+		case "all", "both", "prefill":
+			mode = .ALL
+		}
+	}
+	return mode
+}
+
+@(private)
+gguf_build_ram_experts :: proc(
+	g: ^gguf.GGUF_File,
+	layer_idx: int,
+	n_exp: int,
+) -> (descs: []Expert_RAM_Desc, ok: bool) {
+	g_ti, g_ok := gguf.get_tensor(g, fmt.tprintf("blk.%d.ffn_gate_exps.weight", layer_idx))
+	u_ti, u_ok := gguf.get_tensor(g, fmt.tprintf("blk.%d.ffn_up_exps.weight", layer_idx))
+	d_ti, d_ok := gguf.get_tensor(g, fmt.tprintf("blk.%d.ffn_down_exps.weight", layer_idx))
+	if !(g_ok && u_ok && d_ok) do return nil, false
+	eg_bytes := g_ti.byte_size / u64(n_exp)
+	eu_bytes := u_ti.byte_size / u64(n_exp)
+	ed_bytes := d_ti.byte_size / u64(n_exp)
+	descs = make([]Expert_RAM_Desc, n_exp)
+	for e in 0 ..< n_exp {
+		descs[e] = Expert_RAM_Desc {
+			gate_ptr   = rawptr(uintptr(g_ti.data_ptr) + uintptr(u64(e) * eg_bytes)),
+			up_ptr     = rawptr(uintptr(u_ti.data_ptr) + uintptr(u64(e) * eu_bytes)),
+			down_ptr   = rawptr(uintptr(d_ti.data_ptr) + uintptr(u64(e) * ed_bytes)),
+			gate_fmt   = g_ti.format,
+			up_fmt     = u_ti.format,
+			down_fmt   = d_ti.format,
+			gate_bytes = eg_bytes,
+			up_bytes   = eu_bytes,
+			down_bytes = ed_bytes,
+		}
+	}
+	return descs, true
+}
+
 // Load Qwen4-35B-A3B EXL3 safetensors directory paired with an existing Qwen4 GGUF for the 11 GiB IQ4_NL PLE
 // table (and layer 0 hc_norm.weight when shards 1-9 are omitted).
 qwen4_load_exl3 :: proc(
@@ -369,8 +424,13 @@ qwen4_load_exl3 :: proc(
 	moe_cache_mib: int,
 	kv_use_f16 := false,
 	enable_mtp := false,
+	cpu_gguf_fallback := false,
 ) -> (m: Qwen4_Model, ok: bool) {
 	t0 := time.now()
+	cpu_gguf_mode := resolve_cpu_gguf_mode(cpu_gguf_fallback)
+	m.cpu_gguf_prefill = (cpu_gguf_mode == .ALL)
+	cpu_gguf_layers := 0
+	cpu_gguf_mtp := false
 	m.hp = gguf.read_hparams(ple_g)
 	m.n_layers = 40
 	m.max_ctx = u32(max_ctx)
@@ -555,6 +615,14 @@ qwen4_load_exl3 :: proc(
 		eg, eu, ed: u64
 		lyr.ram_experts, eg, eu, ed, u_ok = sf_build_exl3_experts(sf, lp, m.hp.expert_count, d_model_u, d_ff_u)
 		if !u_ok do return m, false
+		if cpu_gguf_mode != .OFF {
+			if c_exps, c_ok := gguf_build_ram_experts(ple_g, l, m.hp.expert_count); c_ok {
+				lyr.cpu_ram_experts = c_exps
+				cpu_gguf_layers += 1
+			} else if l == 0 {
+				fmt.eprintf("[qwen4_exl3 WARN] Paired GGUF missing blk.%d.ffn_*_exps.weight; CPU misses will use EXL3\n", l)
+			}
+		}
 		layer_specs[l] = Layer_Expert_Bytes{gate_bytes = eg, up_bytes = eu, down_bytes = ed}
 		if eg > max_exp_gate do max_exp_gate = eg
 		if eu > max_exp_up   do max_exp_up   = eu
@@ -618,6 +686,12 @@ qwen4_load_exl3 :: proc(
 		meg, meu, med: u64
 		ml.ram_experts, meg, meu, med, u_ok = sf_build_exl3_experts(sf, mp, m.hp.expert_count, d_model_u, d_ff_u)
 		if !u_ok do return m, false
+		if cpu_gguf_mode != .OFF {
+			if c_exps, c_ok := gguf_build_ram_experts(ple_g, 40, m.hp.expert_count); c_ok {
+				ml.cpu_ram_experts = c_exps
+				cpu_gguf_mtp = true
+			}
+		}
 		mtp_mc_ok: bool
 		m.mtp_moe_cache, mtp_mc_ok = moe_cache_init(
 			ctx, 128, d_model_u, d_ff_u, meg, meu, med,
@@ -705,5 +779,10 @@ qwen4_load_exl3 :: proc(
 		f64(total_vram) / (1024.0 * 1024.0),
 		"F16" if kv_use_f16 else "Q4_0",
 		max_ctx)
+	if cpu_gguf_mode != .OFF {
+		mode_s := "all (decode+prefill)" if cpu_gguf_mode == .ALL else "decode (B<8)"
+		fmt.printf("[qwen4_exl3] CPU GGUF fallback: %s | %d/%d trunk layers%s -> paired GGUF IQ on CPU misses, EXL3 on GPU\n",
+			mode_s, cpu_gguf_layers, m.n_layers, " + MTP(blk.40)" if cpu_gguf_mtp else "")
+	}
 	return m, true
 }

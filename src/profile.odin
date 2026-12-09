@@ -37,7 +37,7 @@ Profile_Env :: struct {
 }
 
 PROFILE_KEYS :: []string {
-	"name", "notes", "model", "ple_gguf", "ctx_size", "moe_cache_mib", "prefill_chunk", "mtp", "threads", "kv_f16",
+	"name", "notes", "model", "ple_gguf", "cpu_gguf_fallback", "ctx_size", "moe_cache_mib", "prefill_chunk", "mtp", "threads", "kv_f16",
 	"greedy", "temp", "top_p", "top_k", "presence_penalty", "frequency_penalty", "repeat_penalty",
 	"repeat_last_n", "host", "port", "alias", "reasoning_effort", "stats_interval", "env",
 }
@@ -85,6 +85,7 @@ profile_load :: proc(path: string, allocator := context.allocator) -> (p: Profil
 		case "notes":             p.notes = profile_str(&p, k, v)
 		case "model":             a.model_path = profile_path(&p, k, v, base_dir)
 		case "ple_gguf":          a.ple_gguf = profile_path(&p, k, v, base_dir)
+		case "cpu_gguf_fallback": a.cpu_gguf_fallback = profile_bool(&p, k, v)
 		case "ctx_size":          a.ctx_size = profile_int(&p, k, v)
 		case "moe_cache_mib":     a.moe_cache_mib = profile_int(&p, k, v); a.moe_cache_mib_set = true
 		case "prefill_chunk":     a.prefill_chunk = profile_int(&p, k, v)
@@ -192,6 +193,7 @@ profile_command :: proc(p: ^Profile, allocator := context.allocator) -> string {
 	a := &p.args
 	fmt.sbprintf(&b, "./chud --serve --model %s", a.model_path)
 	if a.ple_gguf != "" do fmt.sbprintf(&b, " --ple-gguf %s", a.ple_gguf)
+	if a.cpu_gguf_fallback do strings.write_string(&b, " --cpu-gguf-fallback")
 	fmt.sbprintf(&b, " --host %s --port %d", a.host, a.port)
 	if a.alias != "" do fmt.sbprintf(&b, " --alias %s", a.alias)
 	fmt.sbprintf(&b, " --ctx-size %d --moe-cache-mib %d --mtp %d --threads %d", a.ctx_size, a.moe_cache_mib, a.mtp_draft, a.threads)

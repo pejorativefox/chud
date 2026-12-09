@@ -161,6 +161,7 @@ qwen4_mtp_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	cvk.destroy_buffer(ctx, &m.mtp_ring_save_buf)
 	cvk.destroy_buffer(ctx, &m.mtp_verify_logits_buf)
 	delete(m.mtp_layer.ram_experts)
+	delete(m.mtp_layer.cpu_ram_experts)
 	delete(m.mtp_verify_logits_host)
 	delete(m.mtp_emb_host)
 }
@@ -475,17 +476,20 @@ qwen4_mtp_forward_block :: proc(
 			eids_batch[:top_k], ewts_batch[:top_k], lyr.ram_experts,
 			shexp_desc,
 			add_to_y = false, fuse_rebar_out = true, max_promotions = 2, async_chain = true,
+			cpu_ram_experts = lyr.cpu_ram_experts,
 		)
 	} else {
 		shexp_desc := Shared_Expert_GPU {
 			enabled = true, gate = lyr.shexp_gate, up = lyr.shexp_up, down = lyr.shexp_down, scale = 1.0,
 		}
+		cpu_exps := lyr.cpu_ram_experts if (batch_b < 8 || m.cpu_gguf_prefill) else nil
 		rebar_miss, has_miss, moe_ok = moe_forward_prefill(
 			&m.mtp_moe_cache, ctx, qb, pool, 0,
 			batch_b, top_k,
 			cur_sl, cur_rb[:batch_b * int(d_model)], blk_o_sl,
 			shg_sl, eids_batch, ewts_batch, lyr.ram_experts, shexp_desc,
 			async_chain = true,
+			cpu_ram_experts = cpu_exps,
 		)
 	}
 	if !moe_ok do return false

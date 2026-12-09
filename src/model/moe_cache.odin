@@ -856,6 +856,7 @@ moe_forward_layer_ext :: proc(
 	fuse_rebar_out := false,
 	max_promotions := 2,
 	async_chain := false,
+	cpu_ram_experts: []Expert_RAM_Desc = nil,
 ) -> (rebar_partial: cvk.Buffer_Slice, has_cpu_miss: bool, ok: bool) {
 	t_start := time.now()
 
@@ -1048,14 +1049,16 @@ moe_forward_layer_ext :: proc(
 	// 2. CONCURRENTLY evaluate ALL CPU cache-miss experts in just 2 thread-pool barriers!
 	t_cpu_start := time.now()
 	if n_misses > 0 {
-		use_q8 := mc.use_cpu_q8k
+		cpu_exps := cpu_ram_experts if len(cpu_ram_experts) > 0 else ram_experts
+		is_exl3_cpu := is_exl3_fmt(cpu_exps[misses[0].expert_id].gate_fmt)
+		use_q8 := mc.use_cpu_q8k && !is_exl3_cpu
 		if use_q8 {
 			quant.avx2_quantize_q8_k(x_cpu, mc.cpu_x_q8, int(mc.d_model))
 		}
 		job := CPU_Miss_Job {
 			mc          = mc,
 			x_cpu       = x_cpu,
-			ram_experts = ram_experts,
+			ram_experts = cpu_exps,
 			n_misses    = n_misses,
 			use_q8k     = use_q8,
 		}
@@ -1063,7 +1066,7 @@ moe_forward_layer_ext :: proc(
 			job.miss_ids[m_i] = misses[m_i].expert_id
 			job.miss_wts[m_i] = misses[m_i].weight
 		}
-		if is_exl3_fmt(ram_experts[misses[0].expert_id].gate_fmt) {
+		if is_exl3_cpu {
 			cpu.parallel_for(pool, n_misses, rawptr(&job), cpu_miss_exl3_b1_worker, min_chunk = 1)
 			d_model := int(mc.d_model)
 			mem.zero(raw_data(mc.cpu_partial), d_model * size_of(f32))
@@ -1775,6 +1778,7 @@ moe_forward_prefill :: proc(
 	ram_experts: []Expert_RAM_Desc,
 	shexp: Shared_Expert_GPU,
 	async_chain := false,
+	cpu_ram_experts: []Expert_RAM_Desc = nil,
 ) -> (rebar_partial: cvk.Buffer_Slice, has_cpu_miss: bool, ok: bool) {
 	t_start := time.now()
 	n_exp := len(ram_experts)
@@ -2233,10 +2237,11 @@ moe_forward_prefill :: proc(
 		mc.pf_prof.bucket_us += time.duration_microseconds(time.diff(t_start, t_gpu_sub)) - (0 if do_split_dma else promo_acc_us)
 		mc.pf_prof.record_us += time.duration_microseconds(time.diff(t_gpu_sub, t_cpu_start)) - (promo_acc_us if do_split_dma else 0)
 	}
-	use_q8 := mc.use_cpu_q8k && len(ram_experts) > 0 &&
-	          quant.avx2_q8k_supported(ram_experts[0].gate_fmt) &&
-	          quant.avx2_q8k_supported(ram_experts[0].up_fmt) &&
-	          quant.avx2_q8k_supported(ram_experts[0].down_fmt)
+	cpu_exps := cpu_ram_experts if len(cpu_ram_experts) > 0 else ram_experts
+	use_q8 := mc.use_cpu_q8k && len(cpu_exps) > 0 &&
+	          quant.avx2_q8k_supported(cpu_exps[0].gate_fmt) &&
+	          quant.avx2_q8k_supported(cpu_exps[0].up_fmt) &&
+	          quant.avx2_q8k_supported(cpu_exps[0].down_fmt)
 	miss_tok_ids := make([dynamic]u16, 0, batch_b * top_k, context.temp_allocator)
 	miss_tok_slots := make([]u32, batch_b * 8, context.temp_allocator)
 	miss_tok_wts   := make([]f32, batch_b * 8, context.temp_allocator)
@@ -2286,12 +2291,12 @@ moe_forward_prefill :: proc(
 	if total_misses > 0 {
 		job := Prefill_CPU_Job {
 			mc          = mc,
-			ram_experts = ram_experts,
+			ram_experts = cpu_exps,
 			groups      = miss_groups[:],
 			tok_ids     = miss_tok_ids[:],
 			use_q8k     = use_q8,
 		}
-		is_exl3_layer := len(ram_experts) > 0 && is_exl3_fmt(ram_experts[0].gate_fmt)
+		is_exl3_layer := len(cpu_exps) > 0 && is_exl3_fmt(cpu_exps[0].gate_fmt)
 		if len(miss_groups) >= 16 {
 			cpu.parallel_for(pool, len(miss_groups), rawptr(&job), prefill_cpu_miss_worker, min_chunk = 1)
 		} else if is_exl3_layer {
@@ -2299,7 +2304,7 @@ moe_forward_prefill :: proc(
 			job.exl3_xh_u = make([]f32, total_misses * d_model, context.temp_allocator)
 			job.exl3_xh_d = make([]f32, total_misses * d_ff, context.temp_allocator)
 			for grp in miss_groups {
-				desc := ram_experts[grp.expert_id]
+				desc := cpu_exps[grp.expert_id]
 				x_sl := mc.miss_x_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
 				quant.avx2_exl3_fwht_in(x_sl, (cast([^]u16)desc.gate_suh_ptr)[:d_model], job.exl3_xh_g[grp.off * d_model : (grp.off + grp.cnt) * d_model], d_model, grp.cnt)
 				quant.avx2_exl3_fwht_in(x_sl, (cast([^]u16)desc.up_suh_ptr)[:d_model],   job.exl3_xh_u[grp.off * d_model : (grp.off + grp.cnt) * d_model], d_model, grp.cnt)
@@ -2307,7 +2312,7 @@ moe_forward_prefill :: proc(
 			n_ff_blks := d_ff / 128
 			cpu.parallel_for(pool, len(miss_groups) * (2 * n_ff_blks), rawptr(&job), prefill_cpu_miss_exl3_gu_worker, min_chunk = 1)
 			for grp in miss_groups {
-				desc := ram_experts[grp.expert_id]
+				desc := cpu_exps[grp.expert_id]
 				g_sl := mc.miss_g_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
 				u_sl := mc.miss_u_host[grp.off * d_ff : (grp.off + grp.cnt) * d_ff]
 				quant.avx2_swiglu_f32(g_sl, u_sl)

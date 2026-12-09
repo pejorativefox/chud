@@ -74,7 +74,8 @@ Qwen4_Layer :: struct {
 	shexp_gate:       quant.Tensor_View, // [512, 2048]
 	shexp_up:         quant.Tensor_View, // [512, 2048]
 	shexp_down:       quant.Tensor_View, // [2048, 512]
-	ram_experts:      []Expert_RAM_Desc, // [256] pointers into shard 1 mmap
+	ram_experts:      []Expert_RAM_Desc, // [256] pointers into shard 1 mmap (or EXL3 safetensors)
+	cpu_ram_experts:  []Expert_RAM_Desc, // optional paired GGUF IQ experts for CPU miss fallback on EXL3 models
 }
 
 Qwen4_Model :: struct {
@@ -90,6 +91,7 @@ Qwen4_Model :: struct {
 	dn_repeat_mode:    u32,  // 0 = tiled (GGUF), 1 = interleaved/grouped (HF safetensors)
 	idx_kpool:         u32,
 	idx_top_k:         u32,
+	cpu_gguf_prefill:  bool, // when true, also use cpu_ram_experts for prefill (batch_b >= 8) CPU misses
 
 	// RAM-resident embedding tables (zero-copy mmap)
 	tok_embd_ptr:      rawptr,
@@ -603,7 +605,10 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	qwen4_mtp_destroy(ctx, m)
 
 	moe_cache_destroy(ctx, &m.moe_cache)
-	for &l in m.layers do delete(l.ram_experts)
+	for &l in m.layers {
+		delete(l.ram_experts)
+		delete(l.cpu_ram_experts)
+	}
 	delete(m.layers)
 	delete(m.ple_multipliers)
 	delete(m.ple_head_offsets)
@@ -1451,6 +1456,7 @@ qwen4_forward_batch_ext :: proc(
 				eids_batch[:top_k], ewts_batch[:top_k], lyr.ram_experts,
 				shexp_desc,
 				add_to_y = false, fuse_rebar_out = true, max_promotions = 2, async_chain = true,
+				cpu_ram_experts = lyr.cpu_ram_experts,
 			)
 		} else {
 			shexp_desc := Shared_Expert_GPU {
@@ -1460,6 +1466,7 @@ qwen4_forward_batch_ext :: proc(
 				down    = lyr.shexp_down,
 				scale   = 1.0,
 			}
+			cpu_exps := lyr.cpu_ram_experts if (batch_b < 8 || m.cpu_gguf_prefill) else nil
 			rebar_miss, has_miss, moe_ok = moe_forward_prefill(
 				&m.moe_cache, ctx, qb, pool, u16(l),
 				batch_b, top_k,
@@ -1468,6 +1475,7 @@ qwen4_forward_batch_ext :: proc(
 				eids_batch, ewts_batch, lyr.ram_experts,
 				shexp_desc,
 				async_chain = true,
+				cpu_ram_experts = cpu_exps,
 			)
 		}
 		if !moe_ok do return false

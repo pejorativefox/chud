@@ -28,6 +28,7 @@ CLI_Args :: struct {
 	vk_validation:    bool,
 	model_path:       string,
 	ple_gguf:         string,
+	cpu_gguf_fallback: bool,
 	prompt:        string,
 	max_tokens:    int,
 	ctx_size:      int,
@@ -150,6 +151,8 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.model_path = args[i] }
 		case "--ple-gguf":
 			if i + 1 < len(args) { i += 1; a.ple_gguf = args[i] }
+		case "--cpu-gguf-fallback":
+			a.cpu_gguf_fallback = true
 		case "--prompt":
 			if i + 1 < len(args) { i += 1; a.prompt = args[i] }
 		case "--max-tokens":
@@ -564,7 +567,7 @@ run_model_qwen4 :: proc(
 	m: model.Qwen4_Model
 	m_ok: bool
 	if sf != nil {
-		m, m_ok = model.qwen4_load_exl3(ctx, sf, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0))
+		m, m_ok = model.qwen4_load_exl3(ctx, sf, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0), cpu_gguf_fallback = args.cpu_gguf_fallback)
 	} else {
 		m, m_ok = model.qwen4_load(ctx, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0))
 	}

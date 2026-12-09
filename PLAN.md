@@ -449,3 +449,51 @@ Follow-up to commit `9e1873c` (tiered VRAM cache, single-scale `Q8_K`, 2-row `_r
      - `CHUD_SILU_SKIP=-100` (off): `verify = 40.10 ms`, `moe cpu = 15.84 ms`, `59.91 tok/s`, parity `mean_pos_max=0.9749` (`124/128`)
      - `CHUD_SILU_SKIP=-3.0` (**default**): `verify = 38.72 ms`, `moe cpu = 14.58 ms` (**`-1.26 ms`**), parity `mean_pos_max=0.8872` (below `B=1` noise floor `0.9728`, `121/128`)
      - `CHUD_SILU_SKIP=-2.0`: `verify = 38.46 ms`, `moe cpu = 14.84 ms`, **`60.99 tok/s`**, parity `mean_pos_max=1.1263` (`120/128`)
+
+---
+
+### Phase 6: Hybrid EXL3 GPU + Paired-GGUF IQ CPU Miss Fallback (2026-12-09)
+
+#### Architecture & Handoff Explainer
+When running an EXL3 safetensors model (`--model <exl3_dir> --ple-gguf <shard1.gguf>`), `chud` already mmaps the entire paired GGUF (shard 1 contains all IQ-quantized routed experts `blk.{0..40}.ffn_{gate,up,down}_exps.weight`; shard 2 contains the 11 GiB `IQ4_NL` PLE table).
+
+Previously, every `Qwen4_Layer` stored only a single `ram_experts: []Expert_RAM_Desc` pointing at the EXL3 safetensors trellis weights, and `moe_cache.odin` used that same slice for **both** GPU VRAM promotions/ephemeral streaming **and** CPU miss evaluation (`avx2_exl3_*`). Because EXL3 CPU miss evaluation requires per-tile trellis LUT decoding and FWHT rotations, it is slower on CPU than `chud`'s hand-tuned Zen 3 AVX2 integer `Q8_K` + fused `gate+up+SwiGLU` + `silu_skip` kernels for GGUF IQ quants (`IQ2_XS`, `IQ3_XXS`, etc.).
+
+**Design (zero extra VRAM, zero extra copies):**
+- **Keep `ram_experts` (EXL3) for all GPU paths:** VRAM LRU cache hits, `promote_expert_async`, `promo_copy_parallel`, and ephemeral GPU streaming stay 100% EXL3.
+- **Add `cpu_ram_experts` (paired GGUF IQ) for CPU misses:** `qwen4_load_exl3` slices `blk.{0..39}.ffn_{gate,up,down}_exps.weight` (and `blk.40` for MTP) directly from the already-mmapped `ple_g` into `lyr.cpu_ram_experts`. If a layer's GGUF expert tensors are absent, it logs a warning and gracefully falls back to EXL3 on CPU for that layer.
+- **Routing in `moe_cache.odin`:** `moe_forward_layer_ext` (`B=1` decode) and `moe_forward_prefill` (`B<8` MTP verify and `B>=8` prefill) take an optional `cpu_ram_experts: []Expert_RAM_Desc = nil` parameter. Only the CPU miss execution path (`CPU_Miss_Job`, `Prefill_CPU_Job`, `use_q8`, `is_exl3_layer`) reads `cpu_ram_experts`; GPU promotions still read `ram_experts`.
+- **Controls (opt-in, default off):**
+  - CLI: `--cpu-gguf-fallback` (enables `decode` mode: `B=1` + MTP verify `B<8` on GGUF IQ, prefill stays EXL3 unless `all` is requested)
+  - Env: `CHUD_EXL3_CPU_GGUF=0|decode|all|1` (`1` = `decode`, `all` = decode + prefill; env overrides CLI/profile)
+  - Profile JSON: `"cpu_gguf_fallback": true`
+- **Trade-offs to watch during verification:**
+  1. **RAM page cache:** CPU misses fault in GGUF shard 1 pages alongside EXL3 pages faulted in for GPU promotions.
+  2. **EXL3 vs. IQ weight delta:** A cached expert runs EXL3 while a missed expert runs the paired GGUF quant. Check `--mtp 3` acceptance rate, output coherence, and decode/prefill tok/s to verify the net speedup.
+
+#### Implementation & Verification Checklist
+- [x] **1. Model & Layer Plumbing (`src/model/qwen4.odin`, `src/model/qwen4_mtp.odin`):**
+  - Add `cpu_ram_experts: []Expert_RAM_Desc` to `Qwen4_Layer` and `cpu_gguf_fallback_prefill: bool` to `Qwen4_Model`.
+  - Free `cpu_ram_experts` in `qwen4_destroy` and `qwen4_mtp_destroy`.
+  - Pass `lyr.cpu_ram_experts` into `moe_forward_layer_ext` (`B=1`) and `moe_forward_prefill` (when `batch_b < 8 || m.cpu_gguf_fallback_prefill`).
+- [x] **2. MoE Cache Split Path (`src/model/moe_cache.odin`):**
+  - Add `cpu_ram_experts: []Expert_RAM_Desc = nil` to `moe_forward_layer_ext` and `moe_forward_prefill`.
+  - Route CPU miss workers (`CPU_Miss_Job`, `Prefill_CPU_Job`, `use_q8`, `is_exl3_layer`) to `cpu_exps`, keeping GPU promotions and ephemeral streaming strictly on `ram_experts`.
+- [x] **3. EXL3 Loader Population (`src/model/qwen4_exl3.odin`):**
+  - Add `CPU_GGUF_Fallback_Mode` (`OFF`, `DECODE`, `ALL`) and zero-copy `gguf_build_ram_experts` helper.
+  - Populate `lyr.cpu_ram_experts` for layers `0..<40` and `mtp_layer` (`blk.40`) from `ple_g` when enabled; log active mode and quant formats.
+- [x] **4. CLI, Env Var & Profile Wiring (`src/main.odin`, `src/profile.odin`):**
+  - Add `--cpu-gguf-fallback` CLI flag, `CHUD_EXL3_CPU_GGUF` env override (`0` / `decode` / `1` / `all`), and `"cpu_gguf_fallback"` profile key.
+- [x] **5. Build & Regression Checks:**
+  - `./build.sh` compiles cleanly.
+  - `./chud --test-moe-cache --moe-cache-mib 256 --threads 8` passes (`wall=567.7 us/lyr`).
+- [x] **6. GPU Benchmarks & Quality / MTP Acceptance Check (`Qwen4-35B-A3B-EXL3-16GB` + `UD-IQ2_XS`, 131k ctx, `3712 MiB` = 3,686 slots, warm page cache):**
+  - `--chat --mtp 3 --greedy --bench --max-tokens 512`:
+    - `CHUD_EXL3_CPU_GGUF=0` (baseline EXL3 CPU): `42.77 tok/s` (`verify = 41.47 ms`, `moe cpu = 12.97 ms`, `draft = 5.0 ms`, `33.7%` MTP accept @ `2.01 tok/step`; prefill `25 tok` in `365.8 ms`, `moe cpu = 177.15 ms`).
+    - `--cpu-gguf-fallback` (`decode`, `B < 8`): **`56.37 tok/s`** (**+31.8%**; `verify = 35.35 ms`, `moe cpu = 6.82 ms`, `draft = 3.9 ms`, `41.1%` MTP accept @ `2.23 tok/step`).
+    - `CHUD_EXL3_CPU_GGUF=all` (decode + prefill): **`60.09 tok/s`** (**+40.5%**; `verify = 34.86 ms`, `moe cpu = 7.14 ms`, `draft = 3.9 ms`, `45.1%` MTP accept @ `2.35 tok/step`; prefill `25 tok` in `310.3 ms`, `moe cpu = 78.64 ms`, **2.25x faster** prefill CPU misses).
+  - `--chat --mtp 0 --greedy --bench --max-tokens 256` (`B=1` decode):
+    - `CHUD_EXL3_CPU_GGUF=0` (baseline): `18.29 tok/s` (`B=1 = 54.56 ms`, `moe = 26.57 ms`, `avg_cpu = 23.2 ms/tok`).
+    - `--cpu-gguf-fallback`: **`41.19 tok/s`** (**2.25x faster**; `B=1 = 24.18 ms`, `moe = 6.04 ms`, `avg_cpu = 3.2 ms/tok` — **7.25x faster** CPU miss path).
+  - Coherence check (`--cpu-gguf-fallback --mtp 3 --greedy --max-tokens 160`): clean, accurate technical output.
+  - Note: first run after boot incurs one-time OS page-cache faults for GGUF shard 1 (`~94 ms` `moe cpu` cold -> `6.8 ms` warm).
