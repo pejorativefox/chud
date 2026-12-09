@@ -19,6 +19,8 @@ Engineered and benchmarked on **`darksun`**:
 | **Chat Sampled Decode (`--mtp 3 --temp 0.7 --top-k 20`)** | **~71 tok/s** | GPU Stage-1 radix top-K (zero full-logits PCIe readback) |
 | **3.8k Sparse Decode (`--mtp 3 --greedy`)** | **~68 tok/s** | Pure-GPU sparse QSA selection + Split-K FlashDecoding |
 | **Non-Speculative Decode (`--mtp 0 --greedy`)** | **~50 tok/s** | `19.9 ms/tok` (`B=1` BDA-fused MoE + async queue chaining) |
+| **`Qwen4-35B-A3B-UD-IQ3_XXS` (`--mtp 3`, 256k ctx)** | **~60 tok/s** | Tiered MoE cache (2,326 slots), single-scale Q8_K AVX2 misses |
+| **`Qwen4-35B-A3B-EXL3-16GB` (`--mtp 3`, 131k ctx)** | **~37 tok/s** | `2.67 bpw mcg` safetensors + paired PLE GGUF, 3,532 MoE slots (`6.6 GiB` VRAM) |
 | **Dense `Qwen3.5-4B-Q4_K_M` (`--greedy`)** | **~77 tok/s** | Full VRAM resident |
 
 ---
@@ -28,8 +30,9 @@ Engineered and benchmarked on **`darksun`**:
 - **Model architectures (zero-copy multi-shard GGUF):**
   - `qwen4exp` (`Qwen4-35B-A3B`): 40 hybrid layers (30 Gated DeltaNet + 10 Qwen Sparse Attention with Lightning Indexer), Hyper-Connections (`hc=4`), N-gram Per-Layer Embeddings (PLE), 256-expert MoE (top-8 + shared expert), and optional `blk.40` Multi-Token Prediction (MTP) speculative head.
   - `qwen35` (`Qwen3.5-4B` dense): 32 hybrid layers (Gated DeltaNet + full attention).
-- **Quantization formats (14 GPU Wave32 + CPU AVX2/scalar formats):**
-  - `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XS`, `IQ2_S`.
+- **Quantization formats (16 GPU Wave32 + CPU AVX2/scalar formats):**
+  - GGUF: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XS`, `IQ2_S`.
+  - EXL3 safetensors (`--model <dir> --ple-gguf <gguf>`): `EXL3_MCG`, `EXL3_MUL1` (`K = 2, 3, 4, 6, 8`, fused Wave32 `WHT128` + trellis GEMV/GEMV4 + Zen 3 AVX2 LUT).
 - **KV cache:** `Q4_0` (default, `~7,040 B/tok` across all 11 QSA layers including F16 indexer pool cache) or `F16` (`--kv-f16`).
 
 ---
@@ -54,14 +57,20 @@ Engineered and benchmarked on **`darksun`**:
 ## Quick Start
 
 ### 1. Recommended Server Launch Scripts (`--serve`)
-Two pre-tuned scripts are included for `Qwen4-35B-A3B-UD-IQ2_XS` on an 8 GB GPU:
+Pre-tuned launch scripts are included for 8 GB VRAM (`darksun`):
 
 ```bash
-# Safe 128k context (~6.19 GiB reported + ~0.45 GiB scratch -> ~1.5 GiB headroom, 3,001 MoE slots)
+# UD-IQ2_XS at 128k context (~6.2 GiB + scratch, 3,239 tiered MoE slots)
 ./run-qwen4-128k.sh
 
-# Safe 256k context (~6.82 GiB reported + ~0.45 GiB scratch -> ~0.9 GiB headroom, 2,751 MoE slots, zero GTT spill)
+# UD-IQ2_XS at 256k context (~6.8 GiB + scratch, zero GTT spill)
 ./run-qwen4-256k.sh
+
+# UD-IQ3_XXS at 256k context (~60 tok/s, 2,326 tiered MoE slots)
+./run-qwen4-iq3.sh
+
+# EXL3-16GB (2.67 bpw mcg safetensors + paired IQ4_NL PLE GGUF) at 131k context (3,532 MoE slots)
+./run-qwen4-exl3.sh
 ```
 
 Both scripts expose an OpenAI-compatible HTTP server on `http://127.0.0.1:8095` and support env overrides (`MODEL`, `HOST`, `PORT`, `ALIAS`) plus arbitrary extra CLI flags:

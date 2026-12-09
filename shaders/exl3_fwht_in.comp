@@ -1,0 +1,53 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Wave32 EXL3 input pre-transform:
+//   XH[b, k] = WHT128(X[b, :] * suh[:])
+// Dispatch: gx = K / 128, gy = batch_size, gz = 1, local_size_x = 32 (1 Wave32 per 128-element block).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX   { float     x[];   } IN_X;
+layout(set = 0, binding = 1) readonly buffer InSuh { float16_t s[];   } SUH;
+layout(set = 0, binding = 2) writeonly buffer OutH { float     xh[];  } OUT_H;
+
+layout(push_constant) uniform Exl3FwhtPush {
+    uint cols;
+} pc;
+
+void exl3_fwht128(inout float v[4], const uint lane) {
+    for (uint h = 1u; h < 32u; h <<= 1u) {
+        for (uint i = 0u; i < 4u; ++i) {
+            const float o = subgroupShuffleXor(v[i], h);
+            v[i] = ((lane & h) != 0u) ? (o - v[i]) : (v[i] + o);
+        }
+    }
+    const float a0 = v[0] + v[1];
+    const float a1 = v[0] - v[1];
+    const float a2 = v[2] + v[3];
+    const float a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint blk  = gl_WorkGroupID.x;
+    const uint b    = gl_WorkGroupID.y;
+    const uint k0   = blk * 128u;
+    const uint xoff = b * pc.cols + k0;
+
+    float v[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        uint idx = k0 + i * 32u + lane;
+        v[i] = IN_X.x[xoff + i * 32u + lane] * float(SUH.s[idx]);
+    }
+    exl3_fwht128(v, lane);
+    for (uint i = 0u; i < 4u; ++i) {
+        OUT_H.xh[xoff + i * 32u + lane] = v[i];
+    }
+}

@@ -1,0 +1,262 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused Wave32 EXL3 trellis GEMV/GEMV4:
+//   Y[b, n] = WHT128(WHT128(X[b, :] * suh[:]) * W_hat[:, :]) * (svh[n] / 128.0) * scale  (+ Y[b, n] if add_to_y)
+//
+// Input WHT128(X * suh) is computed on-the-fly per 128-element K-block in registers + LDS,
+// eliminating the separate exl3_fwht_in pass, scratch buffer, and global compute barrier!
+//
+// Compile-time macros:
+//   EXL3_KA   : integer bit-rate K (2, 3, 4, 6, 8)
+//   EXL3_HALF : 0 (integer rate) or 1 (K + 0.5, mul1 only)
+//   EXL3_CB   : 0 = 3inst, 1 = mcg, 2 = mul1
+//   EXL3_NB   : tokens per workgroup (1 or 4)
+//
+// Dispatch: gx = rows / 128, gy = (batch_size + EXL3_NB - 1) / EXL3_NB, gz = 1
+// Workgroup: 32 x 8 = 256 threads (8 Wave32 subgroups cooperating on 128-elem K-blocks).
+#ifndef EXL3_KA
+#define EXL3_KA 3
+#endif
+#ifndef EXL3_HALF
+#define EXL3_HALF 0
+#endif
+#ifndef EXL3_CB
+#define EXL3_CB 1
+#endif
+#ifndef EXL3_NB
+#define EXL3_NB 1
+#endif
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TrellisBuf { uint      w[]; } TRELLIS;
+layout(set = 0, binding = 1) readonly buffer InXBuf     { float     x[]; } X;
+layout(set = 0, binding = 2) readonly buffer InSuhBuf   { float16_t s[]; } SUH;
+layout(set = 0, binding = 3) readonly buffer InSvhBuf   { float16_t s[]; } SVH;
+layout(set = 0, binding = 4)          buffer OutYBuf    { float     y[]; } Y;
+
+layout(push_constant) uniform Exl3GemvPush {
+    uint  rows;       // N (output dim, multiple of 128)
+    uint  cols;       // K (input dim, multiple of 128)
+    uint  batch_size;
+    uint  add_to_y;
+    float scale;
+    uint  split_k;    // 1 = normal; >1 = gz in 0..split_k-1 writes partial to Y[gz*batch_size*rows + ...]
+} pc;
+
+const uint EXL3_TILE_U32  = 8u * uint(EXL3_KA) + 4u * uint(EXL3_HALF);
+const uint EXL3_TILE_BITS = 32u * EXL3_TILE_U32;
+const uint EXL3_SPAN      = 7u * uint(EXL3_KA) + 4u * uint(EXL3_HALF) + 16u;
+const uint EXL3_NAL       = (EXL3_SPAN + 31u) / 32u;
+const uint EXL3_NWL       = EXL3_NAL + 1u;
+
+// Shared LDS reused for per-subgroup input WHT128(X*suh) during K-loop, then partial sums at reduction
+shared float sh_buf[8][EXL3_NB][128];
+
+void exl3_lane_states(const uint base, const uint lane, out uint st[8]) {
+    int b = int(8u * lane * uint(EXL3_KA) + uint(EXL3_KA) + 4u * lane * uint(EXL3_HALF)) - 16;
+    if (b < 0) b += int(EXL3_TILE_BITS);
+    const uint w0 = uint(b) >> 5u;
+    const uint sh = uint(b) & 31u;
+
+    uint w[5];
+    [[unroll]] for (uint i = 0u; i < 5u; ++i) {
+        if (i < EXL3_NWL) {
+            uint wi = w0 + i;
+            if (wi >= EXL3_TILE_U32) wi -= EXL3_TILE_U32;
+            w[i] = TRELLIS.w[base + wi];
+        }
+    }
+    uint a[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        if (i < EXL3_NAL) {
+            a[i] = (w[i] << sh) | ((w[i + 1u] >> 1u) >> (31u - sh));
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint o = j * uint(EXL3_KA) + uint(EXL3_HALF) * ((j + 1u) >> 1u);
+        const uint q = o >> 5u;
+        const uint s = o & 31u;
+        uint v;
+        if (s <= 16u) {
+            v = a[q] >> (16u - s);
+        } else {
+            v = (a[q] << (s - 16u)) | (a[q + 1u] >> (48u - s));
+        }
+        st[j] = v & 0xffffu;
+    }
+}
+
+f16vec2 exl3_cb2(const uint s0, const uint s1) {
+#if EXL3_CB == 2
+    const uint x0 = s0 * 0x83DCD12Du;
+    const uint x1 = s1 * 0x83DCD12Du;
+    uint t0 = (x0 & 0x00ff00ffu) + ((x0 >> 8u) & 0x00ff00ffu);
+    uint t1 = (x1 & 0x00ff00ffu) + ((x1 >> 8u) & 0x00ff00ffu);
+    t0 = (t0 + (t0 >> 16u)) & 0xffffu;
+    t1 = (t1 + (t1 >> 16u)) & 0xffffu;
+    const f16vec2 h = unpackFloat2x16((t0 | (t1 << 16u)) + 0x64006400u);
+    const f16vec2 k = unpackFloat2x16(0xc9311eeeu);
+    precise f16vec2 r = fma(h, f16vec2(k.x), f16vec2(k.y));
+    return r;
+#else
+#if EXL3_CB == 0
+    const uint x0 = s0 * 89226354u + 64248484u;
+    const uint x1 = s1 * 89226354u + 64248484u;
+#else
+    const uint x0 = s0 * 0xCBAC1FEDu;
+    const uint x1 = s1 * 0xCBAC1FEDu;
+#endif
+    const f16vec2 h0 = unpackFloat2x16((x0 & 0x8fff8fffu) ^ 0x3b603b60u);
+    const f16vec2 h1 = unpackFloat2x16((x1 & 0x8fff8fffu) ^ 0x3b603b60u);
+    precise f16vec2 r = f16vec2(h0.x, h1.x) + f16vec2(h0.y, h1.y);
+    return r;
+#endif
+}
+
+void exl3_fwht128(inout float v[4], const uint lane) {
+    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const float o = subgroupShuffleXor(v[i], h);
+            v[i] = ((lane & h) != 0u) ? (o - v[i]) : (v[i] + o);
+        }
+    }
+    const float a0 = v[0] + v[1];
+    const float a1 = v[0] - v[1];
+    const float a2 = v[2] + v[3];
+    const float a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x; // 0..31 (1 Wave32)
+    const uint sg   = gl_LocalInvocationID.y; // 0..7
+    const uint nblk = gl_WorkGroupID.x;       // 0 .. rows/128 - 1
+    const uint b0   = gl_WorkGroupID.y * uint(EXL3_NB);
+    const uint gz   = gl_WorkGroupID.z;       // 0 .. split_k - 1
+
+    const uint n_ntiles = pc.rows >> 4u;
+    const uint n_kblks  = pc.cols >> 7u;      // cols / 128
+    const uint kblks_per_z = (n_kblks + pc.split_k - 1u) / pc.split_k;
+    const uint kblk_begin  = gz * kblks_per_z;
+    const uint kblk_end    = min(kblk_begin + kblks_per_z, n_kblks);
+    const uint tn0      = nblk * 8u;
+    const uint r0       = (lane & 3u) * 2u;   // 0, 2, 4, 6
+    const uint c0       = lane >> 2u;         // 0..7
+
+    uint xb[EXL3_NB];
+    [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+        uint bt = min(b0 + t, pc.batch_size - 1u);
+        xb[t] = bt * pc.cols;
+    }
+
+    float acc_lo[EXL3_NB][8];
+    float acc_hi[EXL3_NB][8];
+    [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+        [[unroll]] for (uint ti = 0u; ti < 8u; ++ti) {
+            acc_lo[t][ti] = 0.0;
+            acc_hi[t][ti] = 0.0;
+        }
+    }
+
+    for (uint kblk = kblk_begin + sg; kblk < kblk_end; kblk += 8u) {
+        const uint k0 = kblk * 128u;
+        // 1. Fused input WHT128(X * suh) for this 128-element K-block into subgroup-private LDS
+        float suh_v[4];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            suh_v[i] = float(SUH.s[k0 + i * 32u + lane]);
+        }
+        [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+            float xv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                xv[i] = X.x[xb[t] + k0 + i * 32u + lane] * suh_v[i];
+            }
+            exl3_fwht128(xv, lane);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                sh_buf[sg][t][i * 32u + lane] = xv[i];
+            }
+        }
+        subgroupMemoryBarrierShared();
+
+        // 2. Multiply all 8 k-tiles (128 K elements) against 8 n-tiles (128 N cols) from LDS
+        for (uint sub = 0u; sub < 8u; ++sub) {
+            const uint tk = kblk * 8u + sub;
+            const uint kl = sub * 16u + r0;
+            vec2 x_lo[EXL3_NB];
+            vec2 x_hi[EXL3_NB];
+            [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+                x_lo[t] = vec2(sh_buf[sg][t][kl],       sh_buf[sg][t][kl + 1u]);
+                x_hi[t] = vec2(sh_buf[sg][t][kl + 8u],  sh_buf[sg][t][kl + 9u]);
+            }
+
+            const uint tile_row = tk * n_ntiles + tn0;
+            [[unroll]] for (uint ti = 0u; ti < 8u; ++ti) {
+                uint st[8];
+                exl3_lane_states((tile_row + ti) * EXL3_TILE_U32, lane, st);
+                f16vec2 f0 = exl3_cb2(st[0], st[1]);
+                f16vec2 f1 = exl3_cb2(st[2], st[3]);
+                f16vec2 f2 = exl3_cb2(st[4], st[5]);
+                f16vec2 f3 = exl3_cb2(st[6], st[7]);
+                [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+                    acc_lo[t][ti] += dot(vec2(f0), x_lo[t]) + dot(vec2(f1), x_hi[t]);
+                    acc_hi[t][ti] += dot(vec2(f2), x_lo[t]) + dot(vec2(f3), x_hi[t]);
+                }
+            }
+        }
+    }
+
+    // Reduce across the 4 r0-lanes (lane & 3 == 0..3) within each Wave32 subgroup, then write to sh_buf
+    subgroupMemoryBarrierShared();
+    [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+        [[unroll]] for (uint ti = 0u; ti < 8u; ++ti) {
+            float lo = acc_lo[t][ti];
+            float hi = acc_hi[t][ti];
+            lo += subgroupShuffleXor(lo, 1u);
+            lo += subgroupShuffleXor(lo, 2u);
+            hi += subgroupShuffleXor(hi, 1u);
+            hi += subgroupShuffleXor(hi, 2u);
+            if ((lane & 3u) == 0u) {
+                sh_buf[sg][t][ti * 16u + c0]      = lo;
+                sh_buf[sg][t][ti * 16u + c0 + 8u] = hi;
+            }
+        }
+    }
+    barrier();
+
+    // Fuse output WHT128 + svh / 128.0 * scale across the 128 output cols!
+    if (sg < uint(EXL3_NB)) {
+        const uint bt = b0 + sg;
+        if (bt < pc.batch_size) {
+            float v[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint c = i * 32u + lane;
+                v[i] = (sh_buf[0][sg][c] + sh_buf[1][sg][c])
+                     + (sh_buf[2][sg][c] + sh_buf[3][sg][c])
+                     + (sh_buf[4][sg][c] + sh_buf[5][sg][c])
+                     + (sh_buf[6][sg][c] + sh_buf[7][sg][c]);
+            }
+            exl3_fwht128(v, lane);
+            const float inv128_sc = pc.scale * (1.0 / 128.0);
+            const uint n0 = nblk * 128u;
+            const uint y0 = (gz * pc.batch_size + bt) * pc.rows + n0;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint idx = i * 32u + lane;
+                float val = v[i] * float(SVH.s[n0 + idx]) * inv128_sc;
+                if (pc.add_to_y != 0u) {
+                    Y.y[y0 + idx] += val;
+                } else {
+                    Y.y[y0 + idx] = val;
+                }
+            }
+        }
+    }
+}

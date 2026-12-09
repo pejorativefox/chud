@@ -19,10 +19,12 @@ Qwen4_Layer :: struct {
 
 	// Hyper-Connections (pre-attn & pre-ffn)
 	hc_attn_norm:     cvk.Buffer_Slice,
-	hc_attn_down_inj: quant.Tensor_View, // [260, 8192]
+	hc_attn_down_inj: quant.Tensor_View, // [260, 8192] (GGUF) or [256, 8192] (EXL3)
+	hc_attn_inj:      quant.Tensor_View, // [4, 8192] (EXL3 split inject; rows==0 for GGUF)
 	hc_attn_up:       quant.Tensor_View, // [8192, 256]
 	hc_ffn_norm:      cvk.Buffer_Slice,
-	hc_ffn_down_inj:  quant.Tensor_View, // [260, 8192]
+	hc_ffn_down_inj:  quant.Tensor_View, // [260, 8192] (GGUF) or [256, 8192] (EXL3)
+	hc_ffn_inj:       quant.Tensor_View, // [4, 8192] (EXL3 split inject; rows==0 for GGUF)
 	hc_ffn_up:        quant.Tensor_View, // [8192, 256]
 
 	// PLE weights & rolling conv state (only blk.1)
@@ -36,7 +38,8 @@ Qwen4_Layer :: struct {
 	ple_conv_ckpt:    cvk.Buffer_Slice,  // [MTP_MAX_DRAFT * 9 * 8192] F32
 
 	// Gated DeltaNet weights & state (when is_recurrent)
-	dn_qkv_gate:      quant.Tensor_View, // [12288, 2048]
+	dn_qkv_gate:      quant.Tensor_View, // [12288, 2048] (GGUF) or [8192, 2048] (EXL3 in_proj_qkv)
+	dn_in_z:          quant.Tensor_View, // [4096, 2048] (EXL3 split in_proj_z; rows==0 for GGUF)
 	dn_beta_alpha:    quant.Tensor_View, // [64, 2048]
 	dn_conv1d:        cvk.Buffer_Slice,  // [4, 8192] F32
 	dn_ssm_a:         cvk.Buffer_Slice,  // [32] F32
@@ -82,6 +85,8 @@ Qwen4_Model :: struct {
 	kv_use_f16:        bool,
 	hc_count:          u32,
 	hc_low_rank:       u32,
+	hc_split_inj:      bool, // true for EXL3 safetensors where block_inject_weight is separate from input_mix_weight_down
+	dn_repeat_mode:    u32,  // 0 = tiled (GGUF), 1 = interleaved/grouped (HF safetensors)
 	idx_kpool:         u32,
 	idx_top_k:         u32,
 
@@ -719,6 +724,7 @@ cmd_hc_mix_batch :: proc(
 	w_down: quant.Tensor_View,
 	w_up: quant.Tensor_View,
 	batch_b: u32,
+	w_inj: quant.Tensor_View = {},
 ) -> bool {
 	d_model := u32(m.hp.embedding_length)
 	xn_sl   := cvk.buffer_full_slice(&m.hc_xn_buf)
@@ -734,16 +740,25 @@ cmd_hc_mix_batch :: proc(
 	if !cvk.cmd_dispatch(ctx, cmd, m.p_hc_norm, gn_bufs[:], &gp, size_of(Gnorm_Push), m.hc_count, batch_b, 1) do return false
 	cvk.cmd_compute_barrier(cmd)
 
-	// 2. lo_inject = (w_down @ xn) * (1 / hc) -> [B, w_down.rows] (260 or 256)
-	if !quant.gpu_gemv(qb, ctx, cmd, w_down, xn_sl, li_sl, batch_b, 1.0 / f32(m.hc_count), false) do return false
-	cvk.cmd_compute_barrier(cmd)
-
-	// 3. Compact & SiLU lo[0..255] -> hc_lo_buf[B, 256] (preserving inject[256..259] in hc_lo_inj_buf!)
+	// 2. lo_inject = (w_down @ xn) * (1 / hc) -> [B, w_down.rows] (260 fused or 256+4 split)
 	Silu_Push :: struct { n, in_stride: u32 }
-	sp := Silu_Push{n = m.hc_low_rank, in_stride = w_down.rows}
-	si_bufs := [2]cvk.Buffer_Slice{li_sl, lo_sl}
-	if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &sp, size_of(Silu_Push), (m.hc_low_rank + 255) / 256, batch_b, 1) do return false
-	cvk.cmd_compute_barrier(cmd)
+	if w_inj.rows > 0 {
+		if !quant.gpu_gemv(qb, ctx, cmd, w_down, xn_sl, lo_sl, batch_b, 1.0 / f32(m.hc_count), false) do return false
+		if !quant.gpu_gemv(qb, ctx, cmd, w_inj,  xn_sl, li_sl, batch_b, 1.0 / f32(m.hc_count), false) do return false
+		cvk.cmd_compute_barrier(cmd)
+		sp := Silu_Push{n = m.hc_low_rank, in_stride = m.hc_low_rank}
+		si_bufs := [2]cvk.Buffer_Slice{lo_sl, lo_sl}
+		if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &sp, size_of(Silu_Push), (m.hc_low_rank + 255) / 256, batch_b, 1) do return false
+		cvk.cmd_compute_barrier(cmd)
+	} else {
+		if !quant.gpu_gemv(qb, ctx, cmd, w_down, xn_sl, li_sl, batch_b, 1.0 / f32(m.hc_count), false) do return false
+		cvk.cmd_compute_barrier(cmd)
+		// 3. Compact & SiLU lo[0..255] -> hc_lo_buf[B, 256] (preserving inject[256..259] in hc_lo_inj_buf!)
+		sp := Silu_Push{n = m.hc_low_rank, in_stride = w_down.rows}
+		si_bufs := [2]cvk.Buffer_Slice{li_sl, lo_sl}
+		if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &sp, size_of(Silu_Push), (m.hc_low_rank + 255) / 256, batch_b, 1) do return false
+		cvk.cmd_compute_barrier(cmd)
+	}
 
 	// 4. gate = w_up @ hc_lo_buf[B, 256] -> [B, 8192]
 	if !quant.gpu_gemv(qb, ctx, cmd, w_up, lo_sl, gate_sl, batch_b, 1.0, false) do return false
@@ -773,8 +788,8 @@ cmd_hc_combine_batch :: proc(
 	cp := Comb_Push {
 		stream_dim  = d_model,
 		hc          = m.hc_count,
-		inj_off     = m.hc_low_rank,
-		inj_stride  = m.hc_low_rank + m.hc_count,
+		inj_off     = 0 if m.hc_split_inj else m.hc_low_rank,
+		inj_stride  = m.hc_count if m.hc_split_inj else (m.hc_low_rank + m.hc_count),
 		extra_scale = extra_scale,
 	}
 	bufs := [4]cvk.Buffer_Slice {
@@ -1156,18 +1171,33 @@ qwen4_forward_batch_ext :: proc(
 		}
 
 		// Pre-Attention HC Mix
-		if !cmd_hc_mix_batch(ctx, qb, cmd, m, res_sl, lyr.hc_attn_norm, lyr.hc_attn_down_inj, lyr.hc_attn_up, bu) do return false
+		if !cmd_hc_mix_batch(ctx, qb, cmd, m, res_sl, lyr.hc_attn_norm, lyr.hc_attn_down_inj, lyr.hc_attn_up, bu, lyr.hc_attn_inj) do return false
 
 		if lyr.is_recurrent {
 			// --- Gated DeltaNet ---
-			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_qkv_gate,   cur_sl, qkvz_sl, bu, 1.0, false) do return false
-			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_beta_alpha, cur_sl, ba_sl,   bu, 1.0, false) do return false
+			z_sl := qkvz_sl
+			qkv_x_stride := conv_ch + u32(m.hp.ssm_inner_size) // 12288 fused
+			dn_z_stride  := qkv_x_stride
+			dn_z_offset  := conv_ch
+			if lyr.dn_in_z.rows > 0 {
+				qkv_bytes := vk.DeviceSize(u64(bu) * u64(conv_ch) * size_of(f32))
+				z_bytes   := vk.DeviceSize(u64(bu) * u64(m.hp.ssm_inner_size) * size_of(f32))
+				qkv_only  := cvk.buffer_sub_slice(&m.qkvz_buf, 0, qkv_bytes)
+				z_sl       = cvk.buffer_sub_slice(&m.qkvz_buf, qkv_bytes, z_bytes)
+				if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_qkv_gate, cur_sl, qkv_only, bu, 1.0, false) do return false
+				if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_in_z,     cur_sl, z_sl,     bu, 1.0, false) do return false
+				qkv_x_stride = conv_ch
+				dn_z_stride  = u32(m.hp.ssm_inner_size)
+				dn_z_offset  = 0
+			} else {
+				if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_qkv_gate, cur_sl, qkvz_sl, bu, 1.0, false) do return false
+			}
+			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_beta_alpha, cur_sl, ba_sl, bu, 1.0, false) do return false
 			cvk.cmd_compute_barrier(cmd)
 
-			qkvz_stride := conv_ch + u32(m.hp.ssm_inner_size) // 12288
 			do_ck: u32 = 1 if (save_verify_ckpts && m.mtp_enabled) else 0
 			Conv_Push :: struct { channels, batch_size, x_stride, save_ckpts: u32 }
-			cp_dn := Conv_Push{channels = conv_ch, batch_size = bu, x_stride = qkvz_stride, save_ckpts = do_ck}
+			cp_dn := Conv_Push{channels = conv_ch, batch_size = bu, x_stride = qkv_x_stride, save_ckpts = do_ck}
 			dn_c_ck := lyr.dn_conv_ckpt if do_ck != 0 else lyr.dn_conv_st
 			conv_bufs := [5]cvk.Buffer_Slice{qkvz_sl, lyr.dn_conv1d, lyr.dn_conv_st, qkv_c_sl, dn_c_ck}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_dn_conv, conv_bufs[:], &cp_dn, size_of(Conv_Push), (conv_ch + 255) / 256) do return false
@@ -1182,19 +1212,19 @@ qwen4_forward_batch_ext :: proc(
 				n_qk            = u32(m.hp.ssm_group_count),
 				n_v             = u32(m.hp.ssm_time_step_rank),
 				d_head          = u32(m.hp.ssm_state_size),
-				repeat_mode     = 0,
+				repeat_mode     = m.dn_repeat_mode,
 				gate_is_sigmoid = 1,
 				alpha_offset    = u32(m.hp.ssm_time_step_rank),
 				batch_size      = bu,
-				z_stride        = qkvz_stride,
-				z_offset        = conv_ch,
+				z_stride        = dn_z_stride,
+				z_offset        = dn_z_offset,
 				ba_stride       = u32(m.hp.ssm_time_step_rank * 2),
 				save_ckpts      = do_ck,
 				eps             = m.hp.rms_eps,
 			}
 			dn_r_ck := lyr.dn_rec_ckpt if do_ck != 0 else lyr.dn_rec_st
 			dn_bufs := [10]cvk.Buffer_Slice {
-				qkv_c_sl, qkvz_sl, ba_sl, ba_sl,
+				qkv_c_sl, z_sl, ba_sl, ba_sl,
 				lyr.dn_ssm_a, lyr.dn_dt_bias, lyr.dn_ssm_norm,
 				lyr.dn_rec_st, dn_o_sl, dn_r_ck,
 			}
@@ -1354,7 +1384,7 @@ qwen4_forward_batch_ext :: proc(
 		if !cmd_hc_combine_batch(ctx, cmd, m, blk_o_sl, blk_o_sl, 0.0, bu) do return false
 
 		// Pre-FFN HC Mix -> cur_buf[B, 2048]
-		if !cmd_hc_mix_batch(ctx, qb, cmd, m, res_sl, lyr.hc_ffn_norm, lyr.hc_ffn_down_inj, lyr.hc_ffn_up, bu) do return false
+		if !cmd_hc_mix_batch(ctx, qb, cmd, m, res_sl, lyr.hc_ffn_norm, lyr.hc_ffn_down_inj, lyr.hc_ffn_up, bu, lyr.hc_ffn_inj) do return false
 
 		// MoE Router logits [B, 256] + Shared Expert Gate [B]
 		if !quant.gpu_gemv(qb, ctx, cmd, lyr.router_w,       cur_sl, rtr_sl, bu, 1.0, false) do return false

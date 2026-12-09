@@ -12,17 +12,21 @@ import "cpu"
 import "gguf"
 import "model"
 import "quant"
+import "safetensors"
 import "server"
 import "tokenizer"
 import cvk "vk"
 
 CLI_Args :: struct {
 	test_vk:       bool,
-	test_gguf:     bool,
-	test_quant:    bool,
-	test_moe:      bool,
-	vk_validation: bool,
-	model_path:    string,
+	test_gguf:        bool,
+	test_safetensors: bool,
+	test_quant:       bool,
+	test_exl3:        bool,
+	test_moe:         bool,
+	vk_validation:    bool,
+	model_path:       string,
+	ple_gguf:         string,
 	prompt:        string,
 	max_tokens:    int,
 	ctx_size:      int,
@@ -76,8 +80,12 @@ parse_args :: proc() -> CLI_Args {
 			a.test_vk = true
 		case "--test-gguf":
 			a.test_gguf = true
+		case "--test-safetensors":
+			a.test_safetensors = true
 		case "--test-quant":
 			a.test_quant = true
+		case "--test-exl3":
+			a.test_exl3 = true
 		case "--test-moe-cache":
 			a.test_moe = true
 		case "--parity-check":
@@ -108,6 +116,8 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.reasoning_effort = args[i] }
 		case "--model":
 			if i + 1 < len(args) { i += 1; a.model_path = args[i] }
+		case "--ple-gguf":
+			if i + 1 < len(args) { i += 1; a.ple_gguf = args[i] }
 		case "--prompt":
 			if i + 1 < len(args) { i += 1; a.prompt = args[i] }
 		case "--max-tokens":
@@ -149,6 +159,8 @@ print_usage :: proc() {
 	fmt.println("Usage:")
 	fmt.println("  ./chud --test-vk [--vk-validation]")
 	fmt.println("  ./chud --test-quant")
+	fmt.println("  ./chud --test-exl3")
+	fmt.println("  ./chud --test-safetensors --model <exl3_dir>")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
 	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--temp 0.7] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench] [--stats-interval 3]")
 	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8] [--temp 1.0] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--reasoning-effort high] [--stats-interval 3]")
@@ -258,6 +270,30 @@ run_test_vk :: proc(ctx: ^cvk.Context) -> bool {
 }
 
 run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
+	if os.is_dir(args.model_path) {
+		if len(args.ple_gguf) == 0 {
+			fmt.eprintln("[ERROR] EXL3 safetensors directory requires --ple-gguf <qwen4-shard1.gguf> for IQ4_NL PLE + tokenizer")
+			return false
+		}
+		sf, sf_ok := safetensors.load_dir(args.model_path)
+		if !sf_ok do return false
+		defer safetensors.unload(&sf)
+
+		g, g_ok := gguf.load(args.ple_gguf)
+		if !g_ok do return false
+		defer gguf.unload(&g)
+
+		tok, t_ok := tokenizer.load_from_gguf(&g)
+		if !t_ok do return false
+		defer tokenizer.destroy(&tok)
+
+		qb, qb_ok := quant.backend_init(ctx)
+		if !qb_ok do return false
+		defer quant.backend_destroy(ctx, &qb)
+
+		return run_model_qwen4(ctx, &g, &tok, &qb, args, &sf)
+	}
+
 	g, g_ok := gguf.load(args.model_path)
 	if !g_ok do return false
 	defer gguf.unload(&g)
@@ -471,13 +507,20 @@ run_model_qwen4 :: proc(
 	tok: ^tokenizer.Tokenizer,
 	qb: ^quant.Quant_Backend,
 	args: CLI_Args,
+	sf: ^safetensors.Safetensors_Model = nil,
 ) -> bool {
 	pool := cpu.pool_init(args.threads)
 	defer cpu.pool_destroy(pool)
 
 	cache_mib := args.moe_cache_mib if args.moe_cache_mib_set else 3072
 	mtp_k := clamp(args.mtp_draft, 0, model.MTP_MAX_DRAFT)
-	m, m_ok := model.qwen4_load(ctx, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0))
+	m: model.Qwen4_Model
+	m_ok: bool
+	if sf != nil {
+		m, m_ok = model.qwen4_load_exl3(ctx, sf, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0))
+	} else {
+		m, m_ok = model.qwen4_load(ctx, g, args.ctx_size, cache_mib, args.kv_f16, enable_mtp = (mtp_k > 0))
+	}
 	if !m_ok do return false
 	defer model.qwen4_destroy(ctx, &m)
 
@@ -651,6 +694,128 @@ run_model_qwen4 :: proc(
 	return true
 }
 
+run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
+	fmt.println("=== [test-exl3] EXL3 Wave32 GPU vs Zen 3 AVX2 Parity (K=2,3,4,6,8 x mcg/mul1 x B=1,2,4,7) ===")
+	ROWS :: 256
+	COLS :: 512
+	MAX_B :: 7
+
+	// Deterministic pseudo-random helper
+	rng_state: u64 = 0x5EED1234CAFEBABE
+	next_u32 :: proc(st: ^u64) -> u32 {
+		x := st^
+		x ~= x << 13
+		x ~= x >> 7
+		x ~= x << 17
+		st^ = x
+		return u32(x)
+	}
+	f32_to_f16_bits :: proc(v: f32) -> u16 {
+		// Exact round-to-nearest-even for normal small values in [-2, 2]
+		bits := transmute(u32)v
+		sign := u16((bits >> 16) & 0x8000)
+		exp  := int((bits >> 23) & 0xFF) - 127 + 15
+		mant := (bits >> 13) & 0x3FF
+		if exp <= 0 do return sign
+		if exp >= 31 do return sign | 0x7C00
+		return sign | u16(exp << 10) | u16(mant)
+	}
+
+	x_host  := make([]f32, MAX_B * COLS)
+	xh_host := make([]f32, MAX_B * COLS)
+	suh_f16 := make([]u16, COLS)
+	svh_f16 := make([]u16, ROWS)
+	y_cpu   := make([]f32, MAX_B * ROWS)
+	y_gpu   := make([]f32, MAX_B * ROWS)
+	defer { delete(x_host); delete(xh_host); delete(suh_f16); delete(svh_f16); delete(y_cpu); delete(y_gpu) }
+
+	for i in 0 ..< MAX_B * COLS {
+		x_host[i] = (f32(next_u32(&rng_state) & 0xFFFF) / 32768.0 - 1.0) * 0.5
+	}
+	for i in 0 ..< COLS {
+		s := f32(1.0) if (next_u32(&rng_state) & 1) == 0 else f32(-1.0)
+		suh_f16[i] = f32_to_f16_bits(s * (0.5 + f32(next_u32(&rng_state) & 0xFF) / 256.0))
+	}
+	for i in 0 ..< ROWS {
+		s := f32(1.0) if (next_u32(&rng_state) & 1) == 0 else f32(-1.0)
+		svh_f16[i] = f32_to_f16_bits(s * (0.5 + f32(next_u32(&rng_state) & 0xFF) / 256.0))
+	}
+
+	x_buf,   ok1 := cvk.create_buffer(ctx, vk.DeviceSize(MAX_B * COLS * size_of(f32)), .VRAM_LOCAL); if !ok1 do return false
+	xh_buf,  ok2 := cvk.create_buffer(ctx, vk.DeviceSize(MAX_B * COLS * size_of(f32)), .VRAM_LOCAL); if !ok2 do return false
+	suh_buf, ok3 := cvk.create_buffer(ctx, vk.DeviceSize(COLS * size_of(u16)), .VRAM_LOCAL);         if !ok3 do return false
+	svh_buf, ok4 := cvk.create_buffer(ctx, vk.DeviceSize(ROWS * size_of(u16)), .VRAM_LOCAL);         if !ok4 do return false
+	y_buf,   ok5 := cvk.create_buffer(ctx, vk.DeviceSize(MAX_B * ROWS * size_of(f32)), .VRAM_LOCAL); if !ok5 do return false
+	defer {
+		cvk.destroy_buffer(ctx, &x_buf); cvk.destroy_buffer(ctx, &xh_buf)
+		cvk.destroy_buffer(ctx, &suh_buf); cvk.destroy_buffer(ctx, &svh_buf); cvk.destroy_buffer(ctx, &y_buf)
+	}
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&x_buf),   raw_data(x_host),  x_buf.size)   do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&suh_buf), raw_data(suh_f16), suh_buf.size) do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&svh_buf), raw_data(svh_f16), svh_buf.size) do return false
+
+	ks  := [5]int{2, 3, 4, 6, 8}
+	cbs := [2]quant.Exl3_Codebook{.MCG, .MUL1}
+	bs  := [4]int{1, 2, 4, 7}
+	all_pass := true
+
+	for cb in cbs {
+		cb_name := "mcg" if cb == .MCG else "mul1"
+		for ka in ks {
+			n_tiles := (COLS / 16) * (ROWS / 16)
+			n_u32   := n_tiles * 8 * ka
+			trellis := make([]u32, n_u32)
+			for i in 0 ..< n_u32 do trellis[i] = next_u32(&rng_state)
+
+			t_buf, tok := cvk.create_buffer(ctx, vk.DeviceSize(n_u32 * size_of(u32)), .VRAM_LOCAL)
+			if !tok { delete(trellis); return false }
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&t_buf), raw_data(trellis), t_buf.size) {
+				cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false
+			}
+
+			worst_err: f32 = 0
+			for batch_b in bs {
+				quant.avx2_exl3_fwht_in(x_host, suh_f16, xh_host, COLS, batch_b)
+				quant.avx2_exl3_gemm_cols(
+					raw_data(trellis), xh_host, svh_f16, y_cpu,
+					ROWS, COLS, 0, ROWS / 128, batch_b, ka, cb, 1.0, false,
+				)
+
+				cvk.reset_descriptor_pool(ctx)
+				cmd, cok := cvk.begin_compute(ctx)
+				if !cok { cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false }
+				if !quant.gpu_exl3_matmul(
+					ctx, cmd,
+					cvk.buffer_full_slice(&t_buf), cvk.buffer_full_slice(&suh_buf), cvk.buffer_full_slice(&svh_buf),
+					cvk.buffer_full_slice(&x_buf), cvk.buffer_full_slice(&xh_buf), cvk.buffer_full_slice(&y_buf),
+					ROWS, COLS, u32(batch_b), ka, cb, 1.0, false,
+				) {
+					cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false
+				}
+				if !cvk.end_and_submit_compute(ctx) { cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false }
+				if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&y_buf), raw_data(y_gpu), vk.DeviceSize(batch_b * ROWS * size_of(f32))) {
+					cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false
+				}
+
+				for i in 0 ..< batch_b * ROWS {
+					e := abs(y_gpu[i] - y_cpu[i])
+					if e > worst_err do worst_err = e
+				}
+			}
+			ok_k := worst_err < 1e-3
+			if !ok_k do all_pass = false
+			fmt.printf("  EXL3 %-4s K=%d  [%s]  max_abs_err=%.2e  (y[0]=%.4f)\n",
+				cb_name, ka, "PASS" if ok_k else "FAIL", worst_err, y_cpu[0])
+			cvk.destroy_buffer(ctx, &t_buf)
+			delete(trellis)
+		}
+	}
+	if all_pass {
+		fmt.println("[PASS] All EXL3 Wave32 GPU vs Zen 3 AVX2 kernels verified!")
+	}
+	return all_pass
+}
+
 run_test_gguf :: proc(path: string, prompt: string) -> bool {
 	fmt.printf("=== [test-gguf] Loading %s ===\n", path)
 	g, ok := gguf.load(path)
@@ -688,12 +853,43 @@ run_test_gguf :: proc(path: string, prompt: string) -> bool {
 	return true
 }
 
+run_test_safetensors :: proc(dir_path: string) -> bool {
+	fmt.printf("=== [test-safetensors] Loading %s ===\n", dir_path)
+	t0 := time.now()
+	sf, ok := safetensors.load_dir(dir_path)
+	if !ok do return false
+	defer safetensors.unload(&sf)
+	ms := time.duration_milliseconds(time.since(t0))
+	fmt.printf("Shards: %d | Tensors: %d | Loaded in %.1f ms\n", len(sf.shards), len(sf.tensors), ms)
+	for name in ([?]string{"lm_head.trellis", "model.language_model.embed_tokens.weight", "model.language_model.layers.0.mlp.experts.0.gate_proj.trellis", "mtp.layers.0.self_attn.q_proj.trellis"}) {
+		if t, found := safetensors.get_tensor(&sf, name); found {
+			fmt.printf("  %-66s %v shape=%v (%d bytes)\n", name, t.dtype, t.shape[:t.n_dims], t.byte_size)
+		} else {
+			fmt.eprintf("[FAIL] Missing expected tensor '%s'\n", name)
+			return false
+		}
+	}
+	fmt.println("[PASS] Zero-copy safetensors mmap loader verified!")
+	return true
+}
+
 main :: proc() {
 	args := parse_args()
 
-	if !args.test_vk && !args.test_gguf && !args.test_quant && !args.test_moe && len(args.model_path) == 0 {
+	if !args.test_vk && !args.test_gguf && !args.test_safetensors && !args.test_quant && !args.test_exl3 && !args.test_moe && len(args.model_path) == 0 {
 		print_usage()
 		return
+	}
+
+	if args.test_safetensors {
+		if len(args.model_path) == 0 {
+			fmt.eprintln("--test-safetensors requires --model <exl3_dir>")
+			os.exit(1)
+		}
+		if !run_test_safetensors(args.model_path) {
+			os.exit(1)
+		}
+		if !args.test_vk && !args.test_gguf && !args.test_quant && !args.test_exl3 && !args.test_moe do return
 	}
 
 	if args.test_gguf {
@@ -704,7 +900,7 @@ main :: proc() {
 		if !run_test_gguf(args.model_path, args.prompt) {
 			os.exit(1)
 		}
-		if !args.test_vk && !args.test_quant && !args.test_moe do return
+		if !args.test_vk && !args.test_quant && !args.test_exl3 && !args.test_moe do return
 	}
 
 	ctx, vk_ok := cvk.init_context(args.vk_validation)
@@ -720,6 +916,11 @@ main :: proc() {
 	}
 	if args.test_quant {
 		if !run_test_quant(&ctx, args.threads) {
+			os.exit(1)
+		}
+	}
+	if args.test_exl3 {
+		if !run_test_exl3(&ctx) {
 			os.exit(1)
 		}
 	}

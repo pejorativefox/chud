@@ -47,17 +47,42 @@ for src in shaders/*.comp; do
             shader_count=$((shader_count + 1))
         done
     fi
+    if [[ "$base" == "exl3_gemv" ]]; then
+        for cb in "mcg:1" "mul1:2"; do
+            cbname="${cb%%:*}"
+            cbid="${cb#*:}"
+            for ka in 2 3 4 6 8; do
+                for nb_pair in "exl3_gemv:1" "exl3_gemv4:4"; do
+                    vname="${nb_pair%%:*}"
+                    nb="${nb_pair#*:}"
+                    outv="shaders/spv/${vname}_k${ka}_${cbname}.spv"
+                    if [[ ! -f "$outv" || "$src" -nt "$outv" ]]; then
+                        glslangValidator -V --target-env vulkan1.3 -Ishaders -DEXL3_KA=${ka} -DEXL3_HALF=0 -DEXL3_CB=${cbid} -DEXL3_NB=${nb} "$src" -o "$outv"
+                    fi
+                    shader_count=$((shader_count + 1))
+                done
+            done
+        done
+    fi
 done
 echo "[build] Compiled/verified ${shader_count} shaders."
 
 if [[ -f src/cpu/avx2_kernels.c ]]; then
     echo "[build] Compiling Zen 3 AVX2 C kernels..."
-    if [[ "$DEBUG" == "1" ]]; then
-        gcc -O2 -g -march=znver3 -mavx2 -mfma -mf16c -Wall -Wextra -c src/cpu/avx2_kernels.c -o build/avx2_kernels.o
-    else
-        gcc -O3 -march=znver3 -mavx2 -mfma -mf16c -fno-math-errno -Wall -Wextra -c src/cpu/avx2_kernels.c -o build/avx2_kernels.o
-    fi
-    ar rcs build/libavx2_kernels.a build/avx2_kernels.o
+    objs=()
+    for csrc in src/cpu/avx2_kernels.c src/cpu/avx2_exl3.c; do
+        if [[ -f "$csrc" ]]; then
+            cbase="$(basename "$csrc" .c)"
+            obj="build/${cbase}.o"
+            if [[ "$DEBUG" == "1" ]]; then
+                gcc -O2 -g -march=znver3 -mavx2 -mfma -mf16c -Wall -Wextra -c "$csrc" -o "$obj"
+            else
+                gcc -O3 -march=znver3 -mavx2 -mfma -mf16c -fno-math-errno -Wall -Wextra -c "$csrc" -o "$obj"
+            fi
+            objs+=("$obj")
+        fi
+    done
+    ar rcs build/libavx2_kernels.a "${objs[@]}"
 fi
 
 echo "[build] Building Odin binary -> ./chud..."

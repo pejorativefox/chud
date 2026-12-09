@@ -382,7 +382,15 @@ Diagnosed from a real `pi` agent session running `run-qwen4-256k.sh` (`UD-IQ2_XS
    - `encode_qwen_chat_prompt` now returns `pre_gen_prefix_len` (right before `<|im_start|>assistant\n<think>`), and `handle_chat_completions` prefills up to `pre_gen_prefix_len` (`compute_last_logits = false`), saves `prev_prompt_snap`, then prefills the trailing generation prompt.
    - Verified with `--serve`: aborting a 445-token turn mid-stream and sending a follow-up user message hit L2 at `cached=441, new=15` instead of falling back to L3/cold.
 
+### Phase 4 Completed: EXL3 Quant Backend Plug-in (2026-12-09)
+- **GPU Wave32 EXL3 (`shaders/exl3_gemv.comp`, `shaders/exl3_splitk_reduce.comp`, `src/quant/backend.odin`):**
+  - Single-dispatch fused `WHT128(X * suh)` + 16×16 trellis GEMV/GEMV4 (`K = 2, 3, 4, 6, 8` × `mcg`/`mul1`, `NB = 1, 4`) + fused output `WHT128 * (svh / 128)` with zero register spill (`64 VGPRs`, `0` scratch) and non-atomic `split_k = 8` for narrow-row wide-K projections (`hc_down` `[256, 8192]`).
+- **Zen 3 AVX2 EXL3 (`src/cpu/avx2_exl3.c`):**
+  - 65,536-entry exact FP16-rounded LUTs (`3inst`, `mcg`, `mul1`), AVX2 `fwht128_avx2`, and specialized `bm = 1..4` direct-dot for `K = 2, 3` (zero `W[16][16]` staging). Verified bit-accurate (`max_abs_err <= 2.10e-05`) via `--test-exl3`.
+- **Zero-Copy Safetensors Loader + Qwen4 EXL3 (`src/safetensors/loader.odin`, `src/model/qwen4_exl3.odin`, `src/model/moe_cache.odin`, `run-qwen4-exl3.sh`):**
+  - Loads all 128,514 tensors of `Qwen4-35B-A3B-EXL3-16GB` (`2.67 bpw mcg`) in ~460 ms paired with `--ple-gguf` for the 11 GiB `IQ4_NL` PLE table, with split `hc_attn_inj`/`hc_ffn_inj`, split `dn_in_z`, grouped DeltaNet head order (`dn_repeat_mode = 1`), tiered EXL3 MoE VRAM cache (`3,532` slots at `3584 MiB`), and full `mtp.layers.0` (`--mtp 3`) support.
+  - Verified on `darksun` (145 W cap, 131k ctx, `6,621 MiB` total VRAM): coherent generation, `71.0%` MTP acceptance (`avg_tok/step = 3.13`), `92.9%` GPU hit rate, **~37.0 tok/s** warm decode (**33.57 tok/s** incl. cold fill).
+
 ### Remaining Optional / Future Items
 - Expose `--preserve-thinking` / server default control (currently hardcoded `true` in `qwen_chat.odin`).
-- Keep `UD-IQ3_XXS` as a recommended drop-in `MODEL=...` option for long agentic coding sessions where 2-bit `UD-IQ2_XS` exhibits stronger tool-call inertia.
-- Phase 4: EXL3 Quant Backend plug-in (`shaders/exl3_wht128.comp`, `shaders/exl3_gemv.comp`, `src/cpu/avx2_exl3.c`).
+- Keep `UD-IQ3_XXS` (`run-qwen4-iq3.sh`) and `EXL3-16GB` (`run-qwen4-exl3.sh`) as higher-precision alternatives to `UD-IQ2_XS` for long agentic coding sessions.

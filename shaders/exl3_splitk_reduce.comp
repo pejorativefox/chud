@@ -1,0 +1,32 @@
+#version 460
+// Reduces split-K partial outputs PART[split_k, batch_size, rows] -> Y[batch_size, rows].
+// Dispatch: gx = (rows + 255) / 256, gy = batch_size, gz = 1
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer PartBuf { float p[]; } PART;
+layout(set = 0, binding = 1)           buffer OutYBuf { float y[]; } Y;
+
+layout(push_constant) uniform SplitKReducePush {
+    uint rows;
+    uint batch_size;
+    uint split_k;
+    uint add_to_y;
+} pc;
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (r >= pc.rows || b >= pc.batch_size) return;
+
+    uint stride = pc.batch_size * pc.rows;
+    uint off = b * pc.rows + r;
+    float sum = 0.0;
+    for (uint s = 0u; s < pc.split_k; ++s) {
+        sum += PART.p[s * stride + off];
+    }
+    if (pc.add_to_y != 0u) {
+        Y.y[off] += sum;
+    } else {
+        Y.y[off] = sum;
+    }
+}

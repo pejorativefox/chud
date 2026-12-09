@@ -71,6 +71,29 @@ foreign avx2 {
 	) ---
 	chud_avx2_axpy_f32 :: proc(dst: [^]f32, src: [^]f32, weight: f32, n: u32) ---
 	chud_avx2_swiglu_f32 :: proc(gate_io: [^]f32, up: [^]f32, n: u32) ---
+	chud_avx2_exl3_fwht_in :: proc(x: [^]f32, suh_f16: [^]u16, xh_out: [^]f32, cols: u32, batch_m: u32) ---
+	chud_avx2_exl3_gemm_cols :: proc(
+		trellis_ptr: rawptr,
+		xh: [^]f32,
+		svh_f16: [^]u16,
+		Y: [^]f32,
+		rows: u32,
+		cols: u32,
+		nblk_start: u32,
+		nblk_end: u32,
+		batch_m: u32,
+		ka: u32,
+		half_rate: u32,
+		cb_id: u32,
+		scale: f32,
+		accumulate: u32,
+	) ---
+}
+
+Exl3_Codebook :: enum u8 {
+	INST3 = 0,
+	MCG   = 1,
+	MUL1  = 2,
 }
 
 Q8_K_BLOCK_BYTES :: 320
@@ -84,10 +107,13 @@ Gemv_Push :: struct {
 }
 
 Tensor_View :: struct {
-	format: Quant_Format,
-	slice:  cvk.Buffer_Slice,
-	rows:   u32,
-	cols:   u32,
+	format:   Quant_Format,
+	slice:    cvk.Buffer_Slice,
+	rows:     u32,
+	cols:     u32,
+	exl3_suh: cvk.Buffer_Slice,
+	exl3_svh: cvk.Buffer_Slice,
+	exl3_ka:  u8,
 }
 
 Quant_Linear_VTable :: struct {
@@ -123,8 +149,10 @@ Quant_Linear_VTable :: struct {
 }
 
 Quant_Backend :: struct {
-	iq_lut_buf: cvk.Buffer,
-	vtables:    map[Quant_Format]Quant_Linear_VTable,
+	iq_lut_buf:       cvk.Buffer,
+	exl3_xh_buf:      cvk.Buffer, // lazily allocated 8 MiB scratch for EXL3 WHT128(X * suh) (64 x 128 KiB ring for B<=4)
+	exl3_xh_ring_idx: u32,
+	vtables:     map[Quant_Format]Quant_Linear_VTable,
 	// Smallest batch routed to the LDS-tiled gemm_* kernels (smaller batches use gemv4_*/gemv_*).
 	// The 16-token gemm tiles waste most of their work at B < 8. Env CHUD_GEMM_MIN_B overrides.
 	gemm_min_batch: u32,
@@ -212,6 +240,42 @@ default_gpu_gemv :: proc(
 	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
 }
 
+@(private)
+exl3_gpu_gemv :: proc(
+	qb: ^Quant_Backend,
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	w: Tensor_View,
+	x, y: cvk.Buffer_Slice,
+	batch_size: u32,
+	scale: f32,
+	add_to_y: bool,
+) -> bool {
+	cb := Exl3_Codebook.MUL1 if w.format == .EXL3_MUL1 else Exl3_Codebook.MCG
+	split_k: u32 = 1
+	if w.rows <= 512 && w.cols >= 4096 {
+		split_k = 8
+	}
+	part_sl: cvk.Buffer_Slice
+	if split_k > 1 {
+		need := vk.DeviceSize(u64(split_k) * u64(batch_size) * u64(w.rows) * size_of(f32))
+		if qb.exl3_xh_buf.handle == 0 || qb.exl3_xh_buf.size < need {
+			if qb.exl3_xh_buf.handle != 0 {
+				cvk.destroy_buffer(ctx, &qb.exl3_xh_buf)
+			}
+			alloc_sz := max(need, vk.DeviceSize(2 * 1024 * 1024))
+			ok: bool
+			qb.exl3_xh_buf, ok = cvk.create_buffer(ctx, alloc_sz, .VRAM_LOCAL)
+			if !ok do return false
+		}
+		part_sl = cvk.buffer_sub_slice(&qb.exl3_xh_buf, 0, need)
+	}
+	return gpu_exl3_matmul(
+		ctx, cmd, w.slice, w.exl3_suh, w.exl3_svh, x, part_sl, y,
+		w.rows, w.cols, batch_size, int(w.exl3_ka), cb, scale, add_to_y, split_k,
+	)
+}
+
 backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 	// Pack all IQ LUTs into a single 15,936-byte read-only VRAM buffer matching shaders/common.glsl offsets
 	TOTAL_UINTS :: 16 + 128 + 256 + 512 + 1024 + 2048 // 3984 uint32s
@@ -297,11 +361,23 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 	reg(&qb, .IQ2_XS,  "gemv_iq2_xs",  "gemm_iq2_xs",  true,  true)
 	reg(&qb, .IQ2_S,   "gemv_iq2_s",   "gemm_iq2_s",   true,  true)
 
+	qb.vtables[.EXL3_MCG] = Quant_Linear_VTable {
+		format   = .EXL3_MCG,
+		gpu_gemv = exl3_gpu_gemv,
+	}
+	qb.vtables[.EXL3_MUL1] = Quant_Linear_VTable {
+		format   = .EXL3_MUL1,
+		gpu_gemv = exl3_gpu_gemv,
+	}
+
 	return qb, true
 }
 
 backend_destroy :: proc(ctx: ^cvk.Context, qb: ^Quant_Backend) {
 	cvk.destroy_buffer(ctx, &qb.iq_lut_buf)
+	if qb.exl3_xh_buf.handle != 0 {
+		cvk.destroy_buffer(ctx, &qb.exl3_xh_buf)
+	}
 	for _, vt in qb.vtables {
 		delete(vt.gemv4_shader)
 		delete(vt.moe_gu_shader)
@@ -373,6 +449,7 @@ gpu_gemv :: proc(
 	batch_size: u32 = 1,
 	scale: f32 = 1.0,
 	add_to_y := false,
+	trailing_barrier := true,
 ) -> bool {
 	vt, found := qb.vtables[w.format]
 	if !found {
@@ -486,4 +563,86 @@ avx2_axpy_f32 :: proc(dst, src: []f32, weight: f32) {
 
 avx2_swiglu_f32 :: proc(gate_io, up: []f32) {
 	chud_avx2_swiglu_f32(raw_data(gate_io), raw_data(up), u32(len(gate_io)))
+}
+
+avx2_exl3_fwht_in :: proc(x: []f32, suh_f16: []u16, xh_out: []f32, cols, batch_m: int) {
+	chud_avx2_exl3_fwht_in(raw_data(x), raw_data(suh_f16), raw_data(xh_out), u32(cols), u32(batch_m))
+}
+
+avx2_exl3_gemm_cols :: proc(
+	trellis_ptr: rawptr,
+	xh: []f32,
+	svh_f16: []u16,
+	y: []f32,
+	rows, cols, nblk_start, nblk_end, batch_m: int,
+	ka: int,
+	cb: Exl3_Codebook,
+	scale: f32 = 1.0,
+	accumulate := false,
+	half_rate := false,
+) {
+	chud_avx2_exl3_gemm_cols(
+		trellis_ptr, raw_data(xh), raw_data(svh_f16), raw_data(y),
+		u32(rows), u32(cols), u32(nblk_start), u32(nblk_end), u32(batch_m),
+		u32(ka), 1 if half_rate else 0, u32(cb), scale, 1 if accumulate else 0,
+	)
+}
+
+gpu_exl3_matmul :: proc(
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	trellis_sl: cvk.Buffer_Slice,
+	suh_sl: cvk.Buffer_Slice,
+	svh_sl: cvk.Buffer_Slice,
+	x_sl: cvk.Buffer_Slice,
+	part_sl: cvk.Buffer_Slice,
+	y_sl: cvk.Buffer_Slice,
+	rows, cols, batch_size: u32,
+	ka: int,
+	cb: Exl3_Codebook,
+	scale: f32 = 1.0,
+	add_to_y := false,
+	split_k: u32 = 1,
+) -> bool {
+	// Single fused Wave32 EXL3 dispatch: input WHT128(X*suh) + trellis GEMV/GEMV4 + output WHT128*(svh/128)
+	// When split_k > 1 (narrow-row wide-K projections like hc_down [256, 8192]), splits K across gz
+	// workgroups into part_sl and reduces into y_sl.
+	use_nb4 := batch_size > 1
+	cb_str := "mul1" if cb == .MUL1 else "mcg"
+	sh_name := fmt.tprintf("%s_k%d_%s", "exl3_gemv4" if use_nb4 else "exl3_gemv", ka, cb_str)
+	p_gemv, g_ok := cvk.get_pipeline(ctx, sh_name, 5, 6 * size_of(u32), true)
+	if !g_ok do return false
+
+	Exl3_Push :: struct {
+		rows:       u32,
+		cols:       u32,
+		batch_size: u32,
+		add_to_y:   u32,
+		scale:      f32,
+		split_k:    u32,
+	}
+	ep := Exl3_Push {
+		rows       = rows,
+		cols       = cols,
+		batch_size = batch_size,
+		add_to_y   = 0 if split_k > 1 else (1 if add_to_y else 0),
+		scale      = scale,
+		split_k    = split_k,
+	}
+	nb: u32 = 4 if use_nb4 else 1
+	gy := (batch_size + nb - 1) / nb
+	out_sl := part_sl if split_k > 1 else y_sl
+	gm_bufs := [5]cvk.Buffer_Slice{trellis_sl, x_sl, suh_sl, svh_sl, out_sl}
+	if !cvk.cmd_dispatch(ctx, cmd, p_gemv, gm_bufs[:], &ep, size_of(Exl3_Push), rows / 128, gy, split_k) do return false
+
+	if split_k > 1 {
+		cvk.cmd_compute_barrier(cmd)
+		p_red, r_ok := cvk.get_pipeline(ctx, "exl3_splitk_reduce", 2, 4 * size_of(u32), true)
+		if !r_ok do return false
+		Red_Push :: struct { rows, batch_size, split_k, add_to_y: u32 }
+		rp := Red_Push{rows = rows, batch_size = batch_size, split_k = split_k, add_to_y = 1 if add_to_y else 0}
+		rb := [2]cvk.Buffer_Slice{part_sl, y_sl}
+		if !cvk.cmd_dispatch(ctx, cmd, p_red, rb[:], &rp, size_of(Red_Push), (rows + 255) / 256, batch_size, 1) do return false
+	}
+	return true
 }

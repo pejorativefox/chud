@@ -179,8 +179,8 @@ cmd_hc_combine_into :: proc(
 	cp := Comb_Push {
 		stream_dim  = d_model,
 		hc          = m.hc_count,
-		inj_off     = m.hc_low_rank,
-		inj_stride  = m.hc_low_rank + m.hc_count,
+		inj_off     = 0 if m.hc_split_inj else m.hc_low_rank,
+		inj_stride  = m.hc_count if m.hc_split_inj else (m.hc_low_rank + m.hc_count),
 		extra_scale = extra_scale,
 	}
 	bufs := [4]cvk.Buffer_Slice {
@@ -292,7 +292,7 @@ qwen4_mtp_forward_block :: proc(
 	cvk.cmd_compute_barrier(cmd)
 
 	// 3. Pre-Attention HC Mix -> cur_buf
-	if !cmd_hc_mix_batch(ctx, qb, cmd, m, mtp_res_sl, lyr.hc_attn_norm, lyr.hc_attn_down_inj, lyr.hc_attn_up, bu) do return false
+	if !cmd_hc_mix_batch(ctx, qb, cmd, m, mtp_res_sl, lyr.hc_attn_norm, lyr.hc_attn_down_inj, lyr.hc_attn_up, bu, lyr.hc_attn_inj) do return false
 
 	// 4. QSA Attention (identical to trunk QSA layers, with pure-GPU sparse Top-K!)
 	seq_len_b0 := start_pos + 1
@@ -410,7 +410,7 @@ qwen4_mtp_forward_block :: proc(
 
 	// 5. Post-Attention HC Combine + Pre-FFN HC Mix + MoE Router
 	if !cmd_hc_combine_into(ctx, cmd, m, mtp_res_sl, blk_o_sl, blk_o_sl, 0.0, bu) do return false
-	if !cmd_hc_mix_batch(ctx, qb, cmd, m, mtp_res_sl, lyr.hc_ffn_norm, lyr.hc_ffn_down_inj, lyr.hc_ffn_up, bu) do return false
+	if !cmd_hc_mix_batch(ctx, qb, cmd, m, mtp_res_sl, lyr.hc_ffn_norm, lyr.hc_ffn_down_inj, lyr.hc_ffn_up, bu, lyr.hc_ffn_inj) do return false
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.router_w,       cur_sl, rtr_sl, bu, 1.0, false) do return false
 	if !quant.gpu_gemv(qb, ctx, cmd, lyr.shexp_gate_inp, cur_sl, shg_sl, bu, 1.0, false) do return false
 	cvk.cmd_compute_barrier(cmd)

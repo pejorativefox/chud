@@ -19,15 +19,28 @@ Expert_Key :: struct {
 }
 
 Expert_RAM_Desc :: struct {
-	gate_ptr:   rawptr,
-	up_ptr:     rawptr,
-	down_ptr:   rawptr,
-	gate_fmt:   quant.Quant_Format,
-	up_fmt:     quant.Quant_Format,
-	down_fmt:   quant.Quant_Format,
-	gate_bytes: u64,
-	up_bytes:   u64,
-	down_bytes: u64,
+	gate_ptr:           rawptr,
+	up_ptr:             rawptr,
+	down_ptr:           rawptr,
+	gate_fmt:           quant.Quant_Format,
+	up_fmt:             quant.Quant_Format,
+	down_fmt:           quant.Quant_Format,
+	gate_bytes:         u64, // total bytes in VRAM slot (for EXL3: align256(trellis)+align256(suh)+align256(svh))
+	up_bytes:           u64,
+	down_bytes:         u64,
+	// Optional EXL3 metadata (nil/0 for GGUF)
+	gate_suh_ptr:       rawptr,
+	gate_svh_ptr:       rawptr,
+	up_suh_ptr:         rawptr,
+	up_svh_ptr:         rawptr,
+	down_suh_ptr:       rawptr,
+	down_svh_ptr:       rawptr,
+	gate_trellis_bytes: u64,
+	up_trellis_bytes:   u64,
+	down_trellis_bytes: u64,
+	gate_ka:            u8,
+	up_ka:              u8,
+	down_ka:            u8,
 }
 
 Layer_Expert_Bytes :: struct {
@@ -62,7 +75,73 @@ Cache_Slot :: struct {
 	gate_fmt:       quant.Quant_Format,
 	up_fmt:         quant.Quant_Format,
 	down_fmt:       quant.Quant_Format,
+	gate_suh_slice: cvk.Buffer_Slice,
+	gate_svh_slice: cvk.Buffer_Slice,
+	up_suh_slice:   cvk.Buffer_Slice,
+	up_svh_slice:   cvk.Buffer_Slice,
+	down_suh_slice: cvk.Buffer_Slice,
+	down_svh_slice: cvk.Buffer_Slice,
+	gate_ka:        u8,
+	up_ka:          u8,
+	down_ka:        u8,
 	ready_timeline: u64,
+}
+
+@(private)
+is_exl3_fmt :: proc(f: quant.Quant_Format) -> bool {
+	return f == .EXL3_MCG || f == .EXL3_MUL1
+}
+
+@(private)
+exl3_cb_of :: proc(f: quant.Quant_Format) -> quant.Exl3_Codebook {
+	return .MUL1 if f == .EXL3_MUL1 else .MCG
+}
+
+@(private)
+slot_bind_desc :: proc(s: ^Cache_Slot, desc: Expert_RAM_Desc, d_model, d_ff: u32) {
+	s.gate_fmt = desc.gate_fmt
+	s.up_fmt = desc.up_fmt
+	s.down_fmt = desc.down_fmt
+	s.gate_ka = desc.gate_ka
+	s.up_ka = desc.up_ka
+	s.down_ka = desc.down_ka
+	if is_exl3_fmt(desc.gate_fmt) {
+		gt := align256(vk.DeviceSize(desc.gate_trellis_bytes))
+		gsu := align256(vk.DeviceSize(d_model * 2))
+		gsv := vk.DeviceSize(d_ff * 2)
+		s.gate_slice.range = vk.DeviceSize(desc.gate_trellis_bytes)
+		s.gate_suh_slice = cvk.Buffer_Slice{buf = s.gate_slice.buf, offset = s.gate_slice.offset + gt, range = vk.DeviceSize(d_model * 2)}
+		s.gate_svh_slice = cvk.Buffer_Slice{buf = s.gate_slice.buf, offset = s.gate_slice.offset + gt + gsu, range = gsv}
+
+		ut := align256(vk.DeviceSize(desc.up_trellis_bytes))
+		s.up_slice.range = vk.DeviceSize(desc.up_trellis_bytes)
+		s.up_suh_slice = cvk.Buffer_Slice{buf = s.up_slice.buf, offset = s.up_slice.offset + ut, range = vk.DeviceSize(d_model * 2)}
+		s.up_svh_slice = cvk.Buffer_Slice{buf = s.up_slice.buf, offset = s.up_slice.offset + ut + gsu, range = gsv}
+
+		dt := align256(vk.DeviceSize(desc.down_trellis_bytes))
+		dsu := align256(vk.DeviceSize(d_ff * 2))
+		dsv := vk.DeviceSize(d_model * 2)
+		s.down_slice.range = vk.DeviceSize(desc.down_trellis_bytes)
+		s.down_suh_slice = cvk.Buffer_Slice{buf = s.down_slice.buf, offset = s.down_slice.offset + dt, range = vk.DeviceSize(d_ff * 2)}
+		s.down_svh_slice = cvk.Buffer_Slice{buf = s.down_slice.buf, offset = s.down_slice.offset + dt + dsu, range = dsv}
+	} else {
+		s.gate_slice.range = vk.DeviceSize(desc.gate_bytes)
+		s.up_slice.range = vk.DeviceSize(desc.up_bytes)
+		s.down_slice.range = vk.DeviceSize(desc.down_bytes)
+	}
+}
+
+@(private)
+slot_tv_gate :: proc(s: ^Cache_Slot, d_model, d_ff: u32) -> quant.Tensor_View {
+	return quant.Tensor_View{format = s.gate_fmt, slice = s.gate_slice, rows = d_ff, cols = d_model, exl3_suh = s.gate_suh_slice, exl3_svh = s.gate_svh_slice, exl3_ka = s.gate_ka}
+}
+@(private)
+slot_tv_up :: proc(s: ^Cache_Slot, d_model, d_ff: u32) -> quant.Tensor_View {
+	return quant.Tensor_View{format = s.up_fmt, slice = s.up_slice, rows = d_ff, cols = d_model, exl3_suh = s.up_suh_slice, exl3_svh = s.up_svh_slice, exl3_ka = s.up_ka}
+}
+@(private)
+slot_tv_down :: proc(s: ^Cache_Slot, d_model, d_ff: u32) -> quant.Tensor_View {
+	return quant.Tensor_View{format = s.down_fmt, slice = s.down_slice, rows = d_model, cols = d_ff, exl3_suh = s.down_suh_slice, exl3_svh = s.down_svh_slice, exl3_ka = s.down_ka}
 }
 
 MoE_Cache_Stats :: struct {
@@ -571,9 +650,28 @@ promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key,
 	}
 
 	// Pack (gate, up, down) contiguously into promo_buf for a single DMA copy using tier's exact layout
-	mem.copy(&mc.promo_buf[0], desc.gate_ptr, int(desc.gate_bytes))
-	mem.copy(&mc.promo_buf[t.gate_bytes], desc.up_ptr, int(desc.up_bytes))
-	mem.copy(&mc.promo_buf[t.gate_bytes + t.up_bytes], desc.down_ptr, int(desc.down_bytes))
+	if is_exl3_fmt(desc.gate_fmt) {
+		gt := align256(vk.DeviceSize(desc.gate_trellis_bytes))
+		gsu := align256(vk.DeviceSize(mc.d_model * 2))
+		mem.copy(&mc.promo_buf[0], desc.gate_ptr, int(desc.gate_trellis_bytes))
+		mem.copy(&mc.promo_buf[gt], desc.gate_suh_ptr, int(mc.d_model * 2))
+		mem.copy(&mc.promo_buf[gt + gsu], desc.gate_svh_ptr, int(mc.d_ff * 2))
+
+		ut := align256(vk.DeviceSize(desc.up_trellis_bytes))
+		mem.copy(&mc.promo_buf[t.gate_bytes], desc.up_ptr, int(desc.up_trellis_bytes))
+		mem.copy(&mc.promo_buf[t.gate_bytes + ut], desc.up_suh_ptr, int(mc.d_model * 2))
+		mem.copy(&mc.promo_buf[t.gate_bytes + ut + gsu], desc.up_svh_ptr, int(mc.d_ff * 2))
+
+		dt := align256(vk.DeviceSize(desc.down_trellis_bytes))
+		dsu := align256(vk.DeviceSize(mc.d_ff * 2))
+		mem.copy(&mc.promo_buf[t.gate_bytes + t.up_bytes], desc.down_ptr, int(desc.down_trellis_bytes))
+		mem.copy(&mc.promo_buf[t.gate_bytes + t.up_bytes + dt], desc.down_suh_ptr, int(mc.d_ff * 2))
+		mem.copy(&mc.promo_buf[t.gate_bytes + t.up_bytes + dt + dsu], desc.down_svh_ptr, int(mc.d_model * 2))
+	} else {
+		mem.copy(&mc.promo_buf[0], desc.gate_ptr, int(desc.gate_bytes))
+		mem.copy(&mc.promo_buf[t.gate_bytes], desc.up_ptr, int(desc.up_bytes))
+		mem.copy(&mc.promo_buf[t.gate_bytes + t.up_bytes], desc.down_ptr, int(desc.down_bytes))
+	}
 
 	dst_full := cvk.Buffer_Slice {
 		buf    = mc.slots[slot_idx].gate_slice.buf,
@@ -586,12 +684,7 @@ promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key,
 	s := &mc.slots[slot_idx]
 	s.key = key
 	s.valid = true
-	s.gate_fmt = desc.gate_fmt
-	s.up_fmt = desc.up_fmt
-	s.down_fmt = desc.down_fmt
-	s.gate_slice.range = vk.DeviceSize(desc.gate_bytes)
-	s.up_slice.range = vk.DeviceSize(desc.up_bytes)
-	s.down_slice.range = vk.DeviceSize(desc.down_bytes)
+	slot_bind_desc(s, desc, mc.d_model, mc.d_ff)
 	s.ready_timeline = sig_val
 
 	mc.lookup[key] = slot_idx
@@ -643,6 +736,33 @@ cpu_miss_gate_up_worker :: proc(ctx_raw: rawptr, start, end: int) {
 			a_sl[r] = (gv / (1.0 + math.exp(-gv))) * u_sl[r]
 		}
 		cur += (r1 - r0)
+	}
+}
+
+@(private)
+cpu_miss_exl3_b1_worker :: proc(ctx_raw: rawptr, start, end: int) {
+	j := cast(^CPU_Miss_Job)ctx_raw
+	d_model := int(j.mc.d_model)
+	d_ff := int(j.mc.d_ff)
+	xh_tmp: [2048]f32
+	for m_i in start ..< end {
+		desc := j.ram_experts[j.miss_ids[m_i]]
+		g_sl := j.mc.cpu_gate[m_i * d_ff : (m_i + 1) * d_ff]
+		u_sl := j.mc.cpu_up[m_i * d_ff : (m_i + 1) * d_ff]
+		y_sl := j.mc.miss_y_host[m_i * d_model : (m_i + 1) * d_model]
+		suh_g := (cast([^]u16)desc.gate_suh_ptr)[:d_model]
+		svh_g := (cast([^]u16)desc.gate_svh_ptr)[:d_ff]
+		quant.avx2_exl3_fwht_in(j.x_cpu, suh_g, xh_tmp[:d_model], d_model, 1)
+		quant.avx2_exl3_gemm_cols(desc.gate_ptr, xh_tmp[:d_model], svh_g, g_sl, d_ff, d_model, 0, d_ff / 128, 1, int(desc.gate_ka), exl3_cb_of(desc.gate_fmt), 1.0, false)
+		suh_u := (cast([^]u16)desc.up_suh_ptr)[:d_model]
+		svh_u := (cast([^]u16)desc.up_svh_ptr)[:d_ff]
+		quant.avx2_exl3_fwht_in(j.x_cpu, suh_u, xh_tmp[:d_model], d_model, 1)
+		quant.avx2_exl3_gemm_cols(desc.up_ptr, xh_tmp[:d_model], svh_u, u_sl, d_ff, d_model, 0, d_ff / 128, 1, int(desc.up_ka), exl3_cb_of(desc.up_fmt), 1.0, false)
+		quant.avx2_swiglu_f32(g_sl, u_sl)
+		suh_d := (cast([^]u16)desc.down_suh_ptr)[:d_ff]
+		svh_d := (cast([^]u16)desc.down_svh_ptr)[:d_model]
+		quant.avx2_exl3_fwht_in(g_sl, suh_d, xh_tmp[:d_ff], d_ff, 1)
+		quant.avx2_exl3_gemm_cols(desc.down_ptr, xh_tmp[:d_ff], svh_d, y_sl, d_model, d_ff, 0, d_model / 128, 1, int(desc.down_ka), exl3_cb_of(desc.down_fmt), 1.0, false)
 	}
 }
 
@@ -837,8 +957,8 @@ moe_forward_layer_ext :: proc(
 			}
 			for h_i in 0 ..< n_hits {
 				slot := &mc.slots[hits[h_i].slot_idx]
-				w_gate := quant.Tensor_View{format = slot.gate_fmt, slice = slot.gate_slice, rows = mc.d_ff, cols = mc.d_model}
-				w_up   := quant.Tensor_View{format = slot.up_fmt,   slice = slot.up_slice,   rows = mc.d_ff, cols = mc.d_model}
+				w_gate := slot_tv_gate(slot, mc.d_model, mc.d_ff)
+				w_up   := slot_tv_up(slot, mc.d_model, mc.d_ff)
 				g_sl := cvk.buffer_sub_slice(&mc.tmp_gate, vk.DeviceSize(exp_idx) * ff_stride, ff_stride)
 				u_sl := cvk.buffer_sub_slice(&mc.tmp_up,   vk.DeviceSize(exp_idx) * ff_stride, ff_stride)
 				if !quant.gpu_gemv(qb, ctx, cmd, w_gate, x_gpu, g_sl, 1, 1.0, false) do return rebar_partial, false, false
@@ -866,7 +986,7 @@ moe_forward_layer_ext :: proc(
 			}
 			for h_i in 0 ..< n_hits {
 				slot := &mc.slots[hits[h_i].slot_idx]
-				w_down := quant.Tensor_View{format = slot.down_fmt, slice = slot.down_slice, rows = mc.d_model, cols = mc.d_ff}
+				w_down := slot_tv_down(slot, mc.d_model, mc.d_ff)
 				a_sl := cvk.buffer_sub_slice(&mc.tmp_act, vk.DeviceSize(exp_idx) * ff_stride, ff_stride)
 				if !quant.gpu_gemv(qb, ctx, cmd, w_down, a_sl, y_gpu, 1, hits[h_i].weight, y_initialized) do return rebar_partial, false, false
 				cvk.cmd_compute_barrier(cmd)
@@ -898,15 +1018,25 @@ moe_forward_layer_ext :: proc(
 			job.miss_ids[m_i] = misses[m_i].expert_id
 			job.miss_wts[m_i] = misses[m_i].weight
 		}
-		cpu.parallel_for(pool, n_misses * int(mc.d_ff), rawptr(&job), cpu_miss_gate_up_worker, min_chunk = 32)
-		if use_q8 {
-			act_q8_stride := (int(mc.d_ff) / 256) * quant.Q8_K_BLOCK_BYTES
+		if is_exl3_fmt(ram_experts[misses[0].expert_id].gate_fmt) {
+			cpu.parallel_for(pool, n_misses, rawptr(&job), cpu_miss_exl3_b1_worker, min_chunk = 1)
+			d_model := int(mc.d_model)
+			mem.zero(raw_data(mc.cpu_partial), d_model * size_of(f32))
 			for m_i in 0 ..< n_misses {
-				a_sl := mc.cpu_act[m_i * int(mc.d_ff) : (m_i + 1) * int(mc.d_ff)]
-				quant.avx2_quantize_q8_k(a_sl, mc.cpu_act_q8[m_i * act_q8_stride : (m_i + 1) * act_q8_stride], int(mc.d_ff))
+				y_sl := mc.miss_y_host[m_i * d_model : (m_i + 1) * d_model]
+				quant.avx2_axpy_f32(mc.cpu_partial[:d_model], y_sl, misses[m_i].weight)
 			}
+		} else {
+			cpu.parallel_for(pool, n_misses * int(mc.d_ff), rawptr(&job), cpu_miss_gate_up_worker, min_chunk = 32)
+			if use_q8 {
+				act_q8_stride := (int(mc.d_ff) / 256) * quant.Q8_K_BLOCK_BYTES
+				for m_i in 0 ..< n_misses {
+					a_sl := mc.cpu_act[m_i * int(mc.d_ff) : (m_i + 1) * int(mc.d_ff)]
+					quant.avx2_quantize_q8_k(a_sl, mc.cpu_act_q8[m_i * act_q8_stride : (m_i + 1) * act_q8_stride], int(mc.d_ff))
+				}
+			}
+			cpu.parallel_for(pool, int(mc.d_model), rawptr(&job), cpu_miss_down_worker, min_chunk = 64)
 		}
-		cpu.parallel_for(pool, int(mc.d_model), rawptr(&job), cpu_miss_down_worker, min_chunk = 64)
 	}
 	mc.stats.cpu_time_us += time.duration_microseconds(time.since(t_cpu_start))
 
@@ -1056,7 +1186,24 @@ prefill_cpu_miss_worker :: proc(ctx_raw: rawptr, start, end: int) {
 		u_sl := j.mc.miss_u_host[grp.off * d_ff    : (grp.off + grp.cnt) * d_ff]
 		y_sl := j.mc.miss_y_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
 
-		if j.use_q8k {
+		if is_exl3_fmt(desc.gate_fmt) {
+			x_sl := j.mc.miss_x_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
+			xh_sl := make([]f32, grp.cnt * d_model, context.temp_allocator)
+			suh_g := (cast([^]u16)desc.gate_suh_ptr)[:d_model]
+			svh_g := (cast([^]u16)desc.gate_svh_ptr)[:d_ff]
+			quant.avx2_exl3_fwht_in(x_sl, suh_g, xh_sl, d_model, grp.cnt)
+			quant.avx2_exl3_gemm_cols(desc.gate_ptr, xh_sl, svh_g, g_sl, d_ff, d_model, 0, d_ff / 128, grp.cnt, int(desc.gate_ka), exl3_cb_of(desc.gate_fmt), 1.0, false)
+			suh_u := (cast([^]u16)desc.up_suh_ptr)[:d_model]
+			svh_u := (cast([^]u16)desc.up_svh_ptr)[:d_ff]
+			quant.avx2_exl3_fwht_in(x_sl, suh_u, xh_sl, d_model, grp.cnt)
+			quant.avx2_exl3_gemm_cols(desc.up_ptr, xh_sl, svh_u, u_sl, d_ff, d_model, 0, d_ff / 128, grp.cnt, int(desc.up_ka), exl3_cb_of(desc.up_fmt), 1.0, false)
+			quant.avx2_swiglu_f32(g_sl[:grp.cnt * d_ff], u_sl[:grp.cnt * d_ff])
+			ah_sl := xh_sl[:grp.cnt * d_ff]
+			suh_d := (cast([^]u16)desc.down_suh_ptr)[:d_ff]
+			svh_d := (cast([^]u16)desc.down_svh_ptr)[:d_model]
+			quant.avx2_exl3_fwht_in(g_sl[:grp.cnt * d_ff], suh_d, ah_sl, d_ff, grp.cnt)
+			quant.avx2_exl3_gemm_cols(desc.down_ptr, ah_sl, svh_d, y_sl, d_model, d_ff, 0, d_model / 128, grp.cnt, int(desc.down_ka), exl3_cb_of(desc.down_fmt), 1.0, false)
+		} else if j.use_q8k {
 			toks := j.tok_ids[grp.off : grp.off + grp.cnt]
 			quant.avx2_gemm_q8k_indexed_rows(desc.gate_fmt, desc.gate_ptr, j.mc.cpu_x_q8, toks, g_sl, d_ff, 0, d_ff, d_model, grp.cnt)
 			quant.avx2_gemm_q8k_indexed_rows(desc.up_fmt,   desc.up_ptr,   j.mc.cpu_x_q8, toks, u_sl, d_ff, 0, d_ff, d_model, grp.cnt)
@@ -1178,14 +1325,38 @@ promo_copy_parallel :: proc(
 		up_off := uintptr(s.up_slice.offset - s.gate_slice.offset)
 		down_off := uintptr(s.down_slice.offset - s.gate_slice.offset)
 		Seg :: struct { dst, src: uintptr, n: int }
-		segs := [3]Seg {
-			{base, uintptr(desc.gate_ptr), int(desc.gate_bytes)},
-			{base + up_off, uintptr(desc.up_ptr), int(desc.up_bytes)},
-			{base + down_off, uintptr(desc.down_ptr), int(desc.down_bytes)},
-		}
-		for sg in segs {
-			for off := 0; off < sg.n; off += CHUNK {
-				append(&chunks, Copy_Chunk{dst = sg.dst + uintptr(off), src = sg.src + uintptr(off), size = min(CHUNK, sg.n - off)})
+		if is_exl3_fmt(desc.gate_fmt) {
+			gt := uintptr(align256(vk.DeviceSize(desc.gate_trellis_bytes)))
+			ut := uintptr(align256(vk.DeviceSize(desc.up_trellis_bytes)))
+			dt := uintptr(align256(vk.DeviceSize(desc.down_trellis_bytes)))
+			gsu := uintptr(align256(vk.DeviceSize(mc.d_model * 2)))
+			dsu := uintptr(align256(vk.DeviceSize(mc.d_ff * 2)))
+			segs := [9]Seg {
+				{base, uintptr(desc.gate_ptr), int(desc.gate_trellis_bytes)},
+				{base + gt, uintptr(desc.gate_suh_ptr), int(mc.d_model * 2)},
+				{base + gt + gsu, uintptr(desc.gate_svh_ptr), int(mc.d_ff * 2)},
+				{base + up_off, uintptr(desc.up_ptr), int(desc.up_trellis_bytes)},
+				{base + up_off + ut, uintptr(desc.up_suh_ptr), int(mc.d_model * 2)},
+				{base + up_off + ut + gsu, uintptr(desc.up_svh_ptr), int(mc.d_ff * 2)},
+				{base + down_off, uintptr(desc.down_ptr), int(desc.down_trellis_bytes)},
+				{base + down_off + dt, uintptr(desc.down_suh_ptr), int(mc.d_ff * 2)},
+				{base + down_off + dt + dsu, uintptr(desc.down_svh_ptr), int(mc.d_model * 2)},
+			}
+			for sg in segs {
+				for off := 0; off < sg.n; off += CHUNK {
+					append(&chunks, Copy_Chunk{dst = sg.dst + uintptr(off), src = sg.src + uintptr(off), size = min(CHUNK, sg.n - off)})
+				}
+			}
+		} else {
+			segs := [3]Seg {
+				{base, uintptr(desc.gate_ptr), int(desc.gate_bytes)},
+				{base + up_off, uintptr(desc.up_ptr), int(desc.up_bytes)},
+				{base + down_off, uintptr(desc.down_ptr), int(desc.down_bytes)},
+			}
+			for sg in segs {
+				for off := 0; off < sg.n; off += CHUNK {
+					append(&chunks, Copy_Chunk{dst = sg.dst + uintptr(off), src = sg.src + uintptr(off), size = min(CHUNK, sg.n - off)})
+				}
 			}
 		}
 	}
@@ -1398,8 +1569,8 @@ moe_record_hit_groups :: proc(
 
 	for hg in hit_groups {
 		slot := &mc.slots[hg.slot_idx]
-		w_gate := quant.Tensor_View{format = slot.gate_fmt, slice = slot.gate_slice, rows = mc.d_ff, cols = mc.d_model}
-		w_up   := quant.Tensor_View{format = slot.up_fmt,   slice = slot.up_slice,   rows = mc.d_ff, cols = mc.d_model}
+		w_gate := slot_tv_gate(slot, mc.d_model, mc.d_ff)
+		w_up   := slot_tv_up(slot, mc.d_model, mc.d_ff)
 		gx_sl := cvk.buffer_sub_slice(&mc.hit_x_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
 		gg_sl := cvk.buffer_sub_slice(&mc.tmp_gate,  vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
 		gu_sl := cvk.buffer_sub_slice(&mc.tmp_up,    vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
@@ -1421,7 +1592,7 @@ moe_record_hit_groups :: proc(
 
 	for hg in hit_groups {
 		slot := &mc.slots[hg.slot_idx]
-		w_down := quant.Tensor_View{format = slot.down_fmt, slice = slot.down_slice, rows = mc.d_model, cols = mc.d_ff}
+		w_down := slot_tv_down(slot, mc.d_model, mc.d_ff)
 		ga_sl := cvk.buffer_sub_slice(&mc.tmp_act,   vk.DeviceSize(hg.off * d_ff * size_of(f32)),    vk.DeviceSize(hg.cnt * d_ff * size_of(f32)))
 		gy_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, vk.DeviceSize(hg.off * d_model * size_of(f32)), vk.DeviceSize(hg.cnt * d_model * size_of(f32)))
 		if !quant.gpu_gemv(qb, ctx, cmd, w_down, ga_sl, gy_sl, u32(hg.cnt), 1.0, false) do return false
@@ -1698,12 +1869,7 @@ moe_forward_prefill :: proc(
 				is_promoted[it.expert_id] = true
 				desc := ram_experts[it.expert_id]
 				s := &mc.slots[it.slot_idx]
-				s.gate_fmt = desc.gate_fmt
-				s.up_fmt = desc.up_fmt
-				s.down_fmt = desc.down_fmt
-				s.gate_slice.range = vk.DeviceSize(desc.gate_bytes)
-				s.up_slice.range = vk.DeviceSize(desc.up_bytes)
-				s.down_slice.range = vk.DeviceSize(desc.down_bytes)
+				slot_bind_desc(s, desc, mc.d_model, mc.d_ff)
 				s.ready_timeline = tl_promo
 				mc.stats.fetch_hits += u64(it.cnt)
 
@@ -1942,7 +2108,8 @@ moe_forward_prefill :: proc(
 			tok_ids     = miss_tok_ids[:],
 			use_q8k     = use_q8,
 		}
-		if len(miss_groups) >= 16 {
+		is_exl3_layer := len(ram_experts) > 0 && is_exl3_fmt(ram_experts[0].gate_fmt)
+		if len(miss_groups) >= 16 || is_exl3_layer {
 			cpu.parallel_for(pool, len(miss_groups), rawptr(&job), prefill_cpu_miss_worker, min_chunk = 1)
 		} else {
 			cpu.parallel_for(pool, len(miss_groups) * d_ff, rawptr(&job), prefill_cpu_miss_gu_row_worker, min_chunk = 32)
