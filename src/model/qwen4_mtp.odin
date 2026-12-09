@@ -221,6 +221,12 @@ reduce_argmax_readback :: proc(mapped: rawptr, batch_idx: int) -> u32 {
 @(private)
 mtp_effective_draft_vocab :: proc(m: ^Qwen4_Model) -> u32 {
 	if m.mtp_draft_vocab == 0 {
+		// EXL3 trellis layout is [tk, n_ntiles] strided by full vocab_size/16, so row-truncating
+		// out_w.rows would corrupt the trellis stride. Keep full vocab_size for EXL3 lm_head.
+		if m.output_w.format == .EXL3_MCG || m.output_w.format == .EXL3_MUL1 {
+			m.mtp_draft_vocab = m.vocab_size
+			return m.mtp_draft_vocab
+		}
 		dv: u32 = 65536
 		if env, found := os.lookup_env("CHUD_MTP_DRAFT_VOCAB", context.temp_allocator); found {
 			if v, ok := strconv.parse_int(env); ok {
