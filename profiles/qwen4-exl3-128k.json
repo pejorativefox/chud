@@ -1,8 +1,12 @@
 {
   "name": "Qwen4 35B · EXL3 · 128k",
-  "notes": "EXL3-16GB (2.67 bpw mcg) safetensors paired with the IQ4_NL PLE GGUF shard.",
+  "notes": "EXL3-16GB (2.67 bpw mcg) safetensors paired with the IQ4_NL PLE GGUF shard + GGUF IQ CPU miss fallback (decode+prefill).",
   "model": "~/models/Qwen4-35B-A3B-EXL3-16GB",
   "ple_gguf": "~/models/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+  "cpu_gguf_fallback": true,
+  "env": {
+    "CHUD_EXL3_CPU_GGUF": "all"
+  },
   "alias": "qwen4-35b",
   "host": "192.168.31.73",
   "port": 8095,
