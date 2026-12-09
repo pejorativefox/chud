@@ -212,6 +212,8 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `CHUD_MOE_TS` | `0` | Per-layer GPU timestamp profiling in `[prof] moe gpu` (forces sync wait) |
 | `CHUD_GEMV4` | `1` | Weight-reusing 4-token `gemv4_*` kernels for `2 <= B < gemm_min_batch` |
 | `CHUD_GEMM_MIN_B` | `8` | Batch threshold switching from `gemv4_*` to `B_TILE=32` `gemm_*` |
+| `CHUD_EXL3_GEMM_MIN_B` | `32` | EXL3 GPU: smallest batch for `exl3_gemm_*` (decodes each trellis tile once per 32 tokens; also needs >= 32 workgroups). `0` = always `exl3_gemv4_*` |
+| `CHUD_EXL3_CPU_WIDE_MIN_B` | `5` | EXL3 CPU misses: smallest batch that decodes each tile once per 32 tokens (16 for codebooks without an AVX2 decoder). `0` = always the 1-4 token kernels |
 
 ---
 

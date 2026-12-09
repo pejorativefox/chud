@@ -87,6 +87,7 @@ foreign avx2 {
 	chud_avx2_axpy_f32 :: proc(dst: [^]f32, src: [^]f32, weight: f32, n: u32) ---
 	chud_avx2_swiglu_f32 :: proc(gate_io: [^]f32, up: [^]f32, n: u32) ---
 	chud_avx2_exl3_fwht_in :: proc(x: [^]f32, suh_f16: [^]u16, xh_out: [^]f32, cols: u32, batch_m: u32) ---
+	chud_avx2_exl3_set_wide_min_batch :: proc(min_b: u32) ---
 	chud_avx2_exl3_gemm_cols :: proc(
 		trellis_ptr: rawptr,
 		xh: [^]f32,
@@ -342,6 +343,12 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 	if env, found := os.lookup_env("CHUD_GEMV4", context.temp_allocator); found {
 		qb.use_gemv4 = env != "0"
 		fmt.printf("[quant] use_gemv4 = %v (CHUD_GEMV4)\n", qb.use_gemv4)
+	}
+	if env, found := os.lookup_env("CHUD_EXL3_CPU_WIDE_MIN_B", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
+			avx2_exl3_set_wide_min_batch(u32(v))
+			fmt.printf("[quant] EXL3 CPU wide-batch min = %d (CHUD_EXL3_CPU_WIDE_MIN_B, 0 = off)\n", v)
+		}
 	}
 	if env, found := os.lookup_env("CHUD_EXL3_GEMM_MIN_B", context.temp_allocator); found {
 		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
@@ -604,6 +611,12 @@ avx2_axpy_f32 :: proc(dst, src: []f32, weight: f32) {
 
 avx2_swiglu_f32 :: proc(gate_io, up: []f32) {
 	chud_avx2_swiglu_f32(raw_data(gate_io), raw_data(up), u32(len(gate_io)))
+}
+
+// Batches >= min_b decode each trellis tile once per 32 tokens (default 5); smaller ones, and min_b = 0,
+// use the 1..4-token direct-dot kernels. For A/B timing in --test-exl3.
+avx2_exl3_set_wide_min_batch :: proc(min_b: u32) {
+	chud_avx2_exl3_set_wide_min_batch(min_b)
 }
 
 avx2_exl3_fwht_in :: proc(x: []f32, suh_f16: []u16, xh_out: []f32, cols, batch_m: int) {

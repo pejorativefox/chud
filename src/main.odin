@@ -843,6 +843,19 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 					raw_data(trellis), xh_host, svh_f16, y_cpu,
 					ROWS, COLS, 0, ROWS / 128, batch_b, ka, cb, 1.0, false,
 				)
+				// The wide CPU path (B >= 5) against the 1..4-token kernels it replaces.
+				if batch_b >= 5 {
+					quant.avx2_exl3_set_wide_min_batch(0)
+					quant.avx2_exl3_gemm_cols(
+						raw_data(trellis), xh_host, svh_f16, y_gpu,
+						ROWS, COLS, 0, ROWS / 128, batch_b, ka, cb, 1.0, false,
+					)
+					quant.avx2_exl3_set_wide_min_batch(5)
+					for i in 0 ..< batch_b * ROWS {
+						e := abs(y_gpu[i] - y_cpu[i])
+						if e > worst_err do worst_err = e
+					}
+				}
 
 				for split_k in u32(1) ..= 2 {
 				cvk.reset_descriptor_pool(ctx)
@@ -881,7 +894,48 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 		fmt.println("[PASS] All EXL3 Wave32 GPU vs Zen 3 AVX2 kernels verified!")
 	}
 	if all_pass && !bench_exl3_kernels(ctx) do return false
+	if all_pass do bench_exl3_cpu_kernels()
 	return all_pass
+}
+
+// Single-thread wall clock of the AVX2 EXL3 kernel: 1..4-token direct-dot (re-decodes per 4 tokens) vs the
+// wide path (decodes once per 32 tokens), on expert shapes as hit by prefill CPU misses.
+bench_exl3_cpu_kernels :: proc() {
+	fmt.println("=== [test-exl3] CPU miss kernel timing (1 thread): direct-dot x4 vs wide (decode once / 32 tok) ===")
+	Shape :: struct { rows, cols: int, name: string }
+	shapes := [?]Shape{{512, 2048, "512x2048 (expert gate/up)"}, {2048, 512, "2048x512 (expert down)"}}
+	Cfg :: struct { ka: int, cb: quant.Exl3_Codebook, name: string }
+	cfgs := [?]Cfg{{2, .MCG, "mcg K=2"}, {3, .MCG, "mcg K=3"}, {3, .MUL1, "mul1 K=3"}}
+	batches := [?]int{4, 5, 8, 16, 32, 64}
+	defer quant.avx2_exl3_set_wide_min_batch(5)
+	for sh in shapes {
+		for c in cfgs {
+			n_u32 := (sh.rows / 16) * (sh.cols / 16) * 8 * c.ka
+			trellis := make([]u32, n_u32)
+			xh := make([]f32, 64 * sh.cols)
+			y := make([]f32, 64 * sh.rows)
+			svh := make([]u16, sh.rows)
+			defer { delete(trellis); delete(xh); delete(y); delete(svh) }
+			st: u32 = 0x9E3779B9
+			for i in 0 ..< n_u32 { st ~= st << 13; st ~= st >> 17; st ~= st << 5; trellis[i] = st }
+			for i in 0 ..< len(xh) do xh[i] = 0.01 * f32(i % 97) - 0.48
+			for i in 0 ..< len(svh) do svh[i] = 0x3C00
+			for b in batches {
+				us: [2]f64
+				for mode in 0 ..< 2 {
+					quant.avx2_exl3_set_wide_min_batch(0 if mode == 0 else 1)
+					iters := max(4, 512 / b)
+					quant.avx2_exl3_gemm_cols(raw_data(trellis), xh, svh, y, sh.rows, sh.cols, 0, sh.rows / 128, b, c.ka, c.cb, 1.0, false)
+					t0 := time.tick_now()
+					for _ in 0 ..< iters {
+						quant.avx2_exl3_gemm_cols(raw_data(trellis), xh, svh, y, sh.rows, sh.cols, 0, sh.rows / 128, b, c.ka, c.cb, 1.0, false)
+					}
+					us[mode] = time.duration_microseconds(time.tick_since(t0)) / f64(iters)
+				}
+				fmt.printf("  %-26s %-8s B=%2d  direct %8.1f us  wide %8.1f us  (%.2fx)\n", sh.name, c.name, b, us[0], us[1], us[0] / us[1])
+			}
+		}
+	}
 }
 
 // Wall-clock exl3_gemv4 vs exl3_gemm on prefill-sized shapes (random K=3 mcg trellis, 20 back-to-back dispatches).

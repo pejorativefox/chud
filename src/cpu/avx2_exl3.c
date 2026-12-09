@@ -447,6 +447,231 @@ static inline void exl3_dot_tile_bm_k3(
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Wide-batch path (prefill CPU misses): decode each 16x16 tile ONCE per chunk of up to EXL3_CPU_BT tokens
+// into W[16][16] (1 KiB, L1-resident), then a 4-token x 16-col FMA micro-kernel reuses every W row load
+// for 4 tokens. The bm<=4 direct-dot kernels above re-decode each tile per 4 tokens; decode dominates them.
+// ---------------------------------------------------------------------------------------------------------
+#define EXL3_CPU_BT 32u
+
+// Batches >= this use the wide path; smaller ones (incl. B=1 decode misses) keep the direct-dot kernels.
+// 0 disables the wide path (chud_avx2_exl3_set_wide_min_batch, for A/B timing).
+static uint32_t EXL3_WIDE_MIN_B = 5u;
+
+void chud_avx2_exl3_set_wide_min_batch(uint32_t min_b) {
+    EXL3_WIDE_MIN_B = min_b;
+}
+
+// Store one rl's 8 decoded mcg vectors: f0..f3 -> rows r0, r0+1, r0+8, r0+9 (cols 0..7), f4..f7 (cols 8..15).
+static inline void exl3_store_rl_mcg(
+    float W[16][16], uint32_t r0,
+    __m256i s0, __m256i s1, __m256i s2, __m256i s3,
+    __m256i s4, __m256i s5, __m256i s6, __m256i s7
+) {
+    _mm256_storeu_ps(W[r0]       + 0u, exl3_cb_mcg_avx2(s0));
+    _mm256_storeu_ps(W[r0 + 1u]  + 0u, exl3_cb_mcg_avx2(s1));
+    _mm256_storeu_ps(W[r0 + 8u]  + 0u, exl3_cb_mcg_avx2(s2));
+    _mm256_storeu_ps(W[r0 + 9u]  + 0u, exl3_cb_mcg_avx2(s3));
+    _mm256_storeu_ps(W[r0]       + 8u, exl3_cb_mcg_avx2(s4));
+    _mm256_storeu_ps(W[r0 + 1u]  + 8u, exl3_cb_mcg_avx2(s5));
+    _mm256_storeu_ps(W[r0 + 8u]  + 8u, exl3_cb_mcg_avx2(s6));
+    _mm256_storeu_ps(W[r0 + 9u]  + 8u, exl3_cb_mcg_avx2(s7));
+}
+
+// Same bit extraction as exl3_dot_tile_avx2_k2_mcg, written to W instead of FMA'd.
+static inline void exl3_decode_tile_avx2_k2_mcg(const uint32_t *tile, float W[16][16]) {
+    const __m256i mask16 = _mm256_set1_epi32(0xffff);
+    const __m256i even   = _mm256_setr_epi32(
+        (int)tile[0], (int)tile[2], (int)tile[4],  (int)tile[6],
+        (int)tile[8], (int)tile[10], (int)tile[12], (int)tile[14]);
+    const __m256i odd    = _mm256_setr_epi32(
+        (int)tile[1], (int)tile[3], (int)tile[5],  (int)tile[7],
+        (int)tile[9], (int)tile[11], (int)tile[13], (int)tile[15]);
+    const __m256i odd_r1 = _mm256_setr_epi32(
+        (int)tile[15], (int)tile[1], (int)tile[3],  (int)tile[5],
+        (int)tile[7],  (int)tile[9], (int)tile[11], (int)tile[13]);
+    const __m256i even_l1 = _mm256_setr_epi32(
+        (int)tile[2],  (int)tile[4],  (int)tile[6],  (int)tile[8],
+        (int)tile[10], (int)tile[12], (int)tile[14], (int)tile[0]);
+    const __m256i a0_rl[4] = {
+        _mm256_or_si256(_mm256_slli_epi32(odd_r1, 18), _mm256_srli_epi32(even,    14)),
+        _mm256_or_si256(_mm256_slli_epi32(even,    2), _mm256_srli_epi32(odd,     30)),
+        _mm256_or_si256(_mm256_slli_epi32(even,   18), _mm256_srli_epi32(odd,     14)),
+        _mm256_or_si256(_mm256_slli_epi32(odd,     2), _mm256_srli_epi32(even_l1, 30)),
+    };
+    for (uint32_t rl = 0; rl < 4u; ++rl) {
+        const __m256i a0 = a0_rl[rl];
+        exl3_store_rl_mcg(W, rl << 1u,
+            _mm256_and_si256(_mm256_srli_epi32(a0, 16), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 14), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 12), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 10), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  8), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  6), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  4), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  2), mask16));
+    }
+}
+
+// Same bit extraction as exl3_dot_tile_avx2_k3_mcg, written to W instead of FMA'd.
+static inline void exl3_decode_tile_avx2_k3_mcg(const uint32_t *tile, float W[16][16]) {
+    const __m256i mask16 = _mm256_set1_epi32(0xffff);
+    const __m256i v0 = _mm256_setr_epi32(
+        (int)tile[0],  (int)tile[3],  (int)tile[6],  (int)tile[9],
+        (int)tile[12], (int)tile[15], (int)tile[18], (int)tile[21]);
+    const __m256i v1 = _mm256_setr_epi32(
+        (int)tile[1],  (int)tile[4],  (int)tile[7],  (int)tile[10],
+        (int)tile[13], (int)tile[16], (int)tile[19], (int)tile[22]);
+    const __m256i v2 = _mm256_setr_epi32(
+        (int)tile[2],  (int)tile[5],  (int)tile[8],  (int)tile[11],
+        (int)tile[14], (int)tile[17], (int)tile[20], (int)tile[23]);
+    const __m256i v2_r1 = _mm256_setr_epi32(
+        (int)tile[23], (int)tile[2],  (int)tile[5],  (int)tile[8],
+        (int)tile[11], (int)tile[14], (int)tile[17], (int)tile[20]);
+    const __m256i v0_l1 = _mm256_setr_epi32(
+        (int)tile[3],  (int)tile[6],  (int)tile[9],  (int)tile[12],
+        (int)tile[15], (int)tile[18], (int)tile[21], (int)tile[0]);
+    const __m256i a0_rl[4] = {
+        _mm256_or_si256(_mm256_slli_epi32(v2_r1, 19), _mm256_srli_epi32(v0,    13)),
+        _mm256_or_si256(_mm256_slli_epi32(v0,    11), _mm256_srli_epi32(v1,    21)),
+        _mm256_or_si256(_mm256_slli_epi32(v1,     3), _mm256_srli_epi32(v2,    29)),
+        _mm256_or_si256(_mm256_slli_epi32(v1,    27), _mm256_srli_epi32(v2,     5)),
+    };
+    const __m256i a1_rl[4] = {
+        _mm256_or_si256(_mm256_slli_epi32(v0,    19), _mm256_srli_epi32(v1,    13)),
+        _mm256_or_si256(_mm256_slli_epi32(v1,    11), _mm256_srli_epi32(v2,    21)),
+        _mm256_or_si256(_mm256_slli_epi32(v2,     3), _mm256_srli_epi32(v0_l1, 29)),
+        _mm256_or_si256(_mm256_slli_epi32(v2,    27), _mm256_srli_epi32(v0_l1,  5)),
+    };
+    for (uint32_t rl = 0; rl < 4u; ++rl) {
+        const __m256i a0 = a0_rl[rl];
+        const __m256i a1 = a1_rl[rl];
+        exl3_store_rl_mcg(W, rl << 1u,
+            _mm256_and_si256(_mm256_srli_epi32(a0, 16), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 13), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0, 10), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  7), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  4), mask16),
+            _mm256_and_si256(_mm256_srli_epi32(a0,  1), mask16),
+            _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(a0, 2), _mm256_srli_epi32(a1, 30)), mask16),
+            _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(a0, 5), _mm256_srli_epi32(a1, 27)), mask16));
+    }
+}
+
+static inline void exl3_decode_tile_any(
+    const uint32_t *tile, uint32_t ka, uint32_t half_rate, uint32_t cb_id, const float *lut, float W[16][16]
+) {
+    if (half_rate == 0u && cb_id == 1u && ka == 2u) {
+        exl3_decode_tile_avx2_k2_mcg(tile, W);
+    } else if (half_rate == 0u && cb_id == 1u && ka == 3u) {
+        exl3_decode_tile_avx2_k3_mcg(tile, W);
+    } else {
+        exl3_decode_tile_f32(tile, ka, half_rate, lut, W);
+    }
+}
+
+// acc[bt*128 + co + 0..15] += sum_r xh[bt][k0 + r] * W[r][0..15] for bt in 0..nb-1 (xp = xh + k0 of token 0).
+static inline void exl3_fma_tile_wide(
+    const float W[16][16], const float *xp, uint32_t cols, uint32_t nb, float *acc, uint32_t co
+) {
+    uint32_t bt = 0;
+    for (; bt + 4u <= nb; bt += 4u) {
+        const float *x0 = xp + (size_t)bt * cols;
+        const float *x1 = x0 + cols;
+        const float *x2 = x1 + cols;
+        const float *x3 = x2 + cols;
+        float *p0 = acc + (size_t)bt * 128u + co;
+        float *p1 = p0 + 128u;
+        float *p2 = p1 + 128u;
+        float *p3 = p2 + 128u;
+        __m256 l0 = _mm256_loadu_ps(p0), h0 = _mm256_loadu_ps(p0 + 8u);
+        __m256 l1 = _mm256_loadu_ps(p1), h1 = _mm256_loadu_ps(p1 + 8u);
+        __m256 l2 = _mm256_loadu_ps(p2), h2 = _mm256_loadu_ps(p2 + 8u);
+        __m256 l3 = _mm256_loadu_ps(p3), h3 = _mm256_loadu_ps(p3 + 8u);
+        for (uint32_t r = 0; r < 16u; ++r) {
+            const __m256 wl = _mm256_loadu_ps(W[r]);
+            const __m256 wh = _mm256_loadu_ps(W[r] + 8u);
+            __m256 b;
+            b = _mm256_broadcast_ss(x0 + r); l0 = _mm256_fmadd_ps(b, wl, l0); h0 = _mm256_fmadd_ps(b, wh, h0);
+            b = _mm256_broadcast_ss(x1 + r); l1 = _mm256_fmadd_ps(b, wl, l1); h1 = _mm256_fmadd_ps(b, wh, h1);
+            b = _mm256_broadcast_ss(x2 + r); l2 = _mm256_fmadd_ps(b, wl, l2); h2 = _mm256_fmadd_ps(b, wh, h2);
+            b = _mm256_broadcast_ss(x3 + r); l3 = _mm256_fmadd_ps(b, wl, l3); h3 = _mm256_fmadd_ps(b, wh, h3);
+        }
+        _mm256_storeu_ps(p0, l0); _mm256_storeu_ps(p0 + 8u, h0);
+        _mm256_storeu_ps(p1, l1); _mm256_storeu_ps(p1 + 8u, h1);
+        _mm256_storeu_ps(p2, l2); _mm256_storeu_ps(p2 + 8u, h2);
+        _mm256_storeu_ps(p3, l3); _mm256_storeu_ps(p3 + 8u, h3);
+    }
+    for (; bt < nb; ++bt) {
+        const float *x0 = xp + (size_t)bt * cols;
+        float *p0 = acc + (size_t)bt * 128u + co;
+        __m256 l0 = _mm256_loadu_ps(p0), h0 = _mm256_loadu_ps(p0 + 8u);
+        for (uint32_t r = 0; r < 16u; ++r) {
+            const __m256 b = _mm256_broadcast_ss(x0 + r);
+            l0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(W[r]), l0);
+            h0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(W[r] + 8u), h0);
+        }
+        _mm256_storeu_ps(p0, l0); _mm256_storeu_ps(p0 + 8u, h0);
+    }
+}
+
+// Output WHT128 + svh / 128 * scale for nb tokens of acc[nb][128] into Y rows b0.. at col n0.
+static inline void exl3_store_out(
+    float *acc, uint32_t nb, float *Y, uint32_t rows, uint32_t b0, uint32_t n0,
+    const uint16_t *svh_f16, __m256 v_inv128_sc, uint32_t accumulate
+) {
+    for (uint32_t bt = 0; bt < nb; ++bt) {
+        float *a = acc + (size_t)bt * 128u;
+        fwht128_avx2(a);
+        float *yp = Y + (size_t)(b0 + bt) * rows + n0;
+        for (uint32_t i = 0; i < 128u; i += 8u) {
+            __m256 v  = _mm256_loadu_ps(a + i);
+            __m256 sv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(svh_f16 + n0 + i)));
+            __m256 out = _mm256_mul_ps(_mm256_mul_ps(v, sv), v_inv128_sc);
+            if (accumulate) {
+                out = _mm256_add_ps(out, _mm256_loadu_ps(yp + i));
+            }
+            _mm256_storeu_ps(yp + i, out);
+        }
+    }
+}
+
+static void exl3_gemm_cols_wide(
+    const uint32_t *trellis, const float *xh, const uint16_t *svh_f16, float *Y,
+    uint32_t rows, uint32_t cols, uint32_t nblk_start, uint32_t nblk_end, uint32_t batch_m,
+    uint32_t ka, uint32_t half_rate, uint32_t cb_id, const float *lut, __m256 v_inv128_sc, uint32_t accumulate
+) {
+    const uint32_t n_ntiles = rows >> 4u;
+    const uint32_t n_ktiles = cols >> 4u;
+    const uint32_t tile_u32 = 8u * ka + 4u * half_rate;
+    float W[16][16] __attribute__((aligned(32)));
+    float acc[EXL3_CPU_BT * 128u] __attribute__((aligned(32))); // 16 KiB
+
+    for (uint32_t nblk = nblk_start; nblk < nblk_end; ++nblk) {
+        const uint32_t tn0 = nblk * 8u;
+        const uint32_t n0  = nblk * 128u;
+        for (uint32_t b0 = 0; b0 < batch_m; b0 += EXL3_CPU_BT) {
+            uint32_t nb = batch_m - b0;
+            if (nb > EXL3_CPU_BT) nb = EXL3_CPU_BT;
+            memset(acc, 0, sizeof(float) * nb * 128u);
+            const float *xb = xh + (size_t)b0 * cols;
+            for (uint32_t tk = 0; tk < n_ktiles; ++tk) {
+                const uint32_t k0 = tk * 16u;
+                const uint32_t tile_row = tk * n_ntiles + tn0;
+                for (uint32_t ti = 0; ti < 8u; ++ti) {
+                    const uint32_t *tptr = trellis + (size_t)(tile_row + ti) * tile_u32;
+                    if (ti + 1u < 8u) {
+                        _mm_prefetch((const char *)(tptr + tile_u32), _MM_HINT_T0);
+                    }
+                    exl3_decode_tile_any(tptr, ka, half_rate, cb_id, lut, W);
+                    exl3_fma_tile_wide((const float (*)[16])W, xb + k0, cols, nb, acc, ti * 16u);
+                }
+            }
+            exl3_store_out(acc, nb, Y, rows, b0, n0, svh_f16, v_inv128_sc, accumulate);
+        }
+    }
+}
+
 // AVX2 EXL3 GEMM over 128-column output blocks [nblk_start, nblk_end) with fused output WHT128 + svh/128.
 // Expects xh already transformed by chud_avx2_exl3_fwht_in.
 void chud_avx2_exl3_gemm_cols(
@@ -472,6 +697,17 @@ void chud_avx2_exl3_gemm_cols(
     const uint32_t n_ktiles = cols >> 4u;
     const uint32_t tile_u32 = 8u * ka + 4u * half_rate;
     const __m256 v_inv128_sc = _mm256_set1_ps(scale * (1.0f / 128.0f));
+
+    // Codebooks without an AVX2 decoder (mul1, K>=4) decode through the scalar LUT, which only pays off
+    // once the tile is shared by ~16 tokens (--test-exl3 timing). min_b == 1 forces the wide path (tests).
+    const int fast_decode = half_rate == 0u && cb_id == 1u && (ka == 2u || ka == 3u);
+    uint32_t wide_min_b = EXL3_WIDE_MIN_B;
+    if (wide_min_b > 1u && !fast_decode && wide_min_b < 16u) wide_min_b = 16u;
+    if (wide_min_b > 0u && batch_m >= wide_min_b) {
+        exl3_gemm_cols_wide(trellis, xh, svh_f16, Y, rows, cols, nblk_start, nblk_end, batch_m,
+                            ka, half_rate, cb_id, lut, v_inv128_sc, accumulate);
+        return;
+    }
 
     for (uint32_t nblk = nblk_start; nblk < nblk_end; ++nblk) {
         const uint32_t tn0 = nblk * 8u;
