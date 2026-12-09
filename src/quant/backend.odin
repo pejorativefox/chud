@@ -150,7 +150,7 @@ Quant_Linear_VTable :: struct {
 
 Quant_Backend :: struct {
 	iq_lut_buf:       cvk.Buffer,
-	exl3_xh_buf:      cvk.Buffer, // lazily allocated 8 MiB scratch for EXL3 WHT128(X * suh) (64 x 128 KiB ring for B<=4)
+	exl3_xh_buf:      cvk.Buffer, // lazily allocated scratch for EXL3 split-K partials
 	exl3_xh_ring_idx: u32,
 	vtables:     map[Quant_Format]Quant_Linear_VTable,
 	// Smallest batch routed to the LDS-tiled gemm_* kernels (smaller batches use gemv4_*/gemv_*).
@@ -253,7 +253,9 @@ exl3_gpu_gemv :: proc(
 ) -> bool {
 	cb := Exl3_Codebook.MUL1 if w.format == .EXL3_MUL1 else Exl3_Codebook.MCG
 	split_k: u32 = 1
-	if (w.rows <= 512 && w.cols >= 4096) || (w.rows == 128 && w.cols >= 2048) {
+	if w.rows <= 512 && w.cols >= 4096 {
+		split_k = 16
+	} else if w.rows == 128 && w.cols >= 2048 {
 		split_k = 8
 	} else if w.rows == 2048 && w.cols >= 4096 {
 		split_k = 2
@@ -607,8 +609,6 @@ gpu_exl3_matmul :: proc(
 	split_k: u32 = 1,
 ) -> bool {
 	// Single fused Wave32 EXL3 dispatch: input WHT128(X*suh) + trellis GEMV/GEMV4 + output WHT128*(svh/128)
-	// When split_k > 1 (narrow-row wide-K projections like hc_down [256, 8192]), splits K across gz
-	// workgroups into part_sl and reduces into y_sl.
 	use_nb4 := batch_size > 1
 	cb_str := "mul1" if cb == .MUL1 else "mcg"
 	sh_name := fmt.tprintf("%s_k%d_%s", "exl3_gemv4" if use_nb4 else "exl3_gemv", ka, cb_str)

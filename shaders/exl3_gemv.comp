@@ -9,8 +9,9 @@
 // Fused Wave32 EXL3 trellis GEMV/GEMV4:
 //   Y[b, n] = WHT128(WHT128(X[b, :] * suh[:]) * W_hat[:, :]) * (svh[n] / 128.0) * scale  (+ Y[b, n] if add_to_y)
 //
-// Input WHT128(X * suh) is computed on-the-fly per 128-element K-block in registers + LDS,
-// eliminating the separate exl3_fwht_in pass, scratch buffer, and global compute barrier!
+// For EXL3_NB == 1: 8 Wave32 subgroups cooperate on K across all 8 n-tiles (64 VGPRs, 4 KiB LDS, 16 waves/SIMD).
+// For EXL3_NB == 4: 2 n-half teams x 4 K-subgroups (nh=0 handles tiles 0..3, nh=1 handles tiles 4..7),
+// halving accumulator VGPRs (64->32) and LDS (16->8 KiB) while sharing input WHT128(X*suh) across both halves!
 //
 // Compile-time macros:
 //   EXL3_KA   : integer bit-rate K (2, 3, 4, 6, 8)
@@ -18,8 +19,8 @@
 //   EXL3_CB   : 0 = 3inst, 1 = mcg, 2 = mul1
 //   EXL3_NB   : tokens per workgroup (1 or 4)
 //
-// Dispatch: gx = rows / 128, gy = (batch_size + EXL3_NB - 1) / EXL3_NB, gz = 1
-// Workgroup: 32 x 8 = 256 threads (8 Wave32 subgroups cooperating on 128-elem K-blocks).
+// Dispatch: gx = rows / 128, gy = (batch_size + EXL3_NB - 1) / EXL3_NB, gz = split_k
+// Workgroup: 32 x 8 = 256 threads.
 #ifndef EXL3_KA
 #define EXL3_KA 3
 #endif
@@ -56,8 +57,13 @@ const uint EXL3_SPAN      = 7u * uint(EXL3_KA) + 4u * uint(EXL3_HALF) + 16u;
 const uint EXL3_NAL       = (EXL3_SPAN + 31u) / 32u;
 const uint EXL3_NWL       = EXL3_NAL + 1u;
 
-// Shared LDS reused for per-subgroup input WHT128(X*suh) during K-loop, then partial sums at reduction
+#if EXL3_NB == 4
+// 4 K-subgroups x 4 tokens x 128 floats = 8 KiB LDS (reused for input WHT128 & final partial sums)
+shared float sh_buf[4][EXL3_NB][128];
+#else
+// 8 K-subgroups x 1 token x 128 floats = 4 KiB LDS
 shared float sh_buf[8][EXL3_NB][128];
+#endif
 
 void exl3_lane_states(const uint base, const uint lane, out uint st[8]) {
     int b = int(8u * lane * uint(EXL3_KA) + uint(EXL3_KA) + 4u * lane * uint(EXL3_HALF)) - 16;
@@ -144,14 +150,14 @@ void main() {
     const uint b0   = gl_WorkGroupID.y * uint(EXL3_NB);
     const uint gz   = gl_WorkGroupID.z;       // 0 .. split_k - 1
 
-    const uint n_ntiles = pc.rows >> 4u;
-    const uint n_kblks  = pc.cols >> 7u;      // cols / 128
+    const uint n_ntiles    = pc.rows >> 4u;
+    const uint n_kblks     = pc.cols >> 7u;   // cols / 128
     const uint kblks_per_z = (n_kblks + pc.split_k - 1u) / pc.split_k;
     const uint kblk_begin  = gz * kblks_per_z;
     const uint kblk_end    = min(kblk_begin + kblks_per_z, n_kblks);
-    const uint tn0      = nblk * 8u;
-    const uint r0       = (lane & 3u) * 2u;   // 0, 2, 4, 6
-    const uint c0       = lane >> 2u;         // 0..7
+    const uint tn0         = nblk * 8u;
+    const uint r0          = (lane & 3u) * 2u; // 0, 2, 4, 6
+    const uint c0          = lane >> 2u;       // 0..7
 
     uint xb[EXL3_NB];
     [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
@@ -159,6 +165,119 @@ void main() {
         xb[t] = bt * pc.cols;
     }
 
+#if EXL3_NB == 4
+    const uint nh  = sg >> 2u; // 0 (tiles 0..3) or 1 (tiles 4..7)
+    const uint ksg = sg & 3u;  // 0..3 (4 K-subgroups)
+    const uint tn_base = tn0 + nh * 4u;
+
+    float acc_lo[EXL3_NB][4];
+    float acc_hi[EXL3_NB][4];
+    [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+        [[unroll]] for (uint ti = 0u; ti < 4u; ++ti) {
+            acc_lo[t][ti] = 0.0;
+            acc_hi[t][ti] = 0.0;
+        }
+    }
+
+    const uint klen = (kblk_end > kblk_begin) ? (kblk_end - kblk_begin) : 0u;
+    const uint n_ksteps = (klen + 3u) >> 2u;
+    for (uint kstep = 0u; kstep < n_ksteps; ++kstep) {
+        const uint kblk = kblk_begin + kstep * 4u + ksg;
+        const bool valid_k = (kblk < kblk_end);
+
+        // Only nh == 0 computes WHT128(X * suh) for this 128-elem K-block; both nh=0 & nh=1 read it!
+        if (nh == 0u && valid_k) {
+            const uint k0 = kblk * 128u;
+            float suh_v[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                suh_v[i] = float(SUH.s[k0 + i * 32u + lane]);
+            }
+            [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+                float xv[4];
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    xv[i] = X.x[xb[t] + k0 + i * 32u + lane] * suh_v[i];
+                }
+                exl3_fwht128(xv, lane);
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    sh_buf[ksg][t][i * 32u + lane] = xv[i];
+                }
+            }
+        }
+        barrier();
+
+        if (valid_k) {
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                const uint tk = kblk * 8u + sub;
+                const uint kl = sub * 16u + r0;
+                vec2 x_lo[EXL3_NB];
+                vec2 x_hi[EXL3_NB];
+                [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+                    x_lo[t] = vec2(sh_buf[ksg][t][kl],       sh_buf[ksg][t][kl + 1u]);
+                    x_hi[t] = vec2(sh_buf[ksg][t][kl + 8u],  sh_buf[ksg][t][kl + 9u]);
+                }
+
+                const uint tile_row = tk * n_ntiles + tn_base;
+                [[unroll]] for (uint ti = 0u; ti < 4u; ++ti) {
+                    uint st[8];
+                    exl3_lane_states((tile_row + ti) * EXL3_TILE_U32, lane, st);
+                    f16vec2 f0 = exl3_cb2(st[0], st[1]);
+                    f16vec2 f1 = exl3_cb2(st[2], st[3]);
+                    f16vec2 f2 = exl3_cb2(st[4], st[5]);
+                    f16vec2 f3 = exl3_cb2(st[6], st[7]);
+                    [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+                        acc_lo[t][ti] += dot(vec2(f0), x_lo[t]) + dot(vec2(f1), x_hi[t]);
+                        acc_hi[t][ti] += dot(vec2(f2), x_lo[t]) + dot(vec2(f3), x_hi[t]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Reduce across the 4 r0-lanes within each Wave32 subgroup -> sh_buf[ksg][t][nh*64 + ti*16 + c0]
+    [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
+        [[unroll]] for (uint ti = 0u; ti < 4u; ++ti) {
+            float lo = acc_lo[t][ti];
+            float hi = acc_hi[t][ti];
+            lo += subgroupShuffleXor(lo, 1u);
+            lo += subgroupShuffleXor(lo, 2u);
+            hi += subgroupShuffleXor(hi, 1u);
+            hi += subgroupShuffleXor(hi, 2u);
+            if ((lane & 3u) == 0u) {
+                uint col_off = nh * 64u + ti * 16u + c0;
+                sh_buf[ksg][t][col_off]      = lo;
+                sh_buf[ksg][t][col_off + 8u] = hi;
+            }
+        }
+    }
+    barrier();
+
+    // Fuse output WHT128 + svh / 128.0 * scale across the 128 output cols!
+    if (sg < 4u) {
+        const uint bt = b0 + sg;
+        if (bt < pc.batch_size) {
+            float v[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint c = i * 32u + lane;
+                v[i] = (sh_buf[0][sg][c] + sh_buf[1][sg][c])
+                     + (sh_buf[2][sg][c] + sh_buf[3][sg][c]);
+            }
+            exl3_fwht128(v, lane);
+            const float inv128_sc = pc.scale * (1.0 / 128.0);
+            const uint n0 = nblk * 128u;
+            const uint y0 = (gz * pc.batch_size + bt) * pc.rows + n0;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint idx = i * 32u + lane;
+                float val = v[i] * float(SVH.s[n0 + idx]) * inv128_sc;
+                if (pc.add_to_y != 0u) {
+                    Y.y[y0 + idx] += val;
+                } else {
+                    Y.y[y0 + idx] = val;
+                }
+            }
+        }
+    }
+#else
     float acc_lo[EXL3_NB][8];
     float acc_hi[EXL3_NB][8];
     [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
@@ -170,7 +289,6 @@ void main() {
 
     for (uint kblk = kblk_begin + sg; kblk < kblk_end; kblk += 8u) {
         const uint k0 = kblk * 128u;
-        // 1. Fused input WHT128(X * suh) for this 128-element K-block into subgroup-private LDS
         float suh_v[4];
         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             suh_v[i] = float(SUH.s[k0 + i * 32u + lane]);
@@ -187,7 +305,6 @@ void main() {
         }
         subgroupMemoryBarrierShared();
 
-        // 2. Multiply all 8 k-tiles (128 K elements) against 8 n-tiles (128 N cols) from LDS
         for (uint sub = 0u; sub < 8u; ++sub) {
             const uint tk = kblk * 8u + sub;
             const uint kl = sub * 16u + r0;
@@ -214,7 +331,6 @@ void main() {
         }
     }
 
-    // Reduce across the 4 r0-lanes (lane & 3 == 0..3) within each Wave32 subgroup, then write to sh_buf
     subgroupMemoryBarrierShared();
     [[unroll]] for (uint t = 0u; t < uint(EXL3_NB); ++t) {
         [[unroll]] for (uint ti = 0u; ti < 8u; ++ti) {
@@ -232,7 +348,6 @@ void main() {
     }
     barrier();
 
-    // Fuse output WHT128 + svh / 128.0 * scale across the 128 output cols!
     if (sg < uint(EXL3_NB)) {
         const uint bt = b0 + sg;
         if (bt < pc.batch_size) {
@@ -259,4 +374,5 @@ void main() {
             }
         }
     }
+#endif
 }
