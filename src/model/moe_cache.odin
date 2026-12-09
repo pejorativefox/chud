@@ -30,9 +30,30 @@ Expert_RAM_Desc :: struct {
 	down_bytes: u64,
 }
 
+Layer_Expert_Bytes :: struct {
+	gate_bytes: u64,
+	up_bytes:   u64,
+	down_bytes: u64,
+}
+
+MAX_CACHE_TIERS :: 8
+
+Cache_Tier :: struct {
+	gate_bytes:  vk.DeviceSize, // 256-byte aligned
+	up_bytes:    vk.DeviceSize,
+	down_bytes:  vk.DeviceSize,
+	slot_bytes:  vk.DeviceSize,
+	slot_start:  int, // inclusive index into mc.slots
+	slot_end:    int, // exclusive index into mc.slots
+	free_cursor: int, // [slot_start .. slot_end]
+	lru_head:    int,
+	lru_tail:    int,
+}
+
 Cache_Slot :: struct {
 	key:            Expert_Key,
 	valid:          bool,
+	tier:           u8,
 	lru_prev:       int,
 	lru_next:       int,
 	gate_slice:     cvk.Buffer_Slice,
@@ -123,15 +144,15 @@ MoE_Cache :: struct {
 
 	slab_alloc:        cvk.Slab_Allocator,
 	slots:             []Cache_Slot,
+	tiers:             [MAX_CACHE_TIERS]Cache_Tier,
+	num_tiers:         int,
+	layer_tier:        [64]u8,
 	lookup:            map[Expert_Key]int,
 	// TinyLFU-style admission: decayed use counts for every routed expert (hits and misses).
 	// When the cache is full a miss may only evict the LRU victim if it is strictly hotter.
 	freq:              map[Expert_Key]u16,
 	freq_events:       int,
 	freq_window:       int,  // halve all counts after this many bumps (0 = admission disabled)
-	lru_head:          int,
-	lru_tail:          int,
-	free_cursor:       int,
 	layer_cached:      [64]int,
 
 	// Batched scratch buffers for decode & prefill GPU expert execution
@@ -184,6 +205,7 @@ moe_cache_init :: proc(
 	max_gate_bytes, max_up_bytes, max_down_bytes: u64,
 	promote_threshold: u8 = 2,
 	max_prefill_tokens: int = MAX_PREFILL_TOKENS,
+	layer_specs: []Layer_Expert_Bytes = nil,
 ) -> (mc: MoE_Cache, ok: bool) {
 	mc.d_model = d_model
 	mc.d_ff = d_ff
@@ -217,7 +239,97 @@ moe_cache_init :: proc(
 	}
 
 	budget_bytes := vk.DeviceSize(budget_mib) * 1024 * 1024
-	num_slots := int(budget_bytes / mc.slot_bytes)
+
+	// Group layers into exact-size VRAM tiers so smaller quant layers (e.g. IQ3_XXS 1224 KiB)
+	// don't waste VRAM padded to the largest quant layer (e.g. Q4_K 1664 KiB).
+	tier_layers: [MAX_CACHE_TIERS]int
+	if len(layer_specs) > 0 && len(layer_specs) <= len(mc.layer_tier) {
+		for spec, l in layer_specs {
+			gb := align256(vk.DeviceSize(spec.gate_bytes))
+			ub := align256(vk.DeviceSize(spec.up_bytes))
+			db := align256(vk.DeviceSize(spec.down_bytes))
+			found_t := -1
+			for ti in 0 ..< mc.num_tiers {
+				if mc.tiers[ti].gate_bytes == gb && mc.tiers[ti].up_bytes == ub && mc.tiers[ti].down_bytes == db {
+					found_t = ti
+					break
+				}
+			}
+			if found_t < 0 {
+				if mc.num_tiers < MAX_CACHE_TIERS {
+					found_t = mc.num_tiers
+					mc.tiers[found_t] = Cache_Tier {
+						gate_bytes = gb,
+						up_bytes   = ub,
+						down_bytes = db,
+						slot_bytes = gb + ub + db,
+						lru_head   = -1,
+						lru_tail   = -1,
+					}
+					mc.num_tiers += 1
+				} else {
+					// Fallback: collapse to single max-sized tier if > MAX_CACHE_TIERS distinct sizes
+					mc.num_tiers = 0
+					break
+				}
+			}
+			mc.layer_tier[l] = u8(found_t)
+			tier_layers[found_t] += 1
+		}
+	}
+	if mc.num_tiers == 0 {
+		mc.num_tiers = 1
+		mc.tiers[0] = Cache_Tier {
+			gate_bytes = mc.max_gate_bytes,
+			up_bytes   = mc.max_up_bytes,
+			down_bytes = mc.max_down_bytes,
+			slot_bytes = mc.slot_bytes,
+			lru_head   = -1,
+			lru_tail   = -1,
+		}
+		tier_layers[0] = 1
+		for l in 0 ..< len(mc.layer_tier) do mc.layer_tier[l] = 0
+	}
+
+	// Allocate equal slots-per-layer across all tiers within budget_bytes
+	unit_bytes: vk.DeviceSize = 0
+	for ti in 0 ..< mc.num_tiers {
+		unit_bytes += vk.DeviceSize(tier_layers[ti]) * mc.tiers[ti].slot_bytes
+	}
+	tier_slots: [MAX_CACHE_TIERS]int
+	used_bytes: vk.DeviceSize = 0
+	num_slots := 0
+	for ti in 0 ..< mc.num_tiers {
+		cnt := int((f64(budget_bytes) * f64(tier_layers[ti])) / f64(unit_bytes))
+		if cnt < 1 do cnt = 1
+		tier_slots[ti] = cnt
+		used_bytes += vk.DeviceSize(cnt) * mc.tiers[ti].slot_bytes
+		num_slots += cnt
+	}
+	// Trim if rounding exceeded budget_bytes, or spend leftover budget on smallest tier
+	for used_bytes > budget_bytes {
+		best_t := -1
+		for ti in 0 ..< mc.num_tiers {
+			if tier_slots[ti] > 1 && (best_t < 0 || mc.tiers[ti].slot_bytes > mc.tiers[best_t].slot_bytes) {
+				best_t = ti
+			}
+		}
+		if best_t < 0 do break
+		tier_slots[best_t] -= 1
+		used_bytes -= mc.tiers[best_t].slot_bytes
+		num_slots -= 1
+	}
+	small_t := 0
+	for ti in 1 ..< mc.num_tiers {
+		if mc.tiers[ti].slot_bytes < mc.tiers[small_t].slot_bytes {
+			small_t = ti
+		}
+	}
+	for used_bytes + mc.tiers[small_t].slot_bytes <= budget_bytes {
+		tier_slots[small_t] += 1
+		used_bytes += mc.tiers[small_t].slot_bytes
+		num_slots += 1
+	}
 	if num_slots < 8 {
 		fmt.eprintf("[moe_cache ERROR] Budget %d MiB too small for slot size %d bytes\n", budget_mib, mc.slot_bytes)
 		return mc, false
@@ -261,23 +373,38 @@ moe_cache_init :: proc(
 		mc.freq_window = 0
 		fmt.println("[moe] LFU admission disabled (CHUD_MOE_ADMIT=0)")
 	}
-	mc.lru_head = -1
-	mc.lru_tail = -1
 
-	for i in 0 ..< num_slots {
-		full_sl, s_ok := cvk.slab_alloc(ctx, &mc.slab_alloc, mc.slot_bytes)
-		if !s_ok {
-			fmt.eprintf("[moe_cache ERROR] Failed to allocate VRAM slot %d/%d\n", i, num_slots)
-			moe_cache_destroy(ctx, &mc)
-			return mc, false
+	slot_cur := 0
+	for ti in 0 ..< mc.num_tiers {
+		t := &mc.tiers[ti]
+		t.slot_start = slot_cur
+		t.free_cursor = slot_cur
+		t.slot_end = slot_cur + tier_slots[ti]
+		for _ in 0 ..< tier_slots[ti] {
+			full_sl, s_ok := cvk.slab_alloc(ctx, &mc.slab_alloc, t.slot_bytes)
+			if !s_ok {
+				fmt.eprintf("[moe_cache ERROR] Failed to allocate VRAM slot %d/%d\n", slot_cur, num_slots)
+				moe_cache_destroy(ctx, &mc)
+				return mc, false
+			}
+			mc.slots[slot_cur] = Cache_Slot {
+				tier       = u8(ti),
+				lru_prev   = -1,
+				lru_next   = -1,
+				gate_slice = cvk.Buffer_Slice{buf = full_sl.buf, offset = full_sl.offset, range = t.gate_bytes, mapped = full_sl.mapped, device_addr = full_sl.device_addr},
+				up_slice   = cvk.Buffer_Slice{buf = full_sl.buf, offset = full_sl.offset + t.gate_bytes, range = t.up_bytes, device_addr = full_sl.device_addr + vk.DeviceAddress(t.gate_bytes)},
+				down_slice = cvk.Buffer_Slice{buf = full_sl.buf, offset = full_sl.offset + t.gate_bytes + t.up_bytes, range = t.down_bytes, device_addr = full_sl.device_addr + vk.DeviceAddress(t.gate_bytes + t.up_bytes)},
+			}
+			slot_cur += 1
 		}
-		mc.slots[i] = Cache_Slot {
-			lru_prev   = -1,
-			lru_next   = -1,
-			gate_slice = cvk.Buffer_Slice{buf = full_sl.buf, offset = full_sl.offset, range = mc.max_gate_bytes, mapped = full_sl.mapped, device_addr = full_sl.device_addr},
-			up_slice   = cvk.Buffer_Slice{buf = full_sl.buf, offset = full_sl.offset + mc.max_gate_bytes, range = mc.max_up_bytes, device_addr = full_sl.device_addr + vk.DeviceAddress(mc.max_gate_bytes)},
-			down_slice = cvk.Buffer_Slice{buf = full_sl.buf, offset = full_sl.offset + mc.max_gate_bytes + mc.max_up_bytes, range = mc.max_down_bytes, device_addr = full_sl.device_addr + vk.DeviceAddress(mc.max_gate_bytes + mc.max_up_bytes)},
+	}
+	if mc.num_tiers > 1 {
+		fmt.printf("[moe] Tiered VRAM cache: %d tiers -> %d total slots (", mc.num_tiers, num_slots)
+		for ti in 0 ..< mc.num_tiers {
+			if ti > 0 do fmt.print(", ")
+			fmt.printf("%d×%.0fKiB", tier_slots[ti], f64(mc.tiers[ti].slot_bytes) / 1024.0)
 		}
+		fmt.println(")")
 	}
 	for j in 0 ..< mc.ephem_slots {
 		off := vk.DeviceSize(j) * mc.slot_bytes
@@ -345,17 +472,24 @@ moe_cache_destroy :: proc(ctx: ^cvk.Context, mc: ^MoE_Cache) {
 }
 
 @(private)
+layer_tier_ptr :: proc(mc: ^MoE_Cache, layer_idx: u16) -> ^Cache_Tier {
+	ti := int(mc.layer_tier[layer_idx]) if int(layer_idx) < len(mc.layer_tier) else 0
+	return &mc.tiers[ti]
+}
+
+@(private)
 lru_detach :: proc(mc: ^MoE_Cache, idx: int) {
 	s := &mc.slots[idx]
+	t := &mc.tiers[s.tier]
 	if s.lru_prev != -1 {
 		mc.slots[s.lru_prev].lru_next = s.lru_next
-	} else if mc.lru_head == idx {
-		mc.lru_head = s.lru_next
+	} else if t.lru_head == idx {
+		t.lru_head = s.lru_next
 	}
 	if s.lru_next != -1 {
 		mc.slots[s.lru_next].lru_prev = s.lru_prev
-	} else if mc.lru_tail == idx {
-		mc.lru_tail = s.lru_prev
+	} else if t.lru_tail == idx {
+		t.lru_tail = s.lru_prev
 	}
 	s.lru_prev = -1
 	s.lru_next = -1
@@ -364,20 +498,22 @@ lru_detach :: proc(mc: ^MoE_Cache, idx: int) {
 @(private)
 lru_push_front :: proc(mc: ^MoE_Cache, idx: int) {
 	s := &mc.slots[idx]
+	t := &mc.tiers[s.tier]
 	s.lru_prev = -1
-	s.lru_next = mc.lru_head
-	if mc.lru_head != -1 {
-		mc.slots[mc.lru_head].lru_prev = idx
+	s.lru_next = t.lru_head
+	if t.lru_head != -1 {
+		mc.slots[t.lru_head].lru_prev = idx
 	}
-	mc.lru_head = idx
-	if mc.lru_tail == -1 {
-		mc.lru_tail = idx
+	t.lru_head = idx
+	if t.lru_tail == -1 {
+		t.lru_tail = idx
 	}
 }
 
 @(private)
 lru_touch :: proc(mc: ^MoE_Cache, idx: int) {
-	if mc.lru_head == idx do return
+	t := &mc.tiers[mc.slots[idx].tier]
+	if t.lru_head == idx do return
 	lru_detach(mc, idx)
 	lru_push_front(mc, idx)
 }
@@ -412,18 +548,19 @@ moe_admit :: proc(mc: ^MoE_Cache, key: Expert_Key, victim_slot: int) -> bool {
 
 promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key, desc: Expert_RAM_Desc, non_blocking := true) -> (promoted: bool, ok: bool) {
 	if _, exists := mc.lookup[key]; exists do return false, true
-	if mc.free_cursor >= mc.num_slots && !moe_admit(mc, key, mc.lru_tail) do return false, true
+	t := layer_tier_ptr(mc, key.layer_idx)
+	if t.free_cursor >= t.slot_end && !moe_admit(mc, key, t.lru_tail) do return false, true
 	if non_blocking && ctx.timeline_val > 0 && !cvk.is_timeline_complete(ctx, ctx.timeline_val) {
 		return false, true
 	}
 
 	slot_idx: int
-	if mc.free_cursor < mc.num_slots {
-		slot_idx = mc.free_cursor
-		mc.free_cursor += 1
+	if t.free_cursor < t.slot_end {
+		slot_idx = t.free_cursor
+		t.free_cursor += 1
 	} else {
-		// Evict LRU tail
-		slot_idx = mc.lru_tail
+		// Evict LRU tail of this size tier
+		slot_idx = t.lru_tail
 		old_key := mc.slots[slot_idx].key
 		delete_key(&mc.lookup, old_key)
 		if int(old_key.layer_idx) < len(mc.layer_cached) {
@@ -433,17 +570,17 @@ promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key,
 		mc.stats.evictions += 1
 	}
 
-	// Pack (gate, up, down) contiguously into promo_buf for a single DMA copy
+	// Pack (gate, up, down) contiguously into promo_buf for a single DMA copy using tier's exact layout
 	mem.copy(&mc.promo_buf[0], desc.gate_ptr, int(desc.gate_bytes))
-	mem.copy(&mc.promo_buf[mc.max_gate_bytes], desc.up_ptr, int(desc.up_bytes))
-	mem.copy(&mc.promo_buf[mc.max_gate_bytes + mc.max_up_bytes], desc.down_ptr, int(desc.down_bytes))
+	mem.copy(&mc.promo_buf[t.gate_bytes], desc.up_ptr, int(desc.up_bytes))
+	mem.copy(&mc.promo_buf[t.gate_bytes + t.up_bytes], desc.down_ptr, int(desc.down_bytes))
 
 	dst_full := cvk.Buffer_Slice {
 		buf    = mc.slots[slot_idx].gate_slice.buf,
 		offset = mc.slots[slot_idx].gate_slice.offset,
-		range  = mc.slot_bytes,
+		range  = t.slot_bytes,
 	}
-	sig_val, up_ok := cvk.upload_async_timeline(ctx, dst_full, raw_data(mc.promo_buf), mc.slot_bytes)
+	sig_val, up_ok := cvk.upload_async_timeline(ctx, dst_full, raw_data(mc.promo_buf), t.slot_bytes)
 	if !up_ok do return false, false
 
 	s := &mc.slots[slot_idx]
@@ -799,11 +936,12 @@ moe_forward_layer_ext :: proc(
 
 	// 5. Frequency-gated NON-BLOCKING async LRU promotion of hot misses on the Transfer Queue (zero PCIe stall!)
 	promoted := 0
+	t_layer := layer_tier_ptr(mc, layer_idx)
 	for m_i in 0 ..< n_misses {
 		eid := misses[m_i].expert_id
 		key := Expert_Key{layer_idx = layer_idx, expert_id = eid}
 		if mc.freq[key] < u16(mc.promote_threshold) || promoted >= max_promotions do continue
-		if mc.free_cursor >= mc.num_slots && !moe_admit(mc, key, mc.lru_tail) do continue
+		if t_layer.free_cursor >= t_layer.slot_end && !moe_admit(mc, key, t_layer.lru_tail) do continue
 		did_promo, p_ok := promote_expert_async(mc, ctx, key, ram_experts[eid], non_blocking = true)
 		if !p_ok do return rebar_partial, has_cpu_miss, false
 		if did_promo {
@@ -925,10 +1063,7 @@ prefill_cpu_miss_worker :: proc(ctx_raw: rawptr, start, end: int) {
 			act_q8 := j.mc.cpu_act_q8[grp.off * act_q8_stride : (grp.off + grp.cnt) * act_q8_stride]
 			for t in 0 ..< grp.cnt {
 				base := t * d_ff
-				for r in 0 ..< d_ff {
-					gv := g_sl[base + r]
-					g_sl[base + r] = (gv / (1.0 + math.exp(-gv))) * u_sl[base + r]
-				}
+				quant.avx2_swiglu_f32(g_sl[base : base + d_ff], u_sl[base : base + d_ff])
 				quant.avx2_quantize_q8_k(g_sl[base : base + d_ff], act_q8[t * act_q8_stride : (t + 1) * act_q8_stride], d_ff)
 			}
 			quant.avx2_gemm_q8k_indexed_rows(desc.down_fmt, desc.down_ptr, act_q8, nil, y_sl, d_model, 0, d_model, d_ff, grp.cnt)
@@ -936,10 +1071,7 @@ prefill_cpu_miss_worker :: proc(ctx_raw: rawptr, start, end: int) {
 			x_sl := j.mc.miss_x_host[grp.off * d_model : (grp.off + grp.cnt) * d_model]
 			quant.avx2_gemm_packed(desc.gate_fmt, desc.gate_ptr, x_sl, g_sl, d_ff, d_model, grp.cnt)
 			quant.avx2_gemm_packed(desc.up_fmt,   desc.up_ptr,   x_sl, u_sl, d_ff, d_model, grp.cnt)
-			for idx in 0 ..< grp.cnt * d_ff {
-				gv := g_sl[idx]
-				g_sl[idx] = (gv / (1.0 + math.exp(-gv))) * u_sl[idx]
-			}
+			quant.avx2_swiglu_f32(g_sl[:grp.cnt * d_ff], u_sl[:grp.cnt * d_ff])
 			quant.avx2_gemm_packed(desc.down_fmt, desc.down_ptr, g_sl, y_sl, d_model, d_ff, grp.cnt)
 		}
 	}
@@ -972,10 +1104,7 @@ prefill_cpu_miss_gu_row_worker :: proc(ctx_raw: rawptr, start, end: int) {
 		}
 		for t in 0 ..< grp.cnt {
 			base := t * d_ff
-			for r in r0 ..< r1 {
-				gv := g_sl[base + r]
-				g_sl[base + r] = (gv / (1.0 + math.exp(-gv))) * u_sl[base + r]
-			}
+			quant.avx2_swiglu_f32(g_sl[base + r0 : base + r1], u_sl[base + r0 : base + r1])
 		}
 		cur += (r1 - r0)
 	}
@@ -1044,12 +1173,15 @@ promo_copy_parallel :: proc(
 	chunks := make([dynamic]Copy_Chunk, 0, len(items) * 32, context.temp_allocator)
 	for it in items {
 		desc := ram_experts[it.expert_id]
-		base := staging_ptr + uintptr(it.src_offset) if staging_ptr != 0 else uintptr(mc.slots[it.slot_idx].gate_slice.mapped)
+		s := &mc.slots[it.slot_idx]
+		base := staging_ptr + uintptr(it.src_offset) if staging_ptr != 0 else uintptr(s.gate_slice.mapped)
+		up_off := uintptr(s.up_slice.offset - s.gate_slice.offset)
+		down_off := uintptr(s.down_slice.offset - s.gate_slice.offset)
 		Seg :: struct { dst, src: uintptr, n: int }
 		segs := [3]Seg {
 			{base, uintptr(desc.gate_ptr), int(desc.gate_bytes)},
-			{base + uintptr(mc.max_gate_bytes), uintptr(desc.up_ptr), int(desc.up_bytes)},
-			{base + uintptr(mc.max_gate_bytes + mc.max_up_bytes), uintptr(desc.down_ptr), int(desc.down_bytes)},
+			{base + up_off, uintptr(desc.up_ptr), int(desc.up_bytes)},
+			{base + down_off, uintptr(desc.down_ptr), int(desc.down_bytes)},
 		}
 		for sg in segs {
 			for off := 0; off < sg.n; off += CHUNK {
@@ -1422,24 +1554,27 @@ moe_forward_prefill :: proc(
 	ephem_used := 0
 
 	small_promo := batch_b < 8 && mc.small_b_promo > 0
+	t_layer := layer_tier_ptr(mc, layer_idx)
 	if len(miss_cands) > 0 && (batch_b >= 8 || small_promo) {
 		slice.sort_by(miss_cands[:], proc(a, b: Miss_Cand) -> bool {
 			return a.cnt > b.cnt
 		})
 
-		staging_cap := int((ctx.staging_buf.size / cvk.STAGING_SLOTS) / mc.slot_bytes)
+		staging_slot_bytes := ctx.staging_buf.size / cvk.STAGING_SLOTS
+		staging_cap := int(staging_slot_bytes / t_layer.slot_bytes)
 		layer_quota := max(8, mc.num_slots / 40)
 		cur_layer_cnt := mc.layer_cached[layer_idx] if int(layer_idx) < len(mc.layer_cached) else 0
 
 		max_promo := 0
 		min_cnt := 2
-		if mc.free_cursor < mc.num_slots {
+		free_rem := t_layer.slot_end - t_layer.free_cursor
+		if free_rem > 0 {
 			rem_quota := max(0, layer_quota - cur_layer_cnt)
 			balanced_cap := max(16, (layer_quota * 7) / 10)
-			max_promo = min(min(rem_quota, balanced_cap), min(staging_cap, mc.num_slots - mc.free_cursor))
+			max_promo = min(min(rem_quota, balanced_cap), min(staging_cap, free_rem))
 			min_cnt = 2
 			if small_promo {
-				max_promo = min(mc.small_b_promo, min(staging_cap, mc.num_slots - mc.free_cursor))
+				max_promo = min(mc.small_b_promo, min(staging_cap, free_rem))
 				min_cnt = 1
 			}
 		} else if batch_b >= 24 {
@@ -1451,13 +1586,14 @@ moe_forward_prefill :: proc(
 		}
 
 		picked_cand := make([]bool, n_exp, context.temp_allocator)
-		evict_cur := mc.lru_tail
+		evict_cur := t_layer.lru_tail
+		cur_src_off: vk.DeviceSize = 0
 		for cand in miss_cands {
 			if len(promo_items) >= max_promo || cand.cnt < min_cnt do break
 			slot_idx := -1
-			if mc.free_cursor < mc.num_slots {
-				slot_idx = mc.free_cursor
-				mc.free_cursor += 1
+			if t_layer.free_cursor < t_layer.slot_end {
+				slot_idx = t_layer.free_cursor
+				t_layer.free_cursor += 1
 			} else {
 				for evict_cur != -1 && active_hit_slot[evict_cur] {
 					evict_cur = mc.slots[evict_cur].lru_prev
@@ -1477,7 +1613,8 @@ moe_forward_prefill :: proc(
 
 			picked_cand[cand.expert_id] = true
 			active_hit_slot[slot_idx] = true
-			src_off := vk.DeviceSize(len(promo_items)) * mc.slot_bytes
+			src_off := cur_src_off
+			cur_src_off += t_layer.slot_bytes
 			append(&promo_items, Prefill_Promo_Item {
 				expert_id  = cand.expert_id,
 				slot_idx   = slot_idx,
@@ -1488,20 +1625,21 @@ moe_forward_prefill :: proc(
 				dst_buf    = mc.slots[slot_idx].gate_slice.buf,
 				dst_offset = mc.slots[slot_idx].gate_slice.offset,
 				src_offset = src_off,
-				size       = mc.slot_bytes,
+				size       = t_layer.slot_bytes,
 			})
 		}
 
 		// Ephemeral GPU prefill streaming (B >= 32): stream top remaining miss experts into dedicated
 		// 48 MiB ephemeral VRAM scratch without evicting or polluting the 3072 MiB decode LRU cache!
-		if batch_b >= 32 && mc.ephem_enabled && mc.ephem_slots > 0 && len(promo_items) < staging_cap {
+		if batch_b >= 32 && mc.ephem_enabled && mc.ephem_slots > 0 && cur_src_off + mc.slot_bytes <= staging_slot_bytes {
 			for cand in miss_cands {
-				if ephem_used >= mc.ephem_slots || len(promo_items) >= staging_cap || cand.cnt < 2 do break
+				if ephem_used >= mc.ephem_slots || cur_src_off + mc.slot_bytes > staging_slot_bytes || cand.cnt < 2 do break
 				if picked_cand[cand.expert_id] do continue
 				picked_cand[cand.expert_id] = true
 				slot_idx := mc.num_slots + ephem_used
 				ephem_used += 1
-				src_off := vk.DeviceSize(len(promo_items)) * mc.slot_bytes
+				src_off := cur_src_off
+				cur_src_off += mc.slot_bytes
 				append(&promo_items, Prefill_Promo_Item {
 					expert_id  = cand.expert_id,
 					slot_idx   = slot_idx,
@@ -1810,12 +1948,11 @@ moe_forward_prefill :: proc(
 			cpu.parallel_for(pool, len(miss_groups) * d_ff, rawptr(&job), prefill_cpu_miss_gu_row_worker, min_chunk = 32)
 			if use_q8 {
 				act_q8_stride := (d_ff / 256) * quant.Q8_K_BLOCK_BYTES
-				for idx in 0 ..< total_misses {
-					quant.avx2_quantize_q8_k(
-						mc.miss_g_host[idx * d_ff : (idx + 1) * d_ff],
-						mc.cpu_act_q8[idx * act_q8_stride : (idx + 1) * act_q8_stride],
-						d_ff,
-					)
+				qact := Quant_X_Job{x_cpu = mc.miss_g_host, x_q8 = mc.cpu_act_q8, d_model = d_ff, q8_stride = act_q8_stride}
+				if total_misses >= 4 {
+					cpu.parallel_for(pool, total_misses, rawptr(&qact), quant_x_worker, min_chunk = 1)
+				} else {
+					quant_x_worker(rawptr(&qact), 0, total_misses)
 				}
 			}
 			cpu.parallel_for(pool, len(miss_groups) * d_model, rawptr(&job), prefill_cpu_miss_down_row_worker, min_chunk = 64)
@@ -1886,7 +2023,7 @@ moe_forward_prefill :: proc(
 			if mc.freq[key] < u16(mc.promote_threshold) do continue
 			did_p, p_ok := promote_expert_async(mc, ctx, key, ram_experts[grp.expert_id], non_blocking = true)
 			if !p_ok do return rebar_partial, has_cpu_miss, false
-			if did_p { promoted += 1 } else if mc.free_cursor < mc.num_slots { break }
+			if did_p { promoted += 1 } else if t_layer.free_cursor < t_layer.slot_end { break }
 		}
 	}
 

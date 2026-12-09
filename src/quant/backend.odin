@@ -70,6 +70,7 @@ foreign avx2 {
 		batch_m: u32,
 	) ---
 	chud_avx2_axpy_f32 :: proc(dst: [^]f32, src: [^]f32, weight: f32, n: u32) ---
+	chud_avx2_swiglu_f32 :: proc(gate_io: [^]f32, up: [^]f32, n: u32) ---
 }
 
 Q8_K_BLOCK_BYTES :: 320
@@ -481,4 +482,8 @@ avx2_gemm_q8k_indexed_rows :: proc(
 
 avx2_axpy_f32 :: proc(dst, src: []f32, weight: f32) {
 	chud_avx2_axpy_f32(raw_data(dst), raw_data(src), weight, u32(len(dst)))
+}
+
+avx2_swiglu_f32 :: proc(gate_io, up: []f32) {
+	chud_avx2_swiglu_f32(raw_data(gate_io), raw_data(up), u32(len(gate_io)))
 }

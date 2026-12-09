@@ -354,6 +354,7 @@ qwen4_load :: proc(
 	max_exp_gate: u64 = 0
 	max_exp_up: u64 = 0
 	max_exp_down: u64 = 0
+	layer_specs := make([]Layer_Expert_Bytes, m.n_layers, context.temp_allocator)
 
 	for l in 0 ..< m.n_layers {
 		lyr := &m.layers[l]
@@ -446,6 +447,7 @@ qwen4_load :: proc(
 		eg_bytes := g_ti.byte_size / u64(n_exp)
 		eu_bytes := u_ti.byte_size / u64(n_exp)
 		ed_bytes := d_ti.byte_size / u64(n_exp)
+		layer_specs[l] = Layer_Expert_Bytes{gate_bytes = eg_bytes, up_bytes = eu_bytes, down_bytes = ed_bytes}
 		if eg_bytes > max_exp_gate do max_exp_gate = eg_bytes
 		if eu_bytes > max_exp_up   do max_exp_up   = eu_bytes
 		if ed_bytes > max_exp_down do max_exp_down = ed_bytes
@@ -473,6 +475,7 @@ qwen4_load :: proc(
 		u32(m.hp.embedding_length), u32(m.hp.expert_ff_length),
 		max_exp_gate, max_exp_up, max_exp_down,
 		promote_threshold = 2,
+		layer_specs = layer_specs,
 	)
 	if !mc_ok do return m, false
 	moe_cache_set_small_b_promo(&m.moe_cache, 2)
