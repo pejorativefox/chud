@@ -8,7 +8,7 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8095}"
 ALIAS="${ALIAS:-qwen4-35b}"
 CTX_SIZE="${CTX_SIZE:-131072}"
-MOE_CACHE_MIB="${MOE_CACHE_MIB:-3584}"
+MOE_CACHE_MIB="${MOE_CACHE_MIB:-3712}"
 
 # Qwen4-35B-A3B EXL3-16GB (2.67 bpw mcg) paired with existing 11 GiB IQ4_NL PLE GGUF shard 2.
 # Override CTX_SIZE / MOE_CACHE_MIB / MODEL / PLE_GGUF via env or pass any CLI flags directly.

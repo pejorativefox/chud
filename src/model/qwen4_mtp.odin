@@ -221,12 +221,6 @@ reduce_argmax_readback :: proc(mapped: rawptr, batch_idx: int) -> u32 {
 @(private)
 mtp_effective_draft_vocab :: proc(m: ^Qwen4_Model) -> u32 {
 	if m.mtp_draft_vocab == 0 {
-		// EXL3 trellis layout is [tk, n_ntiles] strided by full vocab_size/16, so row-truncating
-		// out_w.rows would corrupt the trellis stride. Keep full vocab_size for EXL3 lm_head.
-		if m.output_w.format == .EXL3_MCG || m.output_w.format == .EXL3_MUL1 {
-			m.mtp_draft_vocab = m.vocab_size
-			return m.mtp_draft_vocab
-		}
 		dv: u32 = 65536
 		if env, found := os.lookup_env("CHUD_MTP_DRAFT_VOCAB", context.temp_allocator); found {
 			if v, ok := strconv.parse_int(env); ok {
@@ -532,9 +526,20 @@ qwen4_mtp_forward_block :: proc(
 		last_off := vk.DeviceSize((bu - 1) * hc_dim * size_of(f32))
 		last_sl  := cvk.buffer_sub_slice(&m.mtp_res_hc_buf, last_off, vk.DeviceSize(hc_dim * size_of(f32)))
 		if !cmd_hc_mix_batch(ctx, qb, cmd, m, last_sl, m.mtp_hc_head_norm, m.mtp_hc_head_down, m.mtp_hc_head_up, 1) do return false
-		out_w := m.output_w
-		out_w.rows = draft_vocab
-		if !quant.gpu_gemv(qb, ctx, cmd, out_w, cur_sl, logits_sl, 1, 1.0, false) do return false
+		if m.output_w.format == .EXL3_MCG || m.output_w.format == .EXL3_MUL1 {
+			cb := quant.Exl3_Codebook.MUL1 if m.output_w.format == .EXL3_MUL1 else quant.Exl3_Codebook.MCG
+			if !quant.gpu_exl3_matmul(
+				ctx, cmd, m.output_w.slice, m.output_w.exl3_suh, m.output_w.exl3_svh,
+				cur_sl, {}, logits_sl, m.output_w.rows, m.output_w.cols, 1, int(m.output_w.exl3_ka),
+				cb, 1.0, false, 1, draft_vocab,
+			) {
+				return false
+			}
+		} else {
+			out_w := m.output_w
+			out_w.rows = draft_vocab
+			if !quant.gpu_gemv(qb, ctx, cmd, out_w, cur_sl, logits_sl, 1, 1.0, false) do return false
+		}
 		cvk.cmd_compute_barrier(cmd)
 		if !cmd_apply_logits_penalty(ctx, cmd, m, logits_sl, topk_sampler, 1, pen_extra_toks, false) do return false
 

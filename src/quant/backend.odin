@@ -638,6 +638,7 @@ gpu_exl3_matmul :: proc(
 	scale: f32 = 1.0,
 	add_to_y := false,
 	split_k: u32 = 1,
+	out_rows: u32 = 0, // optional prefix row count (multiple of 128, split_k==1) keeping full trellis stride `rows`
 ) -> bool {
 	// Single fused Wave32 EXL3 dispatch: input WHT128(X*suh) + trellis GEMV/GEMV4 + output WHT128*(svh/128)
 	use_nb4 := batch_size > 1
@@ -664,9 +665,10 @@ gpu_exl3_matmul :: proc(
 	}
 	nb: u32 = 4 if use_nb4 else 1
 	gy := (batch_size + nb - 1) / nb
+	disp_rows := out_rows if (out_rows > 0 && out_rows < rows && split_k == 1) else rows
 	out_sl := part_sl if split_k > 1 else y_sl
 	gm_bufs := [5]cvk.Buffer_Slice{trellis_sl, x_sl, suh_sl, svh_sl, out_sl}
-	if !cvk.cmd_dispatch(ctx, cmd, p_gemv, gm_bufs[:], &ep, size_of(Exl3_Push), rows / 128, gy, split_k) do return false
+	if !cvk.cmd_dispatch(ctx, cmd, p_gemv, gm_bufs[:], &ep, size_of(Exl3_Push), disp_rows / 128, gy, split_k) do return false
 
 	if split_k > 1 {
 		cvk.cmd_compute_barrier(cmd)
