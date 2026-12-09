@@ -1598,6 +1598,7 @@ qwen4_prefill :: proc(
 	sparse_start := m.idx_top_k + 4 // first pos where (pos+1)/4 > idx_top_k/4
 	i := 0
 	for i < n {
+		if abort_requested() do return false
 		pos := start_pos + u32(i)
 		rem := n - i
 		chunk: int

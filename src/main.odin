@@ -14,6 +14,7 @@ import "model"
 import "quant"
 import "safetensors"
 import "server"
+import "telemetry"
 import "tokenizer"
 import cvk "vk"
 
@@ -52,10 +53,12 @@ CLI_Args :: struct {
 	parity_check:     bool,
 	stats_interval:   f64,    // seconds; < 0 = default (3 s with --serve, off otherwise)
 	reasoning_effort: string, // default Qwen4 --serve reasoning effort ("off", "low", "high", "xhigh")
+	dashboard:        bool,   // --dashboard: interactive TUI that launches JSON profiles in-process
+	profiles_dir:     string, // --profiles <dir> for the dashboard (default "profiles")
 }
 
-parse_args :: proc() -> CLI_Args {
-	a := CLI_Args {
+default_args :: proc() -> CLI_Args {
+	return CLI_Args {
 		max_tokens    = 64,
 		ctx_size      = 4096,
 		moe_cache_mib = 256,
@@ -73,9 +76,35 @@ parse_args :: proc() -> CLI_Args {
 		stats_interval   = -1,
 		reasoning_effort = "high",
 	}
+}
+
+parse_args :: proc() -> CLI_Args {
+	a := default_args()
 	args := os.args[1:]
+
+	// --profile <file.json> supplies the base config (and env); any other flag overrides it.
+	from_profile := false
+	for i := 0; i + 1 < len(args); i += 1 {
+		if args[i] != "--profile" do continue
+		p := profile_load(args[i + 1])
+		if p.err != "" {
+			fmt.eprintf("[ERROR] Profile %s: %s\n", args[i + 1], p.err)
+			os.exit(1)
+		}
+		profile_apply_env(&p)
+		a = p.args
+		from_profile = true
+		break
+	}
+
 	for i := 0; i < len(args); i += 1 {
 		switch args[i] {
+		case "--profile":
+			i += 1
+		case "--dashboard":
+			a.dashboard = true
+		case "--profiles":
+			if i + 1 < len(args) { i += 1; a.profiles_dir = args[i] }
 		case "--test-vk":
 			a.test_vk = true
 		case "--test-gguf":
@@ -151,12 +180,16 @@ parse_args :: proc() -> CLI_Args {
 			os.exit(1)
 		}
 	}
+	// A profile describes a server; it only runs as a one-shot CLI generation when given --prompt.
+	a.serve = from_profile && len(a.prompt) == 0 || a.serve
 	return a
 }
 
 print_usage :: proc() {
 	fmt.println("chud — Odin + Vulkan 1.3 (RDNA 1 Wave32) + Zen 3 AVX2 LLM Inference Engine")
 	fmt.println("Usage:")
+	fmt.println("  ./chud --dashboard [--profiles profiles]   # TUI: launch/stop JSON profiles, live stats")
+	fmt.println("  ./chud --profile profiles/<name>.json [any flag to override]")
 	fmt.println("  ./chud --test-vk [--vk-validation]")
 	fmt.println("  ./chud --test-quant")
 	fmt.println("  ./chud --test-exl3")
@@ -317,6 +350,11 @@ run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
 	m, m_ok := model.qwen35_load(ctx, &g, args.ctx_size, args.kv_f16)
 	if !m_ok do return false
 	defer model.qwen35_destroy(ctx, &m)
+	telemetry.set_loaded({
+		alias = args.alias if len(args.alias) > 0 else "qwen35-4b", arch = "qwen35",
+		kv = "F16" if args.kv_f16 else "Q4_0", host = args.host, port = args.port, ctx_max = int(m.max_ctx),
+		vram = {weights = u64(m.weight_pool.total_used), state = u64(m.state_pool.total_used)},
+	})
 
 	if args.serve {
 		alias := args.alias if len(args.alias) > 0 else "qwen35-4b"
@@ -527,6 +565,25 @@ run_model_qwen4 :: proc(
 	stats_s := args.stats_interval
 	if stats_s < 0 do stats_s = 3.0 if args.serve else 0.0
 	m.live.interval = time.Duration(stats_s * f64(time.Second))
+
+	telemetry.set_loaded({
+		alias     = args.alias if len(args.alias) > 0 else "qwen4-35b",
+		arch      = "qwen4exp (EXL3)" if sf != nil else "qwen4exp",
+		kv        = "F16" if args.kv_f16 else "Q4_0",
+		host      = args.host,
+		port      = args.port,
+		ctx_max   = int(m.max_ctx),
+		mtp_k     = mtp_k if m.mtp_enabled else 0,
+		moe_slots = m.moe_cache.num_slots,
+		mtp_slots = m.mtp_moe_cache.num_slots,
+		vram      = {
+			weights   = u64(m.weight_pool.total_used),
+			state     = u64(m.state_pool.total_used),
+			ckpt      = u64(m.ckpt_pool.total_used),
+			moe_cache = u64(m.moe_cache.slab_alloc.total_used),
+			mtp_cache = u64(m.mtp_moe_cache.slab_alloc.total_used),
+		},
+	})
 
 	if args.serve {
 		alias := args.alias if len(args.alias) > 0 else "qwen4-35b"
@@ -875,6 +932,10 @@ run_test_safetensors :: proc(dir_path: string) -> bool {
 
 main :: proc() {
 	args := parse_args()
+
+	if args.dashboard {
+		os.exit(0 if run_dashboard(args.profiles_dir if args.profiles_dir != "" else "profiles") else 1)
+	}
 
 	if !args.test_vk && !args.test_gguf && !args.test_safetensors && !args.test_quant && !args.test_exl3 && !args.test_moe && len(args.model_path) == 0 {
 		print_usage()

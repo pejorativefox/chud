@@ -1,0 +1,16 @@
+{
+  "name": "Qwen4 35B · IQ2_XS · 256k",
+  "notes": "Safe 256k preset: ~6.82 GiB VRAM + ~0.45 GiB scratch/MTP cache, ~0.9 GiB headroom, zero GTT spill. 2,751 MoE LRU slots; 3072 MiB at 256k spills ~10% to GTT.",
+  "model": "~/models/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+  "alias": "qwen4-35b",
+  "host": "192.168.31.73",
+  "port": 8095,
+  "ctx_size": 262144,
+  "moe_cache_mib": 2816,
+  "mtp": 3,
+  "threads": 8,
+  "temp": 1.0,
+  "top_p": 0.95,
+  "top_k": 20,
+  "stats_interval": 3
+}

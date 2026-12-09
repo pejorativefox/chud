@@ -81,7 +81,47 @@ Both scripts expose an OpenAI-compatible HTTP server on `http://127.0.0.1:8095` 
 PORT=8080 MODEL=/path/to/model.gguf ./run-qwen4-256k.sh --stats-interval 5
 ```
 
-### 2. HTTP Server Endpoints (`--serve`)
+### 2. Dashboard & JSON Profiles
+`profiles/*.json` describe launch configurations (the same presets as the scripts above). The dashboard lists them, loads the selected one **in-process** on an engine thread, serves the OpenAI-compatible API on the profile's `host:port`, and shows live stats read directly from the engine:
+
+```bash
+./chud --dashboard                    # profiles from ./profiles (run from the repo root: shaders load from shaders/spv)
+./chud --dashboard --profiles ~/my-profiles
+./chud --profile profiles/qwen4-iq3-256k.json             # headless: same as --serve with the profile's settings
+./chud --profile profiles/qwen4-iq3-256k.json --port 8080 # any flag overrides the profile
+```
+
+The dashboard shows prefill progress/ETA, decode tok/s (live trace), MTP acceptance, prefix-cache level (`live`/`prev`/`sys`/`cold`), context use, MoE hit/fetch/CPU-miss/promotion rates, the VRAM breakdown, process CPU/RSS, GPU/CPU sensors and per-request history. One model runs at a time: switching profiles stops the server, unloads the model and loads the next one; a stop requested during a request takes effect when it finishes. Before loading, the dashboard checks that the port is free, so it never loads a second model next to a server that already holds the port; such profiles show "Port … in use" and `x` can kill that process. Engine output goes to the log view (`L`) and `~/.local/state/chud/dashboard.log`.
+
+| Key | Action |
+| :--- | :--- |
+| `↑`/`↓`, `j`/`k` | Select a profile |
+| `Enter` | Launch it, or switch to it (confirm) |
+| `s` | Stop: finish the request in flight, then stop the server and unload the model (confirm) |
+| `x` | Kill: abort the request in flight now (prefill/decode) and unload (confirm). With no model loaded here, kills the process holding the selected profile's port (SIGTERM, SIGKILL after 10 s) |
+| `m` | Override MTP draft depth for the next launch (profile → 0 … 4) |
+| `p` / `h` / `l` | Profile details & equivalent command / request history / engine log |
+| `r` | Reload profiles from disk |
+| `q` | Quit (confirm when a model is loaded) |
+
+Profile keys (JSON5: comments and trailing commas are fine; unknown keys and wrong types are errors). Anything omitted keeps the CLI default; `model` is required. Paths may start with `~/` or be relative to the profile file:
+
+```json5
+{
+  "name": "Qwen4 35B · IQ3_XXS · 256k",   // shown in the dashboard (default: file name)
+  "notes": "free text",
+  "model": "~/models/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+  "ple_gguf": "",                          // EXL3 directories only
+  "host": "127.0.0.1", "port": 8095, "alias": "qwen4-35b",
+  "ctx_size": 262144, "moe_cache_mib": 2688, "mtp": 3, "threads": 8, "kv_f16": false,
+  "temp": 1.0, "top_p": 0.95, "top_k": 20, "greedy": false,
+  "presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1.0, "repeat_last_n": 256,
+  "reasoning_effort": "high", "stats_interval": 3,
+  "env": {"CHUD_MOE_ADMIT": "1"}           // runtime tuning variables, set while this profile runs
+}
+```
+
+### 3. HTTP Server Endpoints (`--serve`)
 - `GET /health` or `GET /v1/health` — liveness check
 - `GET /v1/models` — lists the loaded model alias
 - `POST /v1/chat/completions` — OpenAI-compatible chat completions with:
@@ -102,7 +142,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
   }'
 ```
 
-### 3. CLI Generation & Benchmarking
+### 4. CLI Generation & Benchmarking
 ```bash
 # Interactive chat template generation with MTP K=3
 ./chud \
@@ -148,6 +188,9 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--port <N>` | `8095` | HTTP bind port |
 | `--alias <name>` | basename | Model ID reported by `/v1/models` |
 | `--reasoning-effort <lvl>` | `high` | Default Qwen4 `--serve` effort when omitted (`off`, `low`, `high`, `xhigh`) |
+| `--dashboard` | `false` | Interactive TUI that launches `profiles/*.json` in-process (see Dashboard & JSON Profiles) |
+| `--profiles <dir>` | `profiles` | Profile directory for `--dashboard` |
+| `--profile <file.json>` | — | Load settings (and `env`) from a JSON profile; implies `--serve` unless `--prompt` is given; other flags override |
 | `--stats-interval <sec>` | `3` (`--serve`), `0` (CLI) | Periodic `[stats]` log interval (`0` disables) |
 | `--bench` | `false` | Suppress token output and print detailed prefill/decode `[prof]` stats |
 | `--parity-check` | `false` | Teacher-forced `B=1` vs `B=4` verify logit parity check |
@@ -265,6 +308,7 @@ chud/
 ├── build.sh                     # Shader + AVX2 C + Odin build script
 ├── run-qwen4-128k.sh            # Safe 128k context --serve launch script (3072 MiB cache)
 ├── run-qwen4-256k.sh            # Safe 256k context --serve launch script (2816 MiB cache)
+├── profiles/*.json              # Launch profiles for --dashboard / --profile
 ├── shaders/                     # GLSL 4.60 / Vulkan 1.3 Wave32 compute shaders
 │   ├── common.glsl, gemv_main.glsl
 │   ├── gemv_*.comp              # B=1, B=4 (gemv4), and BDA MoE (moe_gu/dn/gu1/dn1) kernels
@@ -275,6 +319,10 @@ chud/
 │   └── logits_{argmax,topk}.comp, moe_*.comp, mtp_eh_fuse.comp
 └── src/
     ├── main.odin                # CLI entry point, self-tests, parity check, benchmarks
+    ├── dashboard.odin           # --dashboard: TUI, engine thread, log capture
+    ├── profile.odin             # JSON profile loader/validator (--profile, --dashboard)
+    ├── dash/                    # Raw-mode terminal + cell canvas, host sensors (sysfs/RAPL)
+    ├── telemetry/               # Mutex-guarded live engine snapshot (published by model + server)
     ├── vk/                      # Vulkan 1.3 context, slab/ReBAR/staging memory, pipelines
     ├── gguf/                    # Zero-copy multi-shard GGUF mmap loader
     ├── tokenizer/               # Embedded GGUF BPE tokenizer

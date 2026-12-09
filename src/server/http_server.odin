@@ -4,11 +4,14 @@ import "core:fmt"
 import "core:net"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:sys/linux"
 import "core:time"
 
 import "../cpu"
 import "../model"
 import "../quant"
+import "../telemetry"
 import "../tokenizer"
 import cvk "../vk"
 
@@ -311,6 +314,9 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 		return
 	}
 
+	telemetry.request_begin(len(prompt_ids), effort, len(req.tools_raw_json), req.stream)
+	defer telemetry.request_abandon("killed" if model.abort_requested() else "error")
+
 	// 1. Prefill with 3-level Prefix Cache (L1 live -> L2 prev_prompt_snap -> L3 sys_snap -> Cold reset)
 	t_pre := time.now()
 	cached_prefix := 0
@@ -323,6 +329,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			// L1 hit: exact append-only continuation (0 ms restore)
 			cached_prefix = len(st.live_tokens)
 			cur_pos = cached_prefix
+			telemetry.request_cache("live", cached_prefix)
 		} else if st.prev_prompt_snap.valid && len(prompt_ids) > len(st.prev_prompt_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.prev_prompt_snap.tokens)], st.prev_prompt_snap.tokens[:]) {
 			// L2 hit: restore previous turn's pre-generation-prompt checkpoint (~4 ms)
 			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.prev_prompt_snap) {
@@ -333,6 +340,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			append(&st.live_tokens, ..st.prev_prompt_snap.tokens[:])
 			cached_prefix = len(st.live_tokens)
 			cur_pos = cached_prefix
+			telemetry.request_cache("prev", cached_prefix)
 		} else if st.sys_snap.valid && len(prompt_ids) > len(st.sys_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.sys_snap.tokens)], st.sys_snap.tokens[:]) {
 			// L3 hit: restore system+tools snapshot (~4 ms)
 			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.sys_snap) {
@@ -343,6 +351,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			append(&st.live_tokens, ..st.sys_snap.tokens[:])
 			cached_prefix = len(st.live_tokens)
 			cur_pos = cached_prefix
+			telemetry.request_cache("sys", cached_prefix)
 		} else {
 			// Cold reset
 			if !model.qwen4_reset_state(st.ctx, q4) {
@@ -350,6 +359,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 				return
 			}
 			clear(&st.live_tokens)
+			telemetry.request_cache("cold", 0)
 			if sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids) {
 				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[:sys_prefix_len], 0, compute_last_logits = false) {
 					send_error_json(sock, 500, "Internal Server Error", "System prefix prefill failed")
@@ -366,7 +376,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 		// so both post-abort user steering and assistant re-encoding drift hit L2 (~4 ms) instead of L3/cold!
 		if pre_gen_prefix_len > cur_pos && pre_gen_prefix_len < len(prompt_ids) {
 			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cur_pos:pre_gen_prefix_len], u32(cur_pos), compute_last_logits = false) {
-				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				send_prefill_error(sock)
 				return
 			}
 			append(&st.live_tokens, ..prompt_ids[cur_pos:pre_gen_prefix_len])
@@ -378,7 +388,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 
 		if cur_pos < len(prompt_ids) {
 			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cur_pos:], u32(cur_pos), compute_last_logits = true) {
-				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				send_prefill_error(sock)
 				return
 			}
 			append(&st.live_tokens, ..prompt_ids[cur_pos:])
@@ -392,8 +402,8 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 		new_prefill_toks = len(prompt_ids)
 		for i in 0 ..< len(prompt_ids) {
 			is_last := (i == len(prompt_ids) - 1)
-			if !model.qwen35_forward_token(st.ctx, st.qb, st.q35, prompt_ids[i], u32(i), is_last) {
-				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+			if model.abort_requested() || !model.qwen35_forward_token(st.ctx, st.qb, st.q35, prompt_ids[i], u32(i), is_last) {
+				send_prefill_error(sock)
 				return
 			}
 		}
@@ -448,14 +458,17 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	last_sse_send := t_dec
 	logits := st.q4.logits_host if st.cfg.is_qwen4 else st.q35.logits_host
 	pos := u32(len(prompt_ids))
-	if st.cfg.is_qwen4 {
-		model.live_stats_begin(st.q4, .Decode, req.max_tokens)
-	}
 	gen_count := 0
 	last_temp_free := 0
 	max_gen := min(req.max_tokens, max_ctx - int(pos))
+	if st.cfg.is_qwen4 {
+		model.live_stats_begin(st.q4, .Decode, max_gen)
+	} else {
+		telemetry.decode_begin(max_gen, {}, {})
+	}
 	finish_reason := "stop"
 	client_alive := true
+	killed := false // dashboard kill: abort mid-generation, send nothing more
 
 	events := make([dynamic]Stream_Event, 0, 8, context.temp_allocator)
 
@@ -469,6 +482,12 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 
 	next_id := model.sample_logits(&sampler, logits)
 	for gen_count < max_gen {
+		if model.abort_requested() {
+			killed = true
+			client_alive = false
+			finish_reason = "killed"
+			break
+		}
 		if next_id == st.tok.eos_id || (st.tok.has_im_tokens && next_id == st.tok.im_end_id) {
 			finish_reason = "stop"
 			break
@@ -628,6 +647,8 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 
 		if st.cfg.is_qwen4 {
 			model.live_stats_tick(st.q4, gen_count, int(pos))
+		} else {
+			telemetry.decode_tick(gen_count, int(pos), {}, {})
 		}
 
 		// Periodically reset temp allocator during long generations so memory stays flat.
@@ -685,6 +706,8 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			_ = send_sse_chunk(sock, cmpl_id, now_s, model_name, "{}", finish_reason, usage_json)
 			_ = send_str(sock, "data: [DONE]\n\n")
 		}
+	} else if killed {
+		send_error_json(sock, 503, "Service Unavailable", "The model was stopped before the request finished")
 	} else {
 		rb := strings.builder_make(context.temp_allocator)
 		strings.write_string(&rb, `{"id":`)
@@ -725,12 +748,54 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 		send_json_response(sock, 200, "OK", strings.to_string(rb))
 	}
 
+	telemetry.request_end(finish_reason, !client_alive, gen_count, pre_ms, dec_ms)
+
 	pre_tps := f64(new_prefill_toks) / max(pre_ms / 1000.0, 1e-6)
 	dec_tps := f64(max(gen_count - 1, 1)) / max(dec_ms / 1000.0, 1e-6)
 	fmt.printf("[server] POST /v1/chat/completions | prompt=%d (cached=%d, new=%d in %.0fms, %.1f tok/s) | gen=%d/%d in %.0fms (%.1f tok/s) | effort=%s tools=%d finish=%s%s\n",
 		len(prompt_ids), cached_prefix, new_prefill_toks, pre_ms, pre_tps,
 		gen_count, max_gen, dec_ms, dec_tps, effort, parser.tool_count, finish_reason,
-		"" if client_alive else " [ABORTED]")
+		" [KILLED]" if killed else ("" if client_alive else " [ABORTED]"))
+}
+
+@(private)
+send_prefill_error :: proc(sock: net.TCP_Socket) {
+	if model.abort_requested() {
+		send_error_json(sock, 503, "Service Unavailable", "The model was stopped before the request finished")
+	} else {
+		send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+	}
+}
+
+// Stop control for the in-process dashboard. `request_stop` may be called from any thread: the
+// serve loop finishes the request in flight (if any), closes the listener and returns true so the
+// caller unloads the model. A stop requested during model load takes effect as soon as it binds.
+@(private) g_listen_fd: linux.Fd
+@(private) g_listening: bool
+@(private) g_stop: bool
+
+request_stop :: proc() {
+	sync.atomic_store(&g_stop, true)
+	if sync.atomic_load(&g_listening) {
+		// Wakes the blocked accept() with EINVAL on Linux.
+		_ = linux.shutdown(sync.atomic_load(&g_listen_fd), .RDWR)
+	}
+}
+
+stop_requested :: proc() -> bool {
+	return sync.atomic_load(&g_stop)
+}
+
+reset_stop :: proc() {
+	sync.atomic_store(&g_stop, false)
+	model.clear_abort()
+}
+
+// Like request_stop, but also aborts the request in flight (prefill between chunks, decode between
+// steps). Its client gets a closed stream (or a 503 when not streaming).
+request_kill :: proc() {
+	model.request_abort()
+	request_stop()
 }
 
 run_http_server :: proc(st: ^Server_State) -> bool {
@@ -744,9 +809,16 @@ run_http_server :: proc(st: ^Server_State) -> bool {
 	listen_sock, lerr := net.listen_tcp(ep)
 	if lerr != nil {
 		fmt.eprintf("[server ERROR] Failed to listen on %s:%d: %v\n", st.cfg.host, st.cfg.port, lerr)
+		telemetry.set_failed(fmt.tprintf("Failed to listen on %s:%d", st.cfg.host, st.cfg.port))
 		return false
 	}
-	defer net.close(listen_sock)
+	sync.atomic_store(&g_listen_fd, linux.Fd(listen_sock))
+	sync.atomic_store(&g_listening, true)
+	defer {
+		sync.atomic_store(&g_listening, false)
+		net.close(listen_sock)
+	}
+	telemetry.set_serving()
 
 	fmt.printf("[server] Listening on http://%s:%d/v1 (model=%s, arch=%s, ctx=%d, mtp=%d)\n",
 		st.cfg.host, st.cfg.port, st.cfg.model_alias,
@@ -754,9 +826,10 @@ run_http_server :: proc(st: ^Server_State) -> bool {
 		st.q4.max_ctx if st.cfg.is_qwen4 else st.q35.max_ctx,
 		st.cfg.mtp_draft)
 
-	for {
+	for !stop_requested() {
 		client, _, aerr := net.accept_tcp(listen_sock)
 		if aerr != nil {
+			if stop_requested() do break
 			continue
 		}
 
@@ -785,4 +858,6 @@ run_http_server :: proc(st: ^Server_State) -> bool {
 		net.close(client)
 		free_all(context.temp_allocator)
 	}
+	fmt.printf("[server] Stopped listening on %s:%d\n", st.cfg.host, st.cfg.port)
+	return true
 }

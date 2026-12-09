@@ -1,10 +1,10 @@
 package chud_model
 
 import "core:fmt"
-import "core:os"
-import "core:strconv"
 import "core:strings"
 import "core:time"
+
+import "../telemetry"
 
 // Periodic llama.cpp-style progress log while a turn runs (prefill chunks / decode steps).
 // Every `interval` it prints one line to stderr with interval + average throughput, MTP acceptance,
@@ -19,6 +19,7 @@ Live_Phase :: enum {
 Live_Stats :: struct {
 	interval:   time.Duration, // 0 = disabled
 	phase:      Live_Phase,
+	phase_tel:  Live_Phase,    // current phase for telemetry (set even when the [stats] log is off)
 	total:      int,           // prefill: tokens in this prefill call; decode: max tokens (0 = unknown)
 	t_phase:    time.Time,
 	t_last:     time.Time,
@@ -32,8 +33,27 @@ live_stats_enabled :: #force_inline proc(m: ^Qwen4_Model) -> bool {
 	return m.live.interval > 0
 }
 
-// Start a phase. Cheap; safe to call when disabled.
+@(private)
+tel_moe :: proc(m: ^Qwen4_Model) -> telemetry.Moe_Counters {
+	st := m.moe_cache.stats
+	return {
+		routed = st.total_routed, gpu_hits = st.gpu_hits, fetch_hits = st.fetch_hits, cpu_misses = st.cpu_misses,
+		promotions = st.promotions, evictions = st.evictions, admit_rejects = st.admit_rejects,
+	}
+}
+
+@(private)
+tel_mtp :: proc(m: ^Qwen4_Model) -> telemetry.Mtp_Counters {
+	return {steps = m.mtp_stats.steps, drafted = m.mtp_stats.total_drafted, accepted = m.mtp_stats.total_accepted}
+}
+
+// Start a phase. Cheap; safe to call when disabled. Always publishes to telemetry (dashboard).
 live_stats_begin :: proc(m: ^Qwen4_Model, phase: Live_Phase, total: int) {
+	m.live.phase_tel = phase
+	switch phase {
+	case .Prefill: telemetry.prefill_begin()
+	case .Decode:  telemetry.decode_begin(total, tel_moe(m), tel_mtp(m))
+	}
 	if !live_stats_enabled(m) do return
 	ls := &m.live
 	now := time.now()
@@ -44,12 +64,16 @@ live_stats_begin :: proc(m: ^Qwen4_Model, phase: Live_Phase, total: int) {
 	ls.last_done = 0
 	ls.moe_last = m.moe_cache.stats
 	ls.mtp_last = m.mtp_stats
-	ls.cpu_last = proc_cpu_seconds()
+	ls.cpu_last = telemetry.proc_cpu_seconds()
 }
 
 // Report progress: `done` = tokens processed (prefill) / generated (decode) in this phase,
 // `ctx_pos` = current context position. Prints at most once per interval.
 live_stats_tick :: proc(m: ^Qwen4_Model, done: int, ctx_pos: int) {
+	switch m.live.phase_tel {
+	case .Prefill: telemetry.prefill_tick(done, ctx_pos, tel_moe(m))
+	case .Decode:  telemetry.decode_tick(done, ctx_pos, tel_moe(m), tel_mtp(m))
+	}
 	if !live_stats_enabled(m) do return
 	ls := &m.live
 	now := time.now()
@@ -91,11 +115,11 @@ live_stats_tick :: proc(m: ^Qwen4_Model, done: int, ctx_pos: int) {
 			st.admit_rejects - ls.moe_last.admit_rejects)
 	}
 
-	cpu_now := proc_cpu_seconds()
+	cpu_now := telemetry.proc_cpu_seconds()
 	if cpu_now > 0 && ls.cpu_last > 0 {
 		fmt.sbprintf(&b, " | cpu %.0f%%", 100.0 * (cpu_now - ls.cpu_last) / max(dt, 1e-6))
 	}
-	anon_kib, file_kib := proc_rss_kib()
+	anon_kib, file_kib := telemetry.proc_rss_kib()
 	if anon_kib > 0 || file_kib > 0 {
 		fmt.sbprintf(&b, " | ram %d MiB + %.1f GiB mmap", anon_kib / 1024, f64(file_kib) / (1024.0 * 1024.0))
 	}
@@ -107,44 +131,4 @@ live_stats_tick :: proc(m: ^Qwen4_Model, done: int, ctx_pos: int) {
 	ls.moe_last = st
 	ls.mtp_last = m.mtp_stats
 	ls.cpu_last = cpu_now
-}
-
-// utime + stime of this process in seconds (from /proc/self/stat), 0 on failure.
-@(private)
-proc_cpu_seconds :: proc() -> f64 {
-	data, err := os.read_entire_file("/proc/self/stat", context.temp_allocator)
-	if err != nil do return 0
-	s := string(data)
-	rp := strings.last_index_byte(s, ')')
-	if rp < 0 do return 0
-	// Fields after ")": state(3) ppid(4) ... utime(14) stime(15) -> indices 11, 12
-	fields := strings.fields(s[rp + 1:], context.temp_allocator)
-	if len(fields) < 13 do return 0
-	ut, ok1 := strconv.parse_u64(fields[11])
-	stt, ok2 := strconv.parse_u64(fields[12])
-	if !ok1 || !ok2 do return 0
-	CLK_TCK :: 100.0 // USER_HZ on Linux
-	return f64(ut + stt) / CLK_TCK
-}
-
-// RssAnon / RssFile of this process in KiB (from /proc/self/status).
-@(private)
-proc_rss_kib :: proc() -> (anon, file: int) {
-	data, err := os.read_entire_file("/proc/self/status", context.temp_allocator)
-	if err != nil do return
-	it := string(data)
-	for line in strings.split_lines_iterator(&it) {
-		is_anon := strings.has_prefix(line, "RssAnon:")
-		is_file := strings.has_prefix(line, "RssFile:")
-		if !is_anon && !is_file do continue
-		f := strings.fields(line, context.temp_allocator)
-		if len(f) < 2 do continue
-		v, _ := strconv.parse_int(f[1])
-		if is_anon {
-			anon = v
-		} else {
-			file = v
-		}
-	}
-	return
 }

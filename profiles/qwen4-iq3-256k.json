@@ -1,0 +1,16 @@
+{
+  "name": "Qwen4 35B · IQ3_XXS · 256k",
+  "notes": "Higher-precision 3-bit MoE experts for long-context coding and tool calling. 2688 MiB cache at 256k keeps ~0.95 GiB headroom (~2,051 tiered slots, zero GTT spill).",
+  "model": "~/models/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+  "alias": "qwen4-35b",
+  "host": "192.168.31.73",
+  "port": 8095,
+  "ctx_size": 262144,
+  "moe_cache_mib": 2688,
+  "mtp": 3,
+  "threads": 8,
+  "temp": 1.0,
+  "top_p": 0.95,
+  "top_k": 20,
+  "stats_interval": 3
+}
