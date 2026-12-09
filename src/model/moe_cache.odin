@@ -197,8 +197,14 @@ MoE_Prefill_Prof :: struct {
 }
 
 MAX_BATCH_EXPS :: 16
-MAX_PREFILL_TOKENS :: 256
-MAX_PREFILL_ASSIGNS :: MAX_PREFILL_TOKENS * 8 // 2048
+// Prefill microbatch ("chunk") size. Activation and MoE scratch buffers are sized for it at load, so it is
+// read once per load: set `prefill_chunk` (--prefill-chunk / profile "prefill_chunk") before loading.
+// Larger chunks give each missed expert more tokens per trellis/quant decode on the CPU and halve per-chunk
+// overheads, at ~0.6 MiB of VRAM per extra token (qwen4exp: ~442 KiB activations + 176 KiB MoE scratch).
+DEFAULT_PREFILL_CHUNK :: 256
+MIN_PREFILL_CHUNK     :: 64
+MAX_PREFILL_TOKENS    :: 1024 // upper bound for prefill_chunk
+prefill_chunk: int = DEFAULT_PREFILL_CHUNK
 
 MoE_Cache :: struct {
 	d_model:           u32,
@@ -239,21 +245,21 @@ MoE_Cache :: struct {
 	layer_cached:      [64]int,
 
 	// Batched scratch buffers for decode & prefill GPU expert execution
-	tmp_gate:          cvk.Buffer, // [MAX_PREFILL_ASSIGNS * d_ff]
-	tmp_up:            cvk.Buffer, // [MAX_PREFILL_ASSIGNS * d_ff]
-	tmp_act:           cvk.Buffer, // [MAX_PREFILL_ASSIGNS * d_ff]
-	hit_x_buf:         cvk.Buffer, // [MAX_PREFILL_ASSIGNS * d_model]
-	hit_y_buf:         cvk.Buffer, // [MAX_PREFILL_ASSIGNS * d_model]
+	tmp_gate:          cvk.Buffer, // [max_prefill_tokens * 8 * d_ff]
+	tmp_up:            cvk.Buffer, // [max_prefill_tokens * 8 * d_ff]
+	tmp_act:           cvk.Buffer, // [max_prefill_tokens * 8 * d_ff]
+	hit_x_buf:         cvk.Buffer, // [max_prefill_tokens * 8 * d_model]
+	hit_y_buf:         cvk.Buffer, // [max_prefill_tokens * 8 * d_model]
 
 	// Batched scratch buffers for CPU miss execution (decode + grouped prefill)
 	cpu_gate:          []f32, // [MAX_BATCH_EXPS * d_ff]
 	cpu_up:            []f32, // [MAX_BATCH_EXPS * d_ff]
 	cpu_act:           []f32, // [MAX_BATCH_EXPS * d_ff]
-	cpu_partial:       []f32, // [MAX_PREFILL_TOKENS * d_model]
-	miss_x_host:       []f32, // [MAX_PREFILL_ASSIGNS * d_model]
-	miss_g_host:       []f32, // [MAX_PREFILL_ASSIGNS * d_ff]
-	miss_u_host:       []f32, // [MAX_PREFILL_ASSIGNS * d_ff]
-	miss_y_host:       []f32, // [MAX_PREFILL_ASSIGNS * d_model]
+	cpu_partial:       []f32, // [max_prefill_tokens * d_model]
+	miss_x_host:       []f32, // [max_prefill_tokens * 8 * d_model]
+	miss_g_host:       []f32, // [max_prefill_tokens * 8 * d_ff]
+	miss_u_host:       []f32, // [max_prefill_tokens * 8 * d_ff]
+	miss_y_host:       []f32, // [max_prefill_tokens * 8 * d_model]
 	cpu_x_q8:          []u8,  // [max_prefill_tokens * (d_model/256) * Q8_K_BLOCK_BYTES]
 	cpu_act_q8:        []u8,  // [max_assigns * (d_ff/256) * Q8_K_BLOCK_BYTES]
 	promo_buf:         []u8,
@@ -287,7 +293,7 @@ moe_cache_init :: proc(
 	d_model, d_ff: u32,
 	max_gate_bytes, max_up_bytes, max_down_bytes: u64,
 	promote_threshold: u8 = 2,
-	max_prefill_tokens: int = MAX_PREFILL_TOKENS,
+	max_prefill_tokens: int = DEFAULT_PREFILL_CHUNK,
 	layer_specs: []Layer_Expert_Bytes = nil,
 ) -> (mc: MoE_Cache, ok: bool) {
 	mc.d_model = d_model
@@ -1749,7 +1755,7 @@ moe_record_hit_groups :: proc(
 	return true
 }
 
-// Expert-grouped batched Hybrid MoE prefill for B tokens (1 <= B <= MAX_PREFILL_TOKENS).
+// Expert-grouped batched Hybrid MoE prefill for B tokens (1 <= B <= the max_prefill_tokens given to moe_cache_init).
 // Pre-promotes hottest uncached experts in ONE batched async Transfer Queue DMA copy so they execute
 // as GPU hits, overlapping DMA + GPU compute with 8-thread AVX2 CPU cold misses!
 moe_forward_prefill :: proc(

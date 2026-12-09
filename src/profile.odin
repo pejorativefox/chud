@@ -37,7 +37,7 @@ Profile_Env :: struct {
 }
 
 PROFILE_KEYS :: []string {
-	"name", "notes", "model", "ple_gguf", "ctx_size", "moe_cache_mib", "mtp", "threads", "kv_f16",
+	"name", "notes", "model", "ple_gguf", "ctx_size", "moe_cache_mib", "prefill_chunk", "mtp", "threads", "kv_f16",
 	"greedy", "temp", "top_p", "top_k", "presence_penalty", "frequency_penalty", "repeat_penalty",
 	"repeat_last_n", "host", "port", "alias", "reasoning_effort", "stats_interval", "env",
 }
@@ -87,6 +87,7 @@ profile_load :: proc(path: string, allocator := context.allocator) -> (p: Profil
 		case "ple_gguf":          a.ple_gguf = profile_path(&p, k, v, base_dir)
 		case "ctx_size":          a.ctx_size = profile_int(&p, k, v)
 		case "moe_cache_mib":     a.moe_cache_mib = profile_int(&p, k, v); a.moe_cache_mib_set = true
+		case "prefill_chunk":     a.prefill_chunk = profile_int(&p, k, v)
 		case "mtp":               a.mtp_draft = profile_int(&p, k, v)
 		case "threads":           a.threads = profile_int(&p, k, v)
 		case "kv_f16":            a.kv_f16 = profile_bool(&p, k, v)
@@ -114,6 +115,8 @@ profile_load :: proc(path: string, allocator := context.allocator) -> (p: Profil
 		p.err = strings.clone(`"model" is required`)
 	case a.ctx_size <= 0:
 		p.err = strings.clone(`"ctx_size" must be positive`)
+	case a.prefill_chunk < model.MIN_PREFILL_CHUNK || a.prefill_chunk > model.MAX_PREFILL_TOKENS:
+		p.err = fmt.aprintf(`"prefill_chunk" must be %d..%d`, model.MIN_PREFILL_CHUNK, model.MAX_PREFILL_TOKENS)
 	case a.mtp_draft < 0 || a.mtp_draft > model.MTP_MAX_DRAFT:
 		p.err = fmt.aprintf(`"mtp" must be 0..%d`, model.MTP_MAX_DRAFT)
 	case a.port <= 0 || a.port > 65535:
@@ -192,6 +195,7 @@ profile_command :: proc(p: ^Profile, allocator := context.allocator) -> string {
 	fmt.sbprintf(&b, " --host %s --port %d", a.host, a.port)
 	if a.alias != "" do fmt.sbprintf(&b, " --alias %s", a.alias)
 	fmt.sbprintf(&b, " --ctx-size %d --moe-cache-mib %d --mtp %d --threads %d", a.ctx_size, a.moe_cache_mib, a.mtp_draft, a.threads)
+	if a.prefill_chunk != model.DEFAULT_PREFILL_CHUNK do fmt.sbprintf(&b, " --prefill-chunk %d", a.prefill_chunk)
 	if a.kv_f16 do strings.write_string(&b, " --kv-f16")
 	if a.greedy do strings.write_string(&b, " --greedy")
 	fmt.sbprintf(&b, " --temp %g --top-p %g --top-k %d", a.temp, a.top_p, a.top_k)

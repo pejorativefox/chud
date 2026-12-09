@@ -33,6 +33,7 @@ CLI_Args :: struct {
 	ctx_size:      int,
 	moe_cache_mib:     int,
 	moe_cache_mib_set: bool,
+	prefill_chunk:     int, // tokens per prefill microbatch (model.DEFAULT_PREFILL_CHUNK); sizes VRAM scratch at load
 	threads:       int,
 	greedy:        bool,
 	kv_f16:        bool,
@@ -62,6 +63,7 @@ default_args :: proc() -> CLI_Args {
 		max_tokens    = 64,
 		ctx_size      = 4096,
 		moe_cache_mib = 256,
+		prefill_chunk = model.DEFAULT_PREFILL_CHUNK,
 		threads       = 8,
 		temp              = 0.7,
 		top_p             = 0.95,
@@ -154,6 +156,8 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.max_tokens, _ = strconv.parse_int(args[i]) }
 		case "--ctx-size":
 			if i + 1 < len(args) { i += 1; a.ctx_size, _ = strconv.parse_int(args[i]) }
+		case "--prefill-chunk":
+			if i + 1 < len(args) { i += 1; a.prefill_chunk, _ = strconv.parse_int(args[i]) }
 		case "--moe-cache-mib":
 			if i + 1 < len(args) { i += 1; a.moe_cache_mib, _ = strconv.parse_int(args[i]); a.moe_cache_mib_set = true }
 		case "--threads":
@@ -197,7 +201,7 @@ print_usage :: proc() {
 	fmt.println("  ./chud --test-safetensors --model <exl3_dir>")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
 	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--temp 0.7] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench] [--stats-interval 3]")
-	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8] [--temp 1.0] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--reasoning-effort high] [--stats-interval 3]")
+	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--prefill-chunk 256] [--mtp 3] [--threads 8] [--temp 1.0] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--reasoning-effort high] [--stats-interval 3]")
 }
 
 run_test_vk :: proc(ctx: ^cvk.Context) -> bool {
@@ -553,6 +557,10 @@ run_model_qwen4 :: proc(
 
 	cache_mib := args.moe_cache_mib if args.moe_cache_mib_set else 3072
 	mtp_k := clamp(args.mtp_draft, 0, model.MTP_MAX_DRAFT)
+	model.prefill_chunk = clamp(args.prefill_chunk, model.MIN_PREFILL_CHUNK, model.MAX_PREFILL_TOKENS)
+	if model.prefill_chunk != model.DEFAULT_PREFILL_CHUNK {
+		fmt.printf("[qwen4] prefill chunk = %d tokens\n", model.prefill_chunk)
+	}
 	m: model.Qwen4_Model
 	m_ok: bool
 	if sf != nil {

@@ -82,6 +82,7 @@ Qwen4_Model :: struct {
 	n_layers:          int, // 40 (skips blk.40 MTP in v1)
 	vocab_size:        u32,
 	max_ctx:           u32,
+	prefill_chunk:     int, // max tokens per forward batch; scratch buffers are sized for it at load
 	kv_use_f16:        bool,
 	hc_count:          u32,
 	hc_low_rank:       u32,
@@ -269,6 +270,7 @@ qwen4_load :: proc(
 	nextn := gguf.get_int(g, "qwen4exp.nextn_predict_layers", 0)
 	m.n_layers = m.hp.block_count - nextn
 	m.max_ctx = u32(max_ctx)
+	m.prefill_chunk = clamp(prefill_chunk, MIN_PREFILL_CHUNK, MAX_PREFILL_TOKENS)
 	m.kv_use_f16 = kv_use_f16
 	m.hc_count = u32(max(m.hp.hc_count, 4))
 	m.hc_low_rank = u32(max(m.hp.hc_low_rank, 256))
@@ -483,6 +485,7 @@ qwen4_load :: proc(
 		u32(m.hp.embedding_length), u32(m.hp.expert_ff_length),
 		max_exp_gate, max_exp_up, max_exp_down,
 		promote_threshold = 2,
+		max_prefill_tokens = m.prefill_chunk,
 		layer_specs = layer_specs,
 	)
 	if !mc_ok do return m, false
@@ -495,8 +498,8 @@ qwen4_load :: proc(
 		}
 	}
 
-	// Allocate VRAM activation scratch buffers (sized for MAX_PREFILL_TOKENS = 64!)
-	BMAX :: u64(MAX_PREFILL_TOKENS)
+	// Allocate VRAM activation scratch buffers (sized for m.prefill_chunk tokens)
+	BMAX := u64(m.prefill_chunk)
 	d_model := u64(m.hp.embedding_length)
 	q_dim := u64(m.hp.head_count * m.hp.key_length)
 	kv_dim := u64(m.hp.head_count_kv * m.hp.key_length)
@@ -1021,7 +1024,7 @@ qwen4_forward_batch_ext :: proc(
 	topk_sampler: ^Sampler = nil,
 ) -> bool {
 	batch_b := len(tokens)
-	assert(batch_b >= 1 && batch_b <= MAX_PREFILL_TOKENS)
+	assert(batch_b >= 1 && batch_b <= m.prefill_chunk)
 	if start_pos + u32(batch_b) > m.max_ctx {
 		fmt.eprintf("[qwen4 ERROR] Position %d exceeds max_ctx %d\n", start_pos + u32(batch_b), m.max_ctx)
 		return false
@@ -1604,10 +1607,10 @@ qwen4_prefill :: proc(
 		chunk: int
 		if pos < sparse_start {
 			max_dense := int(sparse_start - pos)
-			chunk = min(rem, min(MAX_PREFILL_TOKENS, max_dense))
+			chunk = min(rem, min(m.prefill_chunk, max_dense))
 		} else {
-			// GPU qsa_index + qsa_topk sub-batches internally, so full B=256 works even at 256k+ ctx!
-			chunk = min(rem, MAX_PREFILL_TOKENS)
+			// GPU qsa_index + qsa_topk sub-batches internally, so a full chunk works even at 256k+ ctx!
+			chunk = min(rem, m.prefill_chunk)
 		}
 		is_last := (i + chunk == n) && compute_last_logits
 		if !qwen4_forward_batch(ctx, qb, pool, m, prompt_ids[i : i + chunk], pos, is_last) {

@@ -374,6 +374,7 @@ qwen4_load_exl3 :: proc(
 	m.hp = gguf.read_hparams(ple_g)
 	m.n_layers = 40
 	m.max_ctx = u32(max_ctx)
+	m.prefill_chunk = clamp(prefill_chunk, MIN_PREFILL_CHUNK, MAX_PREFILL_TOKENS)
 	m.kv_use_f16 = kv_use_f16
 	m.hc_count = u32(max(m.hp.hc_count, 4))
 	m.hc_low_rank = u32(max(m.hp.hc_low_rank, 256))
@@ -566,6 +567,7 @@ qwen4_load_exl3 :: proc(
 		d_model_u, d_ff_u,
 		max_exp_gate, max_exp_up, max_exp_down,
 		promote_threshold = 2,
+		max_prefill_tokens = m.prefill_chunk,
 		layer_specs = layer_specs,
 	)
 	if !mc_ok do return m, false
@@ -640,7 +642,7 @@ qwen4_load_exl3 :: proc(
 	}
 
 	// Allocate shared activation scratch buffers (identical to qwen4_load)
-	BMAX :: u64(MAX_PREFILL_TOKENS)
+	BMAX := u64(m.prefill_chunk)
 	d_model := u64(m.hp.embedding_length)
 	q_dim := u64(m.hp.head_count * m.hp.key_length)
 	kv_dim := u64(m.hp.head_count_kv * m.hp.key_length)

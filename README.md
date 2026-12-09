@@ -114,6 +114,7 @@ Profile keys (JSON5: comments and trailing commas are fine; unknown keys and wro
   "ple_gguf": "",                          // EXL3 directories only
   "host": "127.0.0.1", "port": 8095, "alias": "qwen4-35b",
   "ctx_size": 262144, "moe_cache_mib": 2688, "mtp": 3, "threads": 8, "kv_f16": false,
+  "prefill_chunk": 256,                    // tokens per prefill microbatch (64..1024; ~0.6 MiB VRAM per token above 256)
   "temp": 1.0, "top_p": 0.95, "top_k": 20, "greedy": false,
   "presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1.0, "repeat_last_n": 256,
   "reasoning_effort": "high", "stats_interval": 3,
@@ -172,6 +173,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--max-tokens <N>` | `64` | Maximum tokens to generate |
 | `--ctx-size <N>` | `4096` | Context window length (e.g. `131072` or `262144`) |
 | `--moe-cache-mib <MiB>` | `256` | Trunk VRAM MoE LRU cache budget (`3072` @ 128k, `2816` @ 256k) |
+| `--prefill-chunk <N>` | `256` | Tokens per prefill microbatch (`64`-`1024`). Larger chunks give each CPU-missed expert more tokens per decode; costs ~0.6 MiB VRAM per token above 256 |
 | `--mtp <K>` | `3` | Multi-Token Prediction draft depth (`0` disables speculation, max `4`) |
 | `--threads <N>` | `8` | Worker threads for AVX2 CPU MoE misses and PLE gathers |
 | `--greedy` | `false` | Greedy argmax decoding |
