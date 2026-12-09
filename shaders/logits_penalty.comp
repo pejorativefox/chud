@@ -1,0 +1,32 @@
+#version 460
+
+// Sparse in-place repetition / frequency / presence penalty shader over logits[batch_b, vocab_size].
+// Only touches the unique (batch_idx * vocab_size + token_id) entries present in the penalty window,
+// so latency is < 5 us with zero full-vocab scan and zero overhead when penalties are disabled.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer LogitsBuf { float d[]; } LOGITS;
+layout(set = 0, binding = 1) readonly buffer PenBuf { uvec2 e[]; } PEN;
+
+layout(push_constant) uniform LogitsPenaltyPush {
+    uint  n_entries;
+    float repeat_penalty;
+    float freq_penalty;
+    float pres_penalty;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_entries) return;
+
+    uvec2 entry = PEN.e[i];
+    uint  idx   = entry.x;
+    float cnt   = float(entry.y);
+    float v     = LOGITS.d[idx];
+
+    if (pc.repeat_penalty != 1.0) {
+        v = (v <= 0.0) ? (v * pc.repeat_penalty) : (v / pc.repeat_penalty);
+    }
+    v -= cnt * pc.freq_penalty + pc.pres_penalty;
+    LOGITS.d[idx] = v;
+}

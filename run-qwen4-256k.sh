@@ -22,7 +22,7 @@ exec "$ROOT/chud" \
     --moe-cache-mib 2816 \
     --mtp 3 \
     --threads 8 \
-    --temp 0.7 \
+    --temp 1.0 \
     --top-p 0.95 \
     --top-k 20 \
     --stats-interval 3 \

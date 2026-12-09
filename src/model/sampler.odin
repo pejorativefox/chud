@@ -3,21 +3,184 @@ package chud_model
 import "core:math"
 import "core:slice"
 
-Sampler :: struct {
-	rng_state: u64,
-	temp:      f32,
-	top_p:     f32,
-	top_k:     int,
-	greedy:    bool,
+SAMPLER_MAX_PENALTY_TOKENS :: 4096
+
+Logits_Penalty_Entry :: struct {
+	flat_idx: u32,
+	count:    u32,
 }
 
-sampler_init :: proc(greedy: bool, temp: f32 = 0.7, top_p: f32 = 0.95, top_k: int = 20, seed: u64 = 0x123456789ABCDEF) -> Sampler {
+Sampler :: struct {
+	rng_state:         u64,
+	temp:              f32,
+	top_p:             f32,
+	top_k:             int,
+	greedy:            bool,
+	presence_penalty:  f32,
+	frequency_penalty: f32,
+	repeat_penalty:    f32,
+	repeat_last_n:     int,
+	recent_tokens:     [dynamic]u32,
+}
+
+sampler_init :: proc(
+	greedy: bool,
+	temp: f32 = 0.7,
+	top_p: f32 = 0.95,
+	top_k: int = 20,
+	seed: u64 = 0x123456789ABCDEF,
+	presence_penalty: f32 = 0.0,
+	frequency_penalty: f32 = 0.0,
+	repeat_penalty: f32 = 1.0,
+	repeat_last_n: int = 256,
+) -> Sampler {
+	rp := repeat_penalty if repeat_penalty > 0.0 else 1.0
 	return Sampler {
-		rng_state = seed,
-		temp      = temp,
-		top_p     = top_p,
-		top_k     = top_k,
-		greedy    = greedy,
+		rng_state         = seed,
+		temp              = temp,
+		top_p             = top_p,
+		top_k             = top_k,
+		greedy            = greedy,
+		presence_penalty  = presence_penalty,
+		frequency_penalty = frequency_penalty,
+		repeat_penalty    = rp,
+		repeat_last_n     = repeat_last_n,
+	}
+}
+
+sampler_destroy :: proc(s: ^Sampler) {
+	delete(s.recent_tokens)
+}
+
+sampler_has_penalties :: proc(s: ^Sampler) -> bool {
+	if s == nil || s.repeat_last_n == 0 do return false
+	return s.presence_penalty != 0.0 || s.frequency_penalty != 0.0 || s.repeat_penalty != 1.0
+}
+
+@(private)
+sampler_effective_window :: proc(s: ^Sampler) -> int {
+	if s.repeat_last_n < 0 {
+		return SAMPLER_MAX_PENALTY_TOKENS
+	}
+	return min(s.repeat_last_n, SAMPLER_MAX_PENALTY_TOKENS)
+}
+
+sampler_seed_tokens :: proc(s: ^Sampler, tokens: []u32) {
+	if !sampler_has_penalties(s) do return
+	clear(&s.recent_tokens)
+	win := sampler_effective_window(s)
+	if win <= 0 || len(tokens) == 0 do return
+	start := max(0, len(tokens) - win)
+	append(&s.recent_tokens, ..tokens[start:])
+}
+
+sampler_accept_token :: proc(s: ^Sampler, tok: u32) {
+	if !sampler_has_penalties(s) do return
+	win := sampler_effective_window(s)
+	if win <= 0 do return
+	append(&s.recent_tokens, tok)
+	if len(s.recent_tokens) > win * 2 {
+		keep_start := len(s.recent_tokens) - win
+		copy(s.recent_tokens[:win], s.recent_tokens[keep_start:])
+		resize(&s.recent_tokens, win)
+	}
+}
+
+@(private)
+append_window_penalty_entries :: proc(
+	s: ^Sampler,
+	vocab_size: u32,
+	batch_idx: u32,
+	extra_toks: []u32,
+	counts: ^map[u32]u32,
+	out: ^[dynamic]Logits_Penalty_Entry,
+) {
+	win := sampler_effective_window(s)
+	if win <= 0 do return
+	clear(counts)
+
+	// Walk backwards through extra_toks then recent_tokens up to `win` tokens
+	rem := win
+	for i := len(extra_toks) - 1; i >= 0 && rem > 0; i -= 1 {
+		tk := extra_toks[i]
+		if tk < vocab_size {
+			counts[tk] = counts[tk] + 1
+		}
+		rem -= 1
+	}
+	for i := len(s.recent_tokens) - 1; i >= 0 && rem > 0; i -= 1 {
+		tk := s.recent_tokens[i]
+		if tk < vocab_size {
+			counts[tk] = counts[tk] + 1
+		}
+		rem -= 1
+	}
+
+	base := batch_idx * vocab_size
+	for tk, cnt in counts^ {
+		append(out, Logits_Penalty_Entry{flat_idx = base + tk, count = cnt})
+	}
+}
+
+// Build sparse deduplicated GPU penalty entries for either:
+//   - is_verify_batch == false (B==1): row 0 uses recent_tokens + extra_toks
+//   - is_verify_batch == true  (B==len(extra_toks)): row b uses recent_tokens + extra_toks[:b+1]
+sampler_build_penalty_entries :: proc(
+	s: ^Sampler,
+	vocab_size: u32,
+	batch_b: int,
+	extra_toks: []u32 = nil,
+	is_verify_batch := false,
+	allocator := context.temp_allocator,
+) -> []Logits_Penalty_Entry {
+	if !sampler_has_penalties(s) || batch_b <= 0 do return nil
+	win := sampler_effective_window(s)
+	if win <= 0 do return nil
+
+	counts := make(map[u32]u32, min(win, 512), context.temp_allocator)
+	out := make([dynamic]Logits_Penalty_Entry, 0, min(win, 256) * batch_b, allocator)
+	if is_verify_batch {
+		for b in 0 ..< batch_b {
+			prefix := extra_toks[:min(b + 1, len(extra_toks))]
+			append_window_penalty_entries(s, vocab_size, u32(b), prefix, &counts, &out)
+		}
+	} else {
+		append_window_penalty_entries(s, vocab_size, 0, extra_toks, &counts, &out)
+	}
+	return out[:]
+}
+
+@(private)
+Saved_Logit :: struct {
+	idx: u32,
+	val: f32,
+}
+
+@(private)
+apply_penalties_cpu_temp :: proc(s: ^Sampler, logits: []f32) -> []Saved_Logit {
+	if !sampler_has_penalties(s) || len(logits) == 0 do return nil
+	entries := sampler_build_penalty_entries(s, u32(len(logits)), 1, nil, false, context.temp_allocator)
+	if len(entries) == 0 do return nil
+	saved := make([]Saved_Logit, len(entries), context.temp_allocator)
+	rp := s.repeat_penalty
+	fp := s.frequency_penalty
+	pp := s.presence_penalty
+	for e, i in entries {
+		v := logits[e.flat_idx]
+		saved[i] = Saved_Logit{idx = e.flat_idx, val = v}
+		if rp != 1.0 {
+			v = (v * rp) if v <= 0.0 else (v / rp)
+		}
+		v -= f32(e.count) * fp + pp
+		logits[e.flat_idx] = v
+	}
+	return saved
+}
+
+@(private)
+restore_penalties_cpu_temp :: proc(logits: []f32, saved: []Saved_Logit) {
+	for sv in saved {
+		logits[sv.idx] = sv.val
 	}
 }
 
@@ -35,6 +198,9 @@ next_f32_01 :: proc(s: ^Sampler) -> f32 {
 sample_logits :: proc(s: ^Sampler, logits: []f32) -> u32 {
 	n := len(logits)
 	if n == 0 do return 0
+
+	saved := apply_penalties_cpu_temp(s, logits)
+	defer restore_penalties_cpu_temp(logits, saved)
 
 	if s.greedy || s.temp <= 0.0 {
 		best_i := 0
@@ -226,6 +392,9 @@ build_sampler_dist_from_topk :: proc(s: ^Sampler, pairs: []Logits_Topk_Pair, k_v
 build_sampler_dist :: proc(s: ^Sampler, logits: []f32) -> (d: Sampler_Dist) {
 	n := len(logits)
 	if n == 0 do return d
+
+	saved := apply_penalties_cpu_temp(s, logits)
+	defer restore_penalties_cpu_temp(logits, saved)
 
 	k := min(SAMPLER_DIST_MAX_K, s.top_k if s.top_k > 0 && s.top_k < n else min(n, 64))
 	min_idx := 0

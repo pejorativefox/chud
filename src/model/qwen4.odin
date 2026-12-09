@@ -210,6 +210,7 @@ Qwen4_Model :: struct {
 	p_mtp_fuse:        cvk.Compute_Pipeline,
 	p_logits_argmax:   cvk.Compute_Pipeline,
 	p_logits_topk:     cvk.Compute_Pipeline,
+	p_logits_penalty:  cvk.Compute_Pipeline,
 }
 
 @(private)
@@ -297,8 +298,9 @@ qwen4_load :: proc(
 	m.p_qsa_prefill,   p_ok = cvk.get_pipeline(ctx, "qsa_attn_prefill", 5, 6 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_reduce,    p_ok = cvk.get_pipeline(ctx, "qsa_attn_reduce",  3, 2 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_mtp_fuse,      p_ok = cvk.get_pipeline(ctx, "mtp_eh_fuse",      5, 3 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_logits_argmax, p_ok = cvk.get_pipeline(ctx, "logits_argmax",    2, size_of(u32),      true); if !p_ok do return m, false
-	m.p_logits_topk,   p_ok = cvk.get_pipeline(ctx, "logits_topk",      2, 3 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_logits_argmax,  p_ok = cvk.get_pipeline(ctx, "logits_argmax",    2, size_of(u32),      true); if !p_ok do return m, false
+	m.p_logits_topk,    p_ok = cvk.get_pipeline(ctx, "logits_topk",      2, 3 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_logits_penalty, p_ok = cvk.get_pipeline(ctx, "logits_penalty",   2, 4 * size_of(u32),  true); if !p_ok do return m, false
 
 	// RAM-resident token_embd (IQ4_NL, 273 MiB -> saves VRAM, 8 KB/tok over ReBAR!)
 	tok_ti, tok_ok := gguf.get_tensor(g, "token_embd.weight")
@@ -949,6 +951,40 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 	}
 }
 
+@(private)
+cmd_apply_logits_penalty :: proc(
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	m: ^Qwen4_Model,
+	logits_sl: cvk.Buffer_Slice,
+	sampler: ^Sampler,
+	batch_b: int,
+	extra_toks: []u32,
+	is_verify_batch: bool,
+) -> bool {
+	if !sampler_has_penalties(sampler) do return true
+	entries := sampler_build_penalty_entries(sampler, m.vocab_size, batch_b, extra_toks, is_verify_batch, context.temp_allocator)
+	if len(entries) == 0 do return true
+
+	pen_rebar := cvk.rebar_write(ctx, raw_data(entries), vk.DeviceSize(len(entries) * size_of(Logits_Penalty_Entry)))
+	Pen_Push :: struct {
+		n_entries:      u32,
+		repeat_penalty: f32,
+		freq_penalty:   f32,
+		pres_penalty:   f32,
+	}
+	pp := Pen_Push {
+		n_entries      = u32(len(entries)),
+		repeat_penalty = sampler.repeat_penalty,
+		freq_penalty   = sampler.frequency_penalty,
+		pres_penalty   = sampler.presence_penalty,
+	}
+	bufs := [2]cvk.Buffer_Slice{logits_sl, pen_rebar}
+	if !cvk.cmd_dispatch(ctx, cmd, m.p_logits_penalty, bufs[:], &pp, size_of(Pen_Push), (pp.n_entries + 255) / 256, 1, 1) do return false
+	cvk.cmd_compute_barrier(cmd)
+	return true
+}
+
 qwen4_forward_batch_ext :: proc(
 	ctx: ^cvk.Context,
 	qb: ^quant.Quant_Backend,
@@ -1425,6 +1461,7 @@ qwen4_forward_batch_ext :: proc(
 		if !cmd_hc_mix_batch(ctx, qb, cmd, m, res_sl, m.out_hc_norm, m.out_hc_down, m.out_hc_up, bu) do return false
 		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, all_log_sl, bu, 1.0, false) do return false
 		cvk.cmd_compute_barrier(cmd)
+		if !cmd_apply_logits_penalty(ctx, cmd, m, all_log_sl, topk_sampler, batch_b, tokens, true) do return false
 
 		if greedy_argmax {
 			vs := m.vocab_size
@@ -1518,6 +1555,7 @@ qwen4_prefill :: proc(
 	m: ^Qwen4_Model,
 	prompt_ids: []u32,
 	start_pos: u32 = 0,
+	compute_last_logits := true,
 ) -> bool {
 	n := len(prompt_ids)
 	live_stats_begin(m, .Prefill, n)
@@ -1534,7 +1572,7 @@ qwen4_prefill :: proc(
 			// GPU qsa_index + qsa_topk sub-batches internally, so full B=256 works even at 256k+ ctx!
 			chunk = min(rem, MAX_PREFILL_TOKENS)
 		}
-		is_last := (i + chunk == n)
+		is_last := (i + chunk == n) && compute_last_logits
 		if !qwen4_forward_batch(ctx, qb, pool, m, prompt_ids[i : i + chunk], pos, is_last) {
 			return false
 		}

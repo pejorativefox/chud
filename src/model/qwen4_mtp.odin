@@ -232,6 +232,7 @@ qwen4_mtp_forward_block :: proc(
 	out_argmax: ^u32 = nil,
 	topk_sampler: ^Sampler = nil,
 	out_dist: ^Sampler_Dist = nil,
+	pen_extra_toks: []u32 = nil,
 ) -> bool {
 	batch_b := len(tokens)
 	assert(batch_b >= 1 && batch_b <= MTP_PREFILL_CHUNK)
@@ -504,6 +505,7 @@ qwen4_mtp_forward_block :: proc(
 		if !cmd_hc_mix_batch(ctx, qb, cmd, m, last_sl, m.mtp_hc_head_norm, m.mtp_hc_head_down, m.mtp_hc_head_up, 1) do return false
 		if !quant.gpu_gemv(qb, ctx, cmd, m.output_w, cur_sl, logits_sl, 1, 1.0, false) do return false
 		cvk.cmd_compute_barrier(cmd)
+		if !cmd_apply_logits_penalty(ctx, cmd, m, logits_sl, topk_sampler, 1, pen_extra_toks, false) do return false
 
 		if greedy_argmax && out_argmax != nil {
 			vs := m.vocab_size
@@ -684,6 +686,7 @@ qwen4_mtp_step :: proc(
 			if !qwen4_mtp_flush_catchup(ctx, qb, pool, m) do return res, false
 		}
 		if !qwen4_forward_token(ctx, qb, pool, m, cur_tok, pos, true) do return res, false
+		sampler_accept_token(sampler, cur_tok)
 		res.committed[0] = cur_tok
 		res.n_committed = 1
 		res.n_accepted = 0
@@ -697,6 +700,8 @@ qwen4_mtp_step :: proc(
 	// 1. Draft K tokens via blk.40 (ring save + draft_h carry + greedy argmax/top-K + merged prev-step catchup!)
 	t_d0 := time.now()
 	draft_toks: [MTP_MAX_DRAFT]u32
+	draft_hist: [MTP_MAX_DRAFT + 1]u32
+	draft_hist[0] = cur_tok
 	draft_dists: [MTP_MAX_DRAFT]Sampler_Dist
 	actual_k := 0
 	draft_in := cur_tok
@@ -732,8 +737,9 @@ qwen4_mtp_step :: proc(
 				copy_h_to_draft = (max_k > 1),
 				greedy_argmax   = is_greedy,
 				out_argmax      = &d_argmax,
-				topk_sampler    = nil if is_greedy else sampler,
+				topk_sampler    = sampler,
 				out_dist        = nil if is_greedy else &draft_dists[0],
+				pen_extra_toks  = draft_hist[:1],
 			) {
 				return res, false
 			}
@@ -749,8 +755,9 @@ qwen4_mtp_step :: proc(
 				copy_h_to_draft = (d + 1 < max_k),
 				greedy_argmax   = is_greedy,
 				out_argmax      = &d_argmax,
-				topk_sampler    = nil if is_greedy else sampler,
+				topk_sampler    = sampler,
 				out_dist        = nil if is_greedy else &draft_dists[d],
+				pen_extra_toks  = draft_hist[:d + 1],
 			) {
 				return res, false
 			}
@@ -763,6 +770,7 @@ qwen4_mtp_step :: proc(
 			d_tok = sample_from_dist(sampler, &draft_dists[d])
 		}
 		draft_toks[d] = d_tok
+		draft_hist[d + 1] = d_tok
 		actual_k = d + 1
 
 		if d_tok == eos_id || (has_im_end && d_tok == im_end_id) {
@@ -791,7 +799,7 @@ qwen4_mtp_step :: proc(
 		save_verify_ckpts   = true,
 		run_mtp_sync        = false,
 		greedy_argmax       = is_greedy,
-		topk_sampler        = nil if is_greedy else sampler,
+		topk_sampler        = sampler,
 	) {
 		return res, false
 	}
@@ -869,6 +877,7 @@ qwen4_mtp_step :: proc(
 	res.n_committed = n_acc + 1
 	for k in 0 ..< res.n_committed {
 		res.committed[k] = verify_toks[k]
+		sampler_accept_token(sampler, verify_toks[k])
 	}
 	res.n_accepted = n_acc
 	res.n_drafted = actual_k

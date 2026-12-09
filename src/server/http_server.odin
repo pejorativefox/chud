@@ -22,12 +22,14 @@ SIGPIPE :: i32(13)
 SIG_IGN :: rawptr(uintptr(1))
 
 Server_Config :: struct {
-	host:        string,
-	port:        int,
-	model_alias: string,
-	is_qwen4:    bool,
-	mtp_draft:   int,
-	stats_interval_s: f64, // periodic [stats] log interval during turns (0 = off)
+	host:                     string,
+	port:                     int,
+	model_alias:              string,
+	is_qwen4:                 bool,
+	mtp_draft:                int,
+	stats_interval_s:         f64,    // periodic [stats] log interval during turns (0 = off)
+	default_reasoning_effort: string, // fallback Qwen4 effort when omitted by client ("off", "low", "high", "xhigh")
+	sampling:                 Sampling_Defaults,
 }
 
 Server_State :: struct {
@@ -41,7 +43,7 @@ Server_State :: struct {
 
 	// 3-level prefix cache for Qwen4 multi-turn agent sessions:
 	//   L1: live_tokens (0 ms, append-only exact match)
-	//   L2: prev_prompt_snap (~4 ms, end of previous turn's prefill -> immune to assistant re-encoding drift!)
+	//   L2: prev_prompt_snap (~4 ms, pre-generation-prompt boundary -> hits on assistant drift AND post-abort user steering!)
 	//   L3: sys_snap (~4 ms, static system + tools header -> fast /new or branch!)
 	live_tokens:      [dynamic]u32,
 	prev_prompt_snap: model.Qwen4_State_Snapshot,
@@ -285,7 +287,7 @@ emit_sse_event :: proc(sock: net.TCP_Socket, id_str: string, created: i64, model
 
 @(private)
 handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: []u8) {
-	req, perr, ok := parse_chat_request(body)
+	req, perr, ok := parse_chat_request(body, st.cfg.sampling)
 	if !ok {
 		send_error_json(sock, 400, "Bad Request", perr)
 		return
@@ -293,7 +295,9 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	defer chat_request_destroy(&req)
 
 	model_name := req.model if len(req.model) > 0 else st.cfg.model_alias
-	prompt_ids, sys_prefix_len, thinking_open := encode_qwen_chat_prompt(st.tok, &req, st.cfg.is_qwen4)
+	prompt_ids, sys_prefix_len, pre_gen_prefix_len, thinking_open, effort := encode_qwen_chat_prompt(
+		st.tok, &req, st.cfg.is_qwen4, st.cfg.default_reasoning_effort,
+	)
 	defer delete(prompt_ids)
 
 	if len(prompt_ids) == 0 {
@@ -314,17 +318,13 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 
 	if st.cfg.is_qwen4 {
 		q4 := st.q4
+		cur_pos := 0
 		if len(st.live_tokens) > 0 && len(prompt_ids) > len(st.live_tokens) && slices_equal_u32(prompt_ids[:len(st.live_tokens)], st.live_tokens[:]) {
 			// L1 hit: exact append-only continuation (0 ms restore)
 			cached_prefix = len(st.live_tokens)
-			new_prefill_toks = len(prompt_ids) - cached_prefix
-			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cached_prefix:], u32(cached_prefix)) {
-				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
-				return
-			}
-			append(&st.live_tokens, ..prompt_ids[cached_prefix:])
+			cur_pos = cached_prefix
 		} else if st.prev_prompt_snap.valid && len(prompt_ids) > len(st.prev_prompt_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.prev_prompt_snap.tokens)], st.prev_prompt_snap.tokens[:]) {
-			// L2 hit: restore previous turn's end-of-prefill checkpoint (~4 ms)
+			// L2 hit: restore previous turn's pre-generation-prompt checkpoint (~4 ms)
 			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.prev_prompt_snap) {
 				send_error_json(sock, 500, "Internal Server Error", "Prev snapshot restore failed")
 				return
@@ -332,12 +332,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			clear(&st.live_tokens)
 			append(&st.live_tokens, ..st.prev_prompt_snap.tokens[:])
 			cached_prefix = len(st.live_tokens)
-			new_prefill_toks = len(prompt_ids) - cached_prefix
-			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cached_prefix:], u32(cached_prefix)) {
-				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
-				return
-			}
-			append(&st.live_tokens, ..prompt_ids[cached_prefix:])
+			cur_pos = cached_prefix
 		} else if st.sys_snap.valid && len(prompt_ids) > len(st.sys_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.sys_snap.tokens)], st.sys_snap.tokens[:]) {
 			// L3 hit: restore system+tools snapshot (~4 ms)
 			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.sys_snap) {
@@ -347,12 +342,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			clear(&st.live_tokens)
 			append(&st.live_tokens, ..st.sys_snap.tokens[:])
 			cached_prefix = len(st.live_tokens)
-			new_prefill_toks = len(prompt_ids) - cached_prefix
-			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cached_prefix:], u32(cached_prefix)) {
-				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
-				return
-			}
-			append(&st.live_tokens, ..prompt_ids[cached_prefix:])
+			cur_pos = cached_prefix
 		} else {
 			// Cold reset
 			if !model.qwen4_reset_state(st.ctx, q4) {
@@ -360,29 +350,39 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 				return
 			}
 			clear(&st.live_tokens)
-			new_prefill_toks = len(prompt_ids)
 			if sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids) {
-				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[:sys_prefix_len], 0) {
+				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[:sys_prefix_len], 0, compute_last_logits = false) {
 					send_error_json(sock, 500, "Internal Server Error", "System prefix prefill failed")
 					return
 				}
 				_ = model.qwen4_save_snapshot(st.ctx, q4, prompt_ids[:sys_prefix_len], &st.sys_snap)
 				append(&st.live_tokens, ..prompt_ids[:sys_prefix_len])
-				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[sys_prefix_len:], u32(sys_prefix_len)) {
-					send_error_json(sock, 500, "Internal Server Error", "Prompt prefill failed")
-					return
-				}
-				append(&st.live_tokens, ..prompt_ids[sys_prefix_len:])
-			} else {
-				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids, 0) {
-					send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
-					return
-				}
-				append(&st.live_tokens, ..prompt_ids)
+				cur_pos = sys_prefix_len
 			}
 		}
-		// Always snapshot end-of-prefill state (~4 ms) so next turn hits L2 even if assistant formatting shifts 1 token!
-		_ = model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &st.prev_prompt_snap)
+
+		new_prefill_toks = len(prompt_ids) - cached_prefix
+		// Snapshot L2 right before the trailing assistant generation prompt (<|im_start|>assistant\n<think>)
+		// so both post-abort user steering and assistant re-encoding drift hit L2 (~4 ms) instead of L3/cold!
+		if pre_gen_prefix_len > cur_pos && pre_gen_prefix_len < len(prompt_ids) {
+			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cur_pos:pre_gen_prefix_len], u32(cur_pos), compute_last_logits = false) {
+				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				return
+			}
+			append(&st.live_tokens, ..prompt_ids[cur_pos:pre_gen_prefix_len])
+			_ = model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &st.prev_prompt_snap)
+			cur_pos = pre_gen_prefix_len
+		} else if pre_gen_prefix_len == cur_pos && cur_pos > 0 && (!st.prev_prompt_snap.valid || len(st.prev_prompt_snap.tokens) != cur_pos) {
+			_ = model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &st.prev_prompt_snap)
+		}
+
+		if cur_pos < len(prompt_ids) {
+			if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cur_pos:], u32(cur_pos), compute_last_logits = true) {
+				send_error_json(sock, 500, "Internal Server Error", "Prefill failed")
+				return
+			}
+			append(&st.live_tokens, ..prompt_ids[cur_pos:])
+		}
 	} else {
 		// Qwen3.5 fallback
 		if !model.qwen35_reset_state(st.ctx, st.q35) {
@@ -406,7 +406,19 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	cmpl_id := fmt.aprintf("chatcmpl-chud-%d-%d", now_s, st.req_counter)
 	defer delete(cmpl_id)
 	seed := req.seed if req.has_seed else u64(time.now()._nsec ~ i64(st.req_counter * 0x9E3779B97F4A7C15))
-	sampler := model.sampler_init(req.temperature <= 0.0, req.temperature, req.top_p, req.top_k, seed)
+	sampler := model.sampler_init(
+		req.temperature <= 0.0,
+		req.temperature,
+		req.top_p,
+		req.top_k,
+		seed,
+		req.presence_penalty,
+		req.frequency_penalty,
+		req.repeat_penalty,
+		req.repeat_last_n,
+	)
+	defer model.sampler_destroy(&sampler)
+	model.sampler_seed_tokens(&sampler, prompt_ids)
 
 	parser := stream_parser_init(thinking_open, &req.tool_param_types)
 	defer stream_parser_destroy(&parser)
@@ -592,12 +604,14 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 				break
 			}
 			append(&st.live_tokens, next_id)
+			model.sampler_accept_token(&sampler, next_id)
 			pos += 1
 			next_id = model.sample_logits(&sampler, logits)
 		} else {
 			if !model.qwen35_forward_token(st.ctx, st.qb, st.q35, next_id, pos, true) {
 				break
 			}
+			model.sampler_accept_token(&sampler, next_id)
 			pos += 1
 			next_id = model.sample_logits(&sampler, logits)
 		}
@@ -702,9 +716,9 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 
 	pre_tps := f64(new_prefill_toks) / max(pre_ms / 1000.0, 1e-6)
 	dec_tps := f64(max(gen_count - 1, 1)) / max(dec_ms / 1000.0, 1e-6)
-	fmt.printf("[server] POST /v1/chat/completions | prompt=%d (cached=%d, new=%d in %.0fms, %.1f tok/s) | gen=%d in %.0fms (%.1f tok/s) | tools=%d finish=%s%s\n",
+	fmt.printf("[server] POST /v1/chat/completions | prompt=%d (cached=%d, new=%d in %.0fms, %.1f tok/s) | gen=%d/%d in %.0fms (%.1f tok/s) | effort=%s tools=%d finish=%s%s\n",
 		len(prompt_ids), cached_prefix, new_prefill_toks, pre_ms, pre_tps,
-		gen_count, dec_ms, dec_tps, parser.tool_count, finish_reason,
+		gen_count, max_gen, dec_ms, dec_tps, effort, parser.tool_count, finish_reason,
 		"" if client_alive else " [ABORTED]")
 }
 

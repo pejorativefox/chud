@@ -32,6 +32,17 @@ Chat_Message :: struct {
 	tool_calls:        [dynamic]Tool_Call_Info,
 }
 
+Sampling_Defaults :: struct {
+	temperature:       f32,
+	top_p:             f32,
+	top_k:             int,
+	greedy:            bool,
+	presence_penalty:  f32,
+	frequency_penalty: f32,
+	repeat_penalty:    f32,
+	repeat_last_n:     int,
+}
+
 Chat_Request :: struct {
 	model:             string,
 	messages:          [dynamic]Chat_Message,
@@ -43,6 +54,10 @@ Chat_Request :: struct {
 	temperature:       f32,
 	top_p:             f32,
 	top_k:             int,
+	presence_penalty:  f32,
+	frequency_penalty: f32,
+	repeat_penalty:    f32,
+	repeat_last_n:     int,
 	has_seed:          bool,
 	seed:              u64,
 	stop:              [dynamic]string,
@@ -200,11 +215,20 @@ parse_param_kind :: proc(t_val: json.Value) -> Param_Kind {
 	return .STRING
 }
 
-parse_chat_request :: proc(body: []u8) -> (req: Chat_Request, err_msg: string, ok: bool) {
+parse_chat_request :: proc(body: []u8, defaults: Sampling_Defaults = Sampling_Defaults{temperature = 1.0, top_p = 0.95, top_k = 20, repeat_penalty = 1.0, repeat_last_n = 256}) -> (req: Chat_Request, err_msg: string, ok: bool) {
+	def_temp := f32(0.0) if defaults.greedy else defaults.temperature
+	def_top_p := defaults.top_p if defaults.top_p > 0.0 else 0.95
+	def_top_k := defaults.top_k if defaults.top_k > 0 else 20
+	def_rp := defaults.repeat_penalty if defaults.repeat_penalty > 0.0 else 1.0
+
 	req.max_tokens = 4096
-	req.temperature = 0.7
-	req.top_p = 0.95
-	req.top_k = 20
+	req.temperature = def_temp
+	req.top_p = def_top_p
+	req.top_k = def_top_k
+	req.presence_penalty = defaults.presence_penalty
+	req.frequency_penalty = defaults.frequency_penalty
+	req.repeat_penalty = def_rp
+	req.repeat_last_n = defaults.repeat_last_n
 	req.enable_thinking = true
 	req.preserve_thinking = true
 	req.tool_param_types = make(map[string]map[string]Param_Kind)
@@ -236,9 +260,13 @@ parse_chat_request :: proc(body: []u8) -> (req: Chat_Request, err_msg: string, o
 
 	req.max_tokens = get_int_field(obj, "max_tokens", get_int_field(obj, "max_completion_tokens", 4096))
 	if req.max_tokens <= 0 do req.max_tokens = 4096
-	req.temperature = get_f32_field(obj, "temperature", 0.7)
-	req.top_p = get_f32_field(obj, "top_p", 0.95)
-	req.top_k = get_int_field(obj, "top_k", 20)
+	req.temperature = get_f32_field(obj, "temperature", def_temp)
+	req.top_p = get_f32_field(obj, "top_p", def_top_p)
+	req.top_k = get_int_field(obj, "top_k", def_top_k)
+	req.presence_penalty = get_f32_field(obj, "presence_penalty", defaults.presence_penalty)
+	req.frequency_penalty = get_f32_field(obj, "frequency_penalty", defaults.frequency_penalty)
+	req.repeat_penalty = get_f32_field(obj, "repeat_penalty", get_f32_field(obj, "repetition_penalty", def_rp))
+	req.repeat_last_n = get_int_field(obj, "repeat_last_n", defaults.repeat_last_n)
 	if seed_v, ok_s := obj["seed"]; ok_s {
 		#partial switch sn in seed_v {
 		case json.Integer:
@@ -404,18 +432,35 @@ parse_chat_request :: proc(body: []u8) -> (req: Chat_Request, err_msg: string, o
 }
 
 @(private)
-resolve_qwen4_effort :: proc(req: ^Chat_Request) -> string {
+normalize_qwen4_effort :: proc(raw: string) -> (effort: string, ok: bool) {
+	switch raw {
+	case "off", "low", "high", "xhigh":
+		return raw, true
+	case "none":
+		return "off", true
+	case "minimal":
+		return "low", true
+	case "medium":
+		return "high", true
+	case "max":
+		return "xhigh", true
+	}
+	return "", false
+}
+
+@(private)
+resolve_qwen4_effort :: proc(req: ^Chat_Request, default_effort := "high") -> string {
 	if req.has_thinking_flag && !req.enable_thinking {
 		return "off"
 	}
 	if len(req.reasoning_effort) > 0 {
-		switch req.reasoning_effort {
-		case "off", "low", "high", "xhigh":
-			return req.reasoning_effort
-		case "medium":
-			return "high"
-		case "minimal":
-			return "low"
+		if eff, ok := normalize_qwen4_effort(req.reasoning_effort); ok {
+			return eff
+		}
+	}
+	if len(default_effort) > 0 {
+		if eff, ok := normalize_qwen4_effort(default_effort); ok {
+			return eff
 		}
 	}
 	return "high"
@@ -464,11 +509,12 @@ encode_qwen_chat_prompt :: proc(
 	tok: ^tokenizer.Tokenizer,
 	req: ^Chat_Request,
 	is_qwen4: bool,
+	default_effort := "high",
 	allocator := context.allocator,
-) -> (tokens: []u32, sys_prefix_len: int, thinking_open: bool) {
+) -> (tokens: []u32, sys_prefix_len: int, pre_gen_prefix_len: int, thinking_open: bool, effort: string) {
 	out := make([dynamic]u32, 0, 4096, allocator)
 
-	effort := resolve_qwen4_effort(req)
+	effort = resolve_qwen4_effort(req, default_effort)
 	thinking_open = (effort != "off")
 
 	// 1. Qwen4 leading system + tools block
@@ -610,6 +656,10 @@ encode_qwen_chat_prompt :: proc(
 		}
 	}
 
+	// Boundary right before the trailing assistant generation prompt (<|im_start|>assistant\n<think>):
+	// snapshotting L2 (prev_prompt_snap) here lets post-abort user steering hit L2 (~4 ms) instead of cold re-prefill.
+	pre_gen_prefix_len = len(out)
+
 	// Generation prompt
 	tokenizer.encode_special(tok, "<|im_start|>", &out)
 	tokenizer.encode_into(tok, "assistant\n", &out, allow_special = false)
@@ -618,7 +668,7 @@ encode_qwen_chat_prompt :: proc(
 		tokenizer.encode_special(tok, "</think>", &out)
 	}
 
-	return out[:], sys_prefix_len, thinking_open
+	return out[:], sys_prefix_len, pre_gen_prefix_len, thinking_open, effort
 }
 
 // --- Streaming <think> / <tool_call> XML parser + UTF-8 accumulator ---

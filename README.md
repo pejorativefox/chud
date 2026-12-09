@@ -123,14 +123,19 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--mtp <K>` | `3` | Multi-Token Prediction draft depth (`0` disables speculation, max `4`) |
 | `--threads <N>` | `8` | Worker threads for AVX2 CPU MoE misses and PLE gathers |
 | `--greedy` | `false` | Greedy argmax decoding |
-| `--temp <f32>` | `0.7` | Sampling temperature (`<= 0` selects greedy) |
-| `--top-p <f32>` | `0.95` | Nucleus sampling threshold |
-| `--top-k <N>` | `20` | Top-K sampling cutoff (`<= 64` uses GPU radix top-K) |
+| `--temp <f32>` | `0.7` | Sampling temperature (`<= 0` selects greedy; forwarded as `--serve` default) |
+| `--top-p <f32>` | `0.95` | Nucleus sampling threshold (forwarded as `--serve` default) |
+| `--top-k <N>` | `20` | Top-K sampling cutoff (`<= 64` uses GPU radix top-K; forwarded as `--serve` default) |
+| `--presence-penalty <f32>` | `0.0` | OpenAI presence penalty over recent tokens (CLI & `--serve` default) |
+| `--frequency-penalty <f32>` | `0.0` | OpenAI frequency penalty per occurrence in window (CLI & `--serve` default) |
+| `--repeat-penalty <f32>` | `1.0` | Multiplicative repetition penalty (`1.0` disables; CLI & `--serve` default) |
+| `--repeat-last-n <N>` | `256` | Token window size for repetition/frequency/presence penalties (`0` disables) |
 | `--kv-f16` | `false` | Store QSA KV cache in FP16 instead of `Q4_0` |
 | `--serve` | `false` | Run OpenAI-compatible HTTP server |
 | `--host <addr>` | `127.0.0.1` | HTTP bind host |
 | `--port <N>` | `8095` | HTTP bind port |
 | `--alias <name>` | basename | Model ID reported by `/v1/models` |
+| `--reasoning-effort <lvl>` | `high` | Default Qwen4 `--serve` effort when omitted (`off`, `low`, `high`, `xhigh`) |
 | `--stats-interval <sec>` | `3` (`--serve`), `0` (CLI) | Periodic `[stats]` log interval (`0` disables) |
 | `--bench` | `false` | Suppress token output and print detailed prefill/decode `[prof]` stats |
 | `--parity-check` | `false` | Teacher-forced `B=1` vs `B=4` verify logit parity check |

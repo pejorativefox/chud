@@ -33,16 +33,21 @@ CLI_Args :: struct {
 	kv_f16:        bool,
 	chat:          bool,
 	bench:         bool,
-	temp:          f32,
-	top_p:         f32,
-	top_k:         int,
-	serve:         bool,
+	temp:              f32,
+	top_p:             f32,
+	top_k:             int,
+	presence_penalty:  f32,
+	frequency_penalty: f32,
+	repeat_penalty:    f32,
+	repeat_last_n:     int,
+	serve:             bool,
 	host:          string,
 	port:          int,
-	alias:         string,
-	mtp_draft:     int,
-	parity_check:  bool,
-	stats_interval: f64, // seconds; < 0 = default (3 s with --serve, off otherwise)
+	alias:            string,
+	mtp_draft:        int,
+	parity_check:     bool,
+	stats_interval:   f64,    // seconds; < 0 = default (3 s with --serve, off otherwise)
+	reasoning_effort: string, // default Qwen4 --serve reasoning effort ("off", "low", "high", "xhigh")
 }
 
 parse_args :: proc() -> CLI_Args {
@@ -51,13 +56,18 @@ parse_args :: proc() -> CLI_Args {
 		ctx_size      = 4096,
 		moe_cache_mib = 256,
 		threads       = 8,
-		temp          = 0.7,
-		top_p         = 0.95,
-		top_k         = 20,
-		host          = "127.0.0.1",
+		temp              = 0.7,
+		top_p             = 0.95,
+		top_k             = 20,
+		presence_penalty  = 0.0,
+		frequency_penalty = 0.0,
+		repeat_penalty    = 1.0,
+		repeat_last_n     = 256,
+		host              = "127.0.0.1",
 		port          = 8095,
-		mtp_draft     = 3,
-		stats_interval = -1,
+		mtp_draft        = 3,
+		stats_interval   = -1,
+		reasoning_effort = "high",
 	}
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -94,6 +104,8 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.mtp_draft, _ = strconv.parse_int(args[i]) }
 		case "--stats-interval":
 			if i + 1 < len(args) { i += 1; a.stats_interval, _ = strconv.parse_f64(args[i]) }
+		case "--reasoning-effort":
+			if i + 1 < len(args) { i += 1; a.reasoning_effort = args[i] }
 		case "--model":
 			if i + 1 < len(args) { i += 1; a.model_path = args[i] }
 		case "--prompt":
@@ -112,6 +124,14 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; v, _ := strconv.parse_f32(args[i]); a.top_p = v }
 		case "--top-k":
 			if i + 1 < len(args) { i += 1; a.top_k, _ = strconv.parse_int(args[i]) }
+		case "--presence-penalty":
+			if i + 1 < len(args) { i += 1; v, _ := strconv.parse_f32(args[i]); a.presence_penalty = v }
+		case "--frequency-penalty":
+			if i + 1 < len(args) { i += 1; v, _ := strconv.parse_f32(args[i]); a.frequency_penalty = v }
+		case "--repeat-penalty":
+			if i + 1 < len(args) { i += 1; v, _ := strconv.parse_f32(args[i]); a.repeat_penalty = v }
+		case "--repeat-last-n":
+			if i + 1 < len(args) { i += 1; a.repeat_last_n, _ = strconv.parse_int(args[i]) }
 		case "--help", "-h":
 			print_usage()
 			os.exit(0)
@@ -130,8 +150,8 @@ print_usage :: proc() {
 	fmt.println("  ./chud --test-vk [--vk-validation]")
 	fmt.println("  ./chud --test-quant")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
-	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench] [--stats-interval 3]")
-	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8] [--stats-interval 3]")
+	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--temp 0.7] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench] [--stats-interval 3]")
+	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--mtp 3] [--threads 8] [--temp 1.0] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--reasoning-effort high] [--stats-interval 3]")
 }
 
 run_test_vk :: proc(ctx: ^cvk.Context) -> bool {
@@ -265,7 +285,22 @@ run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
 	if args.serve {
 		alias := args.alias if len(args.alias) > 0 else "qwen35-4b"
 		st := server.Server_State {
-			cfg      = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = false},
+			cfg      = server.Server_Config{
+				host        = args.host,
+				port        = args.port,
+				model_alias = alias,
+				is_qwen4    = false,
+				sampling    = server.Sampling_Defaults{
+					temperature       = args.temp,
+					top_p             = args.top_p,
+					top_k             = args.top_k,
+					greedy            = args.greedy,
+					presence_penalty  = args.presence_penalty,
+					frequency_penalty = args.frequency_penalty,
+					repeat_penalty    = args.repeat_penalty,
+					repeat_last_n     = args.repeat_last_n,
+				},
+			},
 			ctx      = ctx,
 			qb       = &qb,
 			tok      = &tok,
@@ -285,7 +320,15 @@ run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
 		return false
 	}
 
-	sampler := model.sampler_init(args.greedy, args.temp, args.top_p, args.top_k)
+	sampler := model.sampler_init(
+		args.greedy, args.temp, args.top_p, args.top_k,
+		presence_penalty  = args.presence_penalty,
+		frequency_penalty = args.frequency_penalty,
+		repeat_penalty    = args.repeat_penalty,
+		repeat_last_n     = args.repeat_last_n,
+	)
+	defer model.sampler_destroy(&sampler)
+	model.sampler_seed_tokens(&sampler, prompt_ids)
 
 	// Prefill prompt tokens
 	t_pre := time.now()
@@ -321,6 +364,7 @@ run_model :: proc(ctx: ^cvk.Context, args: CLI_Args) -> bool {
 		if !model.qwen35_forward_token(ctx, &qb, &m, next_id, pos, true) {
 			return false
 		}
+		model.sampler_accept_token(&sampler, next_id)
 		pos += 1
 		next_id = model.sample_logits(&sampler, m.logits_host)
 	}
@@ -444,7 +488,25 @@ run_model_qwen4 :: proc(
 	if args.serve {
 		alias := args.alias if len(args.alias) > 0 else "qwen4-35b"
 		st := server.Server_State {
-			cfg         = server.Server_Config{host = args.host, port = args.port, model_alias = alias, is_qwen4 = true, mtp_draft = mtp_k if m.mtp_enabled else 0, stats_interval_s = stats_s},
+			cfg         = server.Server_Config{
+				host                     = args.host,
+				port                     = args.port,
+				model_alias              = alias,
+				is_qwen4                 = true,
+				mtp_draft                = mtp_k if m.mtp_enabled else 0,
+				stats_interval_s         = stats_s,
+				default_reasoning_effort = args.reasoning_effort,
+				sampling                 = server.Sampling_Defaults{
+					temperature       = args.temp,
+					top_p             = args.top_p,
+					top_k             = args.top_k,
+					greedy            = args.greedy,
+					presence_penalty  = args.presence_penalty,
+					frequency_penalty = args.frequency_penalty,
+					repeat_penalty    = args.repeat_penalty,
+					repeat_last_n     = args.repeat_last_n,
+				},
+			},
 			ctx         = ctx,
 			qb          = qb,
 			tok         = tok,
@@ -471,7 +533,15 @@ run_model_qwen4 :: proc(
 		return false
 	}
 
-	sampler := model.sampler_init(args.greedy, args.temp, args.top_p, args.top_k)
+	sampler := model.sampler_init(
+		args.greedy, args.temp, args.top_p, args.top_k,
+		presence_penalty  = args.presence_penalty,
+		frequency_penalty = args.frequency_penalty,
+		repeat_penalty    = args.repeat_penalty,
+		repeat_last_n     = args.repeat_last_n,
+	)
+	defer model.sampler_destroy(&sampler)
+	model.sampler_seed_tokens(&sampler, prompt_ids)
 
 	// Prefill prompt tokens (batched B=64 microbatches!)
 	t_pre := time.now()
@@ -542,6 +612,7 @@ run_model_qwen4 :: proc(
 			if !model.qwen4_forward_token(ctx, qb, pool, &m, next_id, pos, true) {
 				return false
 			}
+			model.sampler_accept_token(&sampler, next_id)
 			pos += 1
 			next_id = model.sample_logits(&sampler, m.logits_host)
 		}
