@@ -343,6 +343,12 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 		qb.use_gemv4 = env != "0"
 		fmt.printf("[quant] use_gemv4 = %v (CHUD_GEMV4)\n", qb.use_gemv4)
 	}
+	if env, found := os.lookup_env("CHUD_EXL3_GEMM_MIN_B", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
+			exl3_gemm_min_batch = u32(v)
+			fmt.printf("[quant] exl3_gemm_min_batch = %d (CHUD_EXL3_GEMM_MIN_B, 0 = off)\n", v)
+		}
+	}
 	if env, found := os.lookup_env("CHUD_GEMM_MIN_B", context.temp_allocator); found {
 		if v, v_ok := strconv.parse_int(env); v_ok && v >= 2 {
 			qb.gemm_min_batch = u32(v)
@@ -623,6 +629,16 @@ avx2_exl3_gemm_cols :: proc(
 	)
 }
 
+// Smallest batch routed to exl3_gemm_* (decodes each trellis tile once per 32 tokens; exl3_gemv4 decodes it
+// once per 4). 0 = never. Env CHUD_EXL3_GEMM_MIN_B overrides (read in backend_init).
+exl3_gemm_min_batch: u32 = 32
+EXL3_GEMM_BT :: 32
+// exl3_gemm runs one workgroup per 128 rows x 32 tokens (x split_k), each walking its whole K range, so with
+// few workgroups it is latency-bound and loses to exl3_gemv4 (2048x2048: 0.16 ms vs 0.07 ms at B=16).
+// --test-exl3 timing: it wins from ~32 workgroups up (1.4-1.7x at B=256).
+EXL3_GEMM_MIN_WGS :: 32
+exl3_gemm_force := false // tests/benchmarks: ignore EXL3_GEMM_MIN_WGS
+
 gpu_exl3_matmul :: proc(
 	ctx: ^cvk.Context,
 	cmd: vk.CommandBuffer,
@@ -640,10 +656,14 @@ gpu_exl3_matmul :: proc(
 	split_k: u32 = 1,
 	out_rows: u32 = 0, // optional prefix row count (multiple of 128, split_k==1) keeping full trellis stride `rows`
 ) -> bool {
-	// Single fused Wave32 EXL3 dispatch: input WHT128(X*suh) + trellis GEMV/GEMV4 + output WHT128*(svh/128)
-	use_nb4 := batch_size > 1
+	// Single fused Wave32 EXL3 dispatch: input WHT128(X*suh) + trellis GEMV/GEMV4/GEMM + output WHT128*(svh/128)
+	disp_rows := out_rows if (out_rows > 0 && out_rows < rows && split_k == 1) else rows
+	gemm_wgs := (disp_rows / 128) * ((batch_size + EXL3_GEMM_BT - 1) / EXL3_GEMM_BT) * split_k
+	use_gemm := exl3_gemm_min_batch > 0 && batch_size >= exl3_gemm_min_batch && (gemm_wgs >= EXL3_GEMM_MIN_WGS || exl3_gemm_force)
+	use_nb4 := !use_gemm && batch_size > 1
 	cb_str := "mul1" if cb == .MUL1 else "mcg"
-	sh_name := fmt.tprintf("%s_k%d_%s", "exl3_gemv4" if use_nb4 else "exl3_gemv", ka, cb_str)
+	kernel := "exl3_gemm" if use_gemm else ("exl3_gemv4" if use_nb4 else "exl3_gemv")
+	sh_name := fmt.tprintf("%s_k%d_%s", kernel, ka, cb_str)
 	p_gemv, g_ok := cvk.get_pipeline(ctx, sh_name, 5, 6 * size_of(u32), true)
 	if !g_ok do return false
 
@@ -663,9 +683,8 @@ gpu_exl3_matmul :: proc(
 		scale      = scale,
 		split_k    = split_k,
 	}
-	nb: u32 = 4 if use_nb4 else 1
+	nb: u32 = EXL3_GEMM_BT if use_gemm else (4 if use_nb4 else 1)
 	gy := (batch_size + nb - 1) / nb
-	disp_rows := out_rows if (out_rows > 0 && out_rows < rows && split_k == 1) else rows
 	out_sl := part_sl if split_k > 1 else y_sl
 	gm_bufs := [5]cvk.Buffer_Slice{trellis_sl, x_sl, suh_sl, svh_sl, out_sl}
 	if !cvk.cmd_dispatch(ctx, cmd, p_gemv, gm_bufs[:], &ep, size_of(Exl3_Push), disp_rows / 128, gy, split_k) do return false

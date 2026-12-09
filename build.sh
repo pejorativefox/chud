@@ -47,16 +47,19 @@ for src in shaders/*.comp; do
             shader_count=$((shader_count + 1))
         done
     fi
-    if [[ "$base" == "exl3_gemv" ]]; then
+    # exl3_gemv -> exl3_gemv_k*_* (1 token/workgroup) and exl3_gemv4_k*_* (4 tokens);
+    # exl3_gemm -> exl3_gemm_k*_* (32 tokens, prefill). Both include shaders/exl3_common.glsl.
+    if [[ "$base" == "exl3_gemv" || "$base" == "exl3_gemm" ]]; then
+        if [[ "$base" == "exl3_gemv" ]]; then nb_pairs=("exl3_gemv:1" "exl3_gemv4:4"); else nb_pairs=("exl3_gemm:32"); fi
         for cb in "mcg:1" "mul1:2"; do
             cbname="${cb%%:*}"
             cbid="${cb#*:}"
             for ka in 2 3 4 6 8; do
-                for nb_pair in "exl3_gemv:1" "exl3_gemv4:4"; do
+                for nb_pair in "${nb_pairs[@]}"; do
                     vname="${nb_pair%%:*}"
                     nb="${nb_pair#*:}"
                     outv="shaders/spv/${vname}_k${ka}_${cbname}.spv"
-                    if [[ ! -f "$outv" || "$src" -nt "$outv" ]]; then
+                    if [[ ! -f "$outv" || "$src" -nt "$outv" || "shaders/exl3_common.glsl" -nt "$outv" ]]; then
                         glslangValidator -V --target-env vulkan1.3 -Ishaders -DEXL3_KA=${ka} -DEXL3_HALF=0 -DEXL3_CB=${cbid} -DEXL3_NB=${nb} "$src" -o "$outv"
                     fi
                     shader_count=$((shader_count + 1))

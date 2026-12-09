@@ -93,6 +93,7 @@ parse_args :: proc() -> CLI_Args {
 		}
 		profile_apply_env(&p)
 		a = p.args
+		a.serve = false // decided below: serve unless --prompt (or an explicit --serve)
 		from_profile = true
 		break
 	}
@@ -752,10 +753,10 @@ run_model_qwen4 :: proc(
 }
 
 run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
-	fmt.println("=== [test-exl3] EXL3 Wave32 GPU vs Zen 3 AVX2 Parity (K=2,3,4,6,8 x mcg/mul1 x B=1,2,4,7) ===")
+	fmt.println("=== [test-exl3] EXL3 Wave32 GPU vs Zen 3 AVX2 Parity (K=2,3,4,6,8 x mcg/mul1 x B=1,2,4,7,8,33,64 x split_k=1,2) ===")
 	ROWS :: 256
 	COLS :: 512
-	MAX_B :: 7
+	MAX_B :: 64
 
 	// Deterministic pseudo-random helper
 	rng_state: u64 = 0x5EED1234CAFEBABE
@@ -813,7 +814,12 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 
 	ks  := [5]int{2, 3, 4, 6, 8}
 	cbs := [2]quant.Exl3_Codebook{.MCG, .MUL1}
-	bs  := [4]int{1, 2, 4, 7}
+	// B=1 gemv, 2..7 gemv4, >= 8 gemm (33: a partial second 32-token tile). These shapes are too small for
+	// the routing heuristic to pick exl3_gemm, so force it.
+	bs  := [7]int{1, 2, 4, 7, 8, 33, 64}
+	saved_min_b := quant.exl3_gemm_min_batch
+	quant.exl3_gemm_min_batch = 8
+	quant.exl3_gemm_force = true
 	all_pass := true
 
 	for cb in cbs {
@@ -838,6 +844,7 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 					ROWS, COLS, 0, ROWS / 128, batch_b, ka, cb, 1.0, false,
 				)
 
+				for split_k in u32(1) ..= 2 {
 				cvk.reset_descriptor_pool(ctx)
 				cmd, cok := cvk.begin_compute(ctx)
 				if !cok { cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false }
@@ -845,7 +852,7 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 					ctx, cmd,
 					cvk.buffer_full_slice(&t_buf), cvk.buffer_full_slice(&suh_buf), cvk.buffer_full_slice(&svh_buf),
 					cvk.buffer_full_slice(&x_buf), cvk.buffer_full_slice(&xh_buf), cvk.buffer_full_slice(&y_buf),
-					ROWS, COLS, u32(batch_b), ka, cb, 1.0, false,
+					ROWS, COLS, u32(batch_b), ka, cb, 1.0, false, split_k,
 				) {
 					cvk.destroy_buffer(ctx, &t_buf); delete(trellis); return false
 				}
@@ -858,6 +865,7 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 					e := abs(y_gpu[i] - y_cpu[i])
 					if e > worst_err do worst_err = e
 				}
+				}
 			}
 			ok_k := worst_err < 1e-3
 			if !ok_k do all_pass = false
@@ -867,10 +875,80 @@ run_test_exl3 :: proc(ctx: ^cvk.Context) -> bool {
 			delete(trellis)
 		}
 	}
+	quant.exl3_gemm_min_batch = saved_min_b
+	quant.exl3_gemm_force = false
 	if all_pass {
 		fmt.println("[PASS] All EXL3 Wave32 GPU vs Zen 3 AVX2 kernels verified!")
 	}
+	if all_pass && !bench_exl3_kernels(ctx) do return false
 	return all_pass
+}
+
+// Wall-clock exl3_gemv4 vs exl3_gemm on prefill-sized shapes (random K=3 mcg trellis, 20 back-to-back dispatches).
+bench_exl3_kernels :: proc(ctx: ^cvk.Context) -> bool {
+	fmt.println("=== [test-exl3] prefill kernel timing: exl3_gemv4 vs exl3_gemm (K=3 mcg) ===")
+	Shape :: struct { rows, cols: u32, name: string }
+	shapes := [?]Shape{
+		{2048, 2048, "2048x2048 (dense proj)"},
+		{8192, 2048, "8192x2048 (wide in-proj)"},
+		{2048, 4096, "2048x4096 (out-proj)"},
+		{512, 2048, "512x2048 (expert gate/up)"},
+		{2048, 512, "2048x512 (expert down)"},
+	}
+	batches := [?]u32{16, 32, 48, 64, 128, 256}
+	ITERS :: 20
+	KA :: 3
+	saved := quant.exl3_gemm_min_batch
+	defer quant.exl3_gemm_min_batch = saved
+
+	for sh in shapes {
+		n_u32 := (sh.rows / 16) * (sh.cols / 16) * 8 * KA
+		maxb := batches[len(batches) - 1]
+		t_buf, ok1 := cvk.create_buffer(ctx, vk.DeviceSize(n_u32 * 4), .VRAM_LOCAL)
+		x_buf, ok2 := cvk.create_buffer(ctx, vk.DeviceSize(maxb * sh.cols * 4), .VRAM_LOCAL)
+		y_buf, ok3 := cvk.create_buffer(ctx, vk.DeviceSize(maxb * sh.rows * 4), .VRAM_LOCAL)
+		s_buf, ok4 := cvk.create_buffer(ctx, vk.DeviceSize(max(sh.rows, sh.cols) * 2), .VRAM_LOCAL)
+		defer { cvk.destroy_buffer(ctx, &t_buf); cvk.destroy_buffer(ctx, &x_buf); cvk.destroy_buffer(ctx, &y_buf); cvk.destroy_buffer(ctx, &s_buf) }
+		if !(ok1 && ok2 && ok3 && ok4) do return false
+		// Contents only need to be finite: fill with a repeating pattern (fp16 0x3C00 = 1.0 for suh/svh).
+		{
+			host := make([]u32, int(max(n_u32, maxb * max(sh.rows, sh.cols))))
+			defer delete(host)
+			st: u32 = 0x9E3779B9
+			for i in 0 ..< n_u32 { st ~= st << 13; st ~= st >> 17; st ~= st << 5; host[i] = st }
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&t_buf), raw_data(host), t_buf.size) do return false
+			for i in 0 ..< maxb * sh.cols do host[i] = transmute(u32)f32(0.01 * f32(i % 97) - 0.48)
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&x_buf), raw_data(host), x_buf.size) do return false
+			for i in 0 ..< max(sh.rows, sh.cols) / 2 do host[i] = 0x3C003C00
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&s_buf), raw_data(host), s_buf.size) do return false
+		}
+		s_sl := cvk.buffer_full_slice(&s_buf)
+		for b in batches {
+			ms: [3]f64 // gemv4, gemm (forced), default routing
+			for kernel in 0 ..< 3 {
+				quant.exl3_gemm_min_batch = 0 if kernel == 0 else (1 if kernel == 1 else saved)
+				if kernel == 1 do quant.exl3_gemm_force = true
+				defer quant.exl3_gemm_force = false
+				for rep in 0 ..< 2 { // rep 0 warms up (pipeline creation)
+					cvk.reset_descriptor_pool(ctx)
+					cmd, cok := cvk.begin_compute(ctx)
+					if !cok do return false
+					t0 := time.tick_now()
+					for _ in 0 ..< ITERS {
+						if !quant.gpu_exl3_matmul(ctx, cmd, cvk.buffer_full_slice(&t_buf), s_sl, s_sl,
+							cvk.buffer_full_slice(&x_buf), {}, cvk.buffer_full_slice(&y_buf), sh.rows, sh.cols, b, KA, .MCG) {
+							return false
+						}
+						cvk.cmd_compute_barrier(cmd)
+					}
+					if !cvk.end_and_submit_compute(ctx) do return false
+					ms[kernel] = time.duration_milliseconds(time.tick_since(t0)) / ITERS
+				}
+			}
+			fmt.printf("  %-26s B=%3d  gemv4 %7.3f ms  gemm %7.3f ms  (%.2fx)  routed %7.3f ms\n", sh.name, b, ms[0], ms[1], ms[0] / ms[1], ms[2])
+		}
+	}
+	return true
 }
 
 run_test_gguf :: proc(path: string, prompt: string) -> bool {

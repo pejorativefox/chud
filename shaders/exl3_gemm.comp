@@ -1,0 +1,164 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+
+// Batched Wave32 EXL3 trellis GEMM for prefill (B >= ~8 tokens):
+//   Y[b, n] = WHT128(WHT128(X[b, :] * suh[:]) * W_hat[:, :]) * (svh[n] / 128.0) * scale  (+ Y[b, n] if add_to_y)
+//
+// exl3_gemv4 decodes every trellis tile once per 4 tokens, so a 256-token prefill batch decodes each
+// weight 64 times. Here a workgroup owns 128 output cols x EXL3_BT tokens and decodes each tile once:
+//   per 128-row K-block: 8 waves transform 4 tokens each into xs (WHT128(X*suh), fp32),
+//   then, per half K-block (64 rows), decode 4 k-tiles x 8 n-tiles of fp16 weights into ws
+//   (packed (k, k+1) pairs) and every lane accumulates 4 tokens x 4 cols (cols j*32 + lane).
+// That col layout is exactly exl3_fwht128's, so the output WHT128 runs on the accumulators in registers.
+//
+// Same bindings, push constants, split-K partial layout and numerics as exl3_gemv.comp
+// (fp16 decoded weights, fp32 activations and accumulation; only the summation order differs).
+//
+// Compile-time macros: EXL3_KA, EXL3_HALF, EXL3_CB as in exl3_gemv.comp.
+// Dispatch: gx = rows / 128, gy = (batch_size + 31) / 32, gz = split_k. Workgroup: 32 x 8 = 256 threads.
+#ifndef EXL3_KA
+#define EXL3_KA 3
+#endif
+#ifndef EXL3_HALF
+#define EXL3_HALF 0
+#endif
+#ifndef EXL3_CB
+#define EXL3_CB 1
+#endif
+
+#define EXL3_BT 32 // tokens per workgroup (8 waves x 4)
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TrellisBuf { uint      w[]; } TRELLIS;
+layout(set = 0, binding = 1) readonly buffer InXBuf     { float     x[]; } X;
+layout(set = 0, binding = 2) readonly buffer InSuhBuf   { float16_t s[]; } SUH;
+layout(set = 0, binding = 3) readonly buffer InSvhBuf   { float16_t s[]; } SVH;
+layout(set = 0, binding = 4)          buffer OutYBuf    { float     y[]; } Y;
+
+layout(push_constant) uniform Exl3GemvPush {
+    uint  rows;       // N (output dim, multiple of 128)
+    uint  cols;       // K (input dim, multiple of 128)
+    uint  batch_size;
+    uint  add_to_y;
+    float scale;
+    uint  split_k;    // 1 = normal; >1 = gz in 0..split_k-1 writes partial to Y[gz*batch_size*rows + ...]
+} pc;
+
+#include "exl3_common.glsl"
+
+// WHT128(X * suh) of the current 128-row K-block for the workgroup's 32 tokens (16 KiB).
+shared float xs[EXL3_BT][128];
+// Decoded weights for half a K-block: ws[kp][n] = packHalf2x16(W[2kp][n], W[2kp+1][n]), kp in 0..31.
+// Row stride 129 keeps the 4 lanes that share a column (different kp) off the same LDS bank. (16.1 KiB)
+const uint WS_STRIDE = 129u;
+shared uint ws[32 * WS_STRIDE];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint sg   = gl_LocalInvocationID.y; // 0..7
+    const uint nblk = gl_WorkGroupID.x;       // 0 .. rows/128 - 1
+    const uint bt0  = gl_WorkGroupID.y * uint(EXL3_BT);
+    const uint gz   = gl_WorkGroupID.z;       // 0 .. split_k - 1
+
+    const uint n_ntiles    = pc.rows >> 4u;
+    const uint n_kblks     = pc.cols >> 7u;
+    const uint kblks_per_z = (n_kblks + pc.split_k - 1u) / pc.split_k;
+    const uint kblk_begin  = gz * kblks_per_z;
+    const uint kblk_end    = min(kblk_begin + kblks_per_z, n_kblks);
+    const uint tn0         = nblk * 8u;
+    const uint r0          = (lane & 3u) * 2u; // 0, 2, 4, 6
+    const uint c0          = lane >> 2u;       // 0..7
+
+    // This wave's tokens: tw0 .. tw0+3 (local rows of xs)
+    const uint tw0 = sg * 4u;
+
+    // Decode assignment: wave sg decodes k-tile (sg >> 1) of the half, n-tiles (sg & 1) * 4 .. +3
+    const uint dec_tkl = sg >> 1u;
+    const uint dec_ti0 = (sg & 1u) * 4u;
+    const uint dec_kp  = dec_tkl * 8u + (r0 >> 1u); // ((dec_tkl * 16) + r0) / 2
+
+    float acc[4][4]; // [token tw0 + t][col j * 32 + lane]
+    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[t][j] = 0.0;
+    }
+
+    for (uint kblk = kblk_begin; kblk < kblk_end; ++kblk) {
+        const uint k0 = kblk * 128u;
+        barrier(); // all reads of xs / ws from the previous K-block are done
+
+        // Input transform: WHT128(X * suh) for this wave's 4 tokens (zeros past the batch).
+        float suh_v[4];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) suh_v[i] = float(SUH.s[k0 + i * 32u + lane]);
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            const uint b = bt0 + tw0 + t;
+            float xv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                xv[i] = (b < pc.batch_size) ? X.x[b * pc.cols + k0 + i * 32u + lane] * suh_v[i] : 0.0;
+            }
+            exl3_fwht128(xv, lane);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) xs[tw0 + t][i * 32u + lane] = xv[i];
+        }
+
+        [[unroll]] for (uint half_k = 0u; half_k < 2u; ++half_k) {
+            if (half_k == 1u) barrier(); // reads of the first half's ws are done
+
+            // Decode 4 k-tiles x 8 n-tiles (64 x 128 weights) of this half, once for all 32 tokens.
+            const uint tk = kblk * 8u + half_k * 4u + dec_tkl;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                const uint ti = dec_ti0 + q;
+                uint st[8];
+                exl3_lane_states((tk * n_ntiles + tn0 + ti) * EXL3_TILE_U32, lane, st);
+                const uint n = ti * 16u + c0;
+                ws[dec_kp * WS_STRIDE + n]             = packFloat2x16(exl3_cb2(st[0], st[1]));
+                ws[(dec_kp + 4u) * WS_STRIDE + n]      = packFloat2x16(exl3_cb2(st[2], st[3]));
+                ws[dec_kp * WS_STRIDE + n + 8u]        = packFloat2x16(exl3_cb2(st[4], st[5]));
+                ws[(dec_kp + 4u) * WS_STRIDE + n + 8u] = packFloat2x16(exl3_cb2(st[6], st[7]));
+            }
+            barrier(); // ws (and, for the first half, xs) are complete
+
+            const uint kx = half_k * 64u;
+            for (uint kp = 0u; kp < 32u; ++kp) {
+                vec2 w[4];
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    w[j] = vec2(unpackFloat2x16(ws[kp * WS_STRIDE + j * 32u + lane]));
+                }
+                const uint kk = kx + 2u * kp;
+                [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                    const vec2 xv = vec2(xs[tw0 + t][kk], xs[tw0 + t][kk + 1u]);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[t][j] += dot(w[j], xv);
+                }
+            }
+        }
+    }
+
+    // Output WHT128 + svh / 128 * scale, straight from the accumulators (lane holds cols j*32 + lane).
+    const float inv128_sc = pc.scale * (1.0 / 128.0);
+    const uint n0 = nblk * 128u;
+    float svh_v[4];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) svh_v[j] = float(SVH.s[n0 + j * 32u + lane]);
+    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+        const uint b = bt0 + tw0 + t;
+        if (b < pc.batch_size) { // uniform across the wave
+            float v[4];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) v[j] = acc[t][j];
+            exl3_fwht128(v, lane);
+            const uint y0 = (gz * pc.batch_size + b) * pc.rows + n0;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint idx = j * 32u + lane;
+                const float val = v[j] * svh_v[j] * inv128_sc;
+                if (pc.add_to_y != 0u) {
+                    Y.y[y0 + idx] += val;
+                } else {
+                    Y.y[y0 + idx] = val;
+                }
+            }
+        }
+    }
+}
