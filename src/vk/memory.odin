@@ -140,6 +140,9 @@ Slab_Allocator :: struct {
 	slabs:      [dynamic]Buffer,
 	cursors:    [dynamic]vk.DeviceSize,
 	total_used: vk.DeviceSize,
+	// Bytes the owner still expects to allocate (0 = unknown). When set, a new slab is only as large as what
+	// remains, so the last slab is not a full slab_bytes block that is mostly unused.
+	reserve:    vk.DeviceSize,
 }
 
 slab_init :: proc(pool: Memory_Pool, slab_bytes := DEFAULT_SLAB_BYTES) -> Slab_Allocator {
@@ -169,6 +172,7 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 			off := a.cursors[i]
 			a.cursors[i] += aligned
 			a.total_used += aligned
+			a.reserve -= min(a.reserve, aligned)
 			m := rawptr(uintptr(a.slabs[i].mapped) + uintptr(off)) if a.slabs[i].mapped != nil else nil
 			da := (a.slabs[i].device_addr + vk.DeviceAddress(off)) if a.slabs[i].device_addr != 0 else 0
 			return Buffer_Slice{buf = a.slabs[i].handle, offset = off, range = req, mapped = m, device_addr = da}, true
@@ -176,6 +180,7 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 	}
 
 	new_sz := max(a.slab_bytes, aligned)
+	if a.reserve > 0 do new_sz = max(min(a.slab_bytes, a.reserve), aligned)
 	buf, buf_ok := create_buffer(ctx, new_sz, a.pool)
 	if !buf_ok {
 		return slice, false
@@ -183,6 +188,7 @@ slab_alloc :: proc(ctx: ^Context, a: ^Slab_Allocator, size: vk.DeviceSize) -> (s
 	append(&a.slabs, buf)
 	append(&a.cursors, aligned)
 	a.total_used += aligned
+	a.reserve -= min(a.reserve, aligned)
 	return Buffer_Slice{buf = buf.handle, offset = 0, range = req, mapped = buf.mapped, device_addr = buf.device_addr}, true
 }
 

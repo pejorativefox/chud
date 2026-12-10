@@ -522,6 +522,12 @@ moe_cache_init :: proc(
 	}
 
 	mc.slab_alloc = cvk.slab_init(slab_pool, slab_sz)
+	// Size the last slab to what is left: otherwise the configured budget is rounded up to whole 512 MiB slabs
+	// (a 3712 MiB cache took 4096 MiB of VRAM).
+	for ti in 0 ..< mc.num_tiers {
+		aligned := (mc.tiers[ti].slot_bytes + cvk.POOL_ALIGN - 1) & ~(cvk.POOL_ALIGN - 1)
+		mc.slab_alloc.reserve += vk.DeviceSize(tier_slots[ti]) * aligned
+	}
 	mc.slots = make([]Cache_Slot, num_slots + mc.ephem_slots)
 	mc.lookup = make(map[Expert_Key]int, num_slots * 2)
 	mc.freq = make(map[Expert_Key]u16, num_slots * 4)

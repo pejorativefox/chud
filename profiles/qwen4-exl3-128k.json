@@ -12,6 +12,7 @@
   "port": 8095,
   "ctx_size": 131072,
   "moe_cache_mib": 3712,
+  "prefill_chunk": 512,
   "mtp": 3,
   "threads": 8,
   "temp": 1.0,
