@@ -241,7 +241,7 @@ MoE_Cache :: struct {
 	small_b_promo:     int,
 	fused_small_b:     bool, // BDA-unified grouped gate/up/down dispatches for B < 8 (env CHUD_FUSED_MOE=0 disables)
 	split_dma:         bool, // submit resident hits before promo copy+DMA (env CHUD_MOE_SPLIT_DMA=0 disables)
-	// GPU-routed resident hits for 2 <= B <= 4 (env CHUD_GPU_ROUTE=1 enables): moe_route_plan + an indirect hits cmd
+	// GPU-routed resident hits for 2 <= B <= 4 (default on; env CHUD_GPU_ROUTE=0 disables): moe_route_plan + an indirect hits cmd
 	// run right after the dense cmd; the CPU only does bookkeeping, promotions and misses. slot_map mirrors `lookup`.
 	gpu_route:         bool,
 	slot_map:          []i32,      // [SLOT_MAP_LAYERS * 256] slot index of (layer, expert), -1 = not cached
@@ -336,7 +336,7 @@ moe_cache_init :: proc(
 	if env, found := os.lookup_env("CHUD_FUSED_MOE", context.temp_allocator); found {
 		mc.fused_small_b = env != "0"
 	}
-	mc.gpu_route = false
+	mc.gpu_route = true
 	if env, found := os.lookup_env("CHUD_GPU_ROUTE", context.temp_allocator); found {
 		mc.gpu_route = env != "0"
 		fmt.printf("[moe] GPU-routed small-B hits = %v (CHUD_GPU_ROUTE)\n", mc.gpu_route)
