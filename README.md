@@ -215,6 +215,13 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `CHUD_GEMV4` | `1` | Weight-reusing 4-token `gemv4_*` kernels for `2 <= B < gemm_min_batch` |
 | `CHUD_GEMM_MIN_B` | `8` | Batch threshold switching from `gemv4_*` to `B_TILE=32` `gemm_*` |
 | `CHUD_EXL3_GEMM_MIN_B` | `32` | EXL3 GPU: smallest batch for `exl3_gemm_*` (decodes each trellis tile once per 32 tokens; also needs >= 32 workgroups). `0` = always `exl3_gemv4_*` |
+| `CHUD_PLE_PREFETCH` | `1` | Async `MADV_WILLNEED` prefetch of the prompt's PLE table pages during prefill |
+| `CHUD_PREFILL_TS` | `0` | Prefill GPU timestamps in `--bench`: `1` = busy/idle + dense/MoE split per chunk, `2` = also a per-kernel table |
+| `CHUD_PREFIX_CACHE` | `1` | Persistent system-prompt checkpoints (`--serve`, Qwen4). `0` disables |
+| `CHUD_PREFIX_CACHE_DIR` | `~/.cache/chud/prefix` | Where checkpoints are saved (a subfolder per model + KV format). Empty = RAM only. Honors `XDG_CACHE_HOME` |
+| `CHUD_PREFIX_CACHE_MIB` | `1536` | RAM budget for checkpoints (least recently used dropped first; reloaded from disk on demand) |
+| `CHUD_PREFIX_DISK_MIB` | `16384` | Disk budget for checkpoint files (least recently used removed first) |
+| `CHUD_PREFIX_CKPT_INTERVAL` | `4096` | Extra checkpoint every N tokens inside a long system block |
 | `CHUD_EXL3_CPU_WIDE_MIN_B` | `5` | EXL3 CPU misses: smallest batch that decodes each tile once per 32 tokens (16 for codebooks without an AVX2 decoder). `0` = always the 1-4 token kernels |
 
 ---
@@ -278,7 +285,8 @@ A 35B MoE model + 11 GB N-gram PLE table cannot fit in 8 GB of VRAM, so `chud` s
 
 ### Speculative Decoding & Multi-Turn Serving
 - **Multi-Token Prediction (`blk.40`, `src/model/qwen4_mtp.odin`):** Drafts `K=3` tokens via `blk.40` (with a dedicated 128 MiB `Q4_K` MoE cache), verifies all `K+1 = 4` tokens in one batched trunk pass using lossless Leviathan rejection sampling (or exact greedy match), fuses GPU recurrent state rollback + `idx_raw_ring` restore into one submit (`~0.2 ms`), and **merges accepted-draft `blk.40` catch-up into the next step's `draft d=0`** as a single causal pass (`catchup = 0.0 ms`).
-- **3-Level Prefix Cache (`src/server/http_server.odin`):** Maintains `live_tokens` (0 ms exact append), `prev_prompt_snap` (~4 ms host snapshot restore, immune to assistant re-encoding drift), and `sys_snap` (~4 ms static system+tools restore for fast branching).
+- **3-Level Prefix Cache (`src/server/http_server.odin`):** Maintains `live_tokens` (0 ms exact append), `prev_prompt_snap` (~4 ms host snapshot restore, immune to assistant re-encoding drift), and a persistent tree of system-prompt checkpoints (`src/server/prefix_cache.odin`).
+- **Persistent System-Prompt Cache:** DeltaNet layers can only resume from a saved recurrent state, so the server checkpoints the leading system block (chud's effort + tools header, each system message, and every 4096 tokens) as it prefills it: the state blob (~63 MiB) plus the attention KV segment since the previous checkpoint. Any later request restores the deepest checkpoint matching its prompt and prefills only the rest, so several clients (e.g. `pi` and `opencode`) each keep their system prompt cached, and an edit near the end of a system prompt (date, working directory) re-processes only from the last checkpoint before it. Checkpoints are written to `~/.cache/chud/prefix` and survive restarts. Changing the reasoning effort changes the first system tokens, so each effort level caches separately.
 
 ---
 

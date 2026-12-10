@@ -1853,7 +1853,7 @@ qwen4_snapshot_destroy :: proc(snap: ^Qwen4_State_Snapshot) {
 	delete(snap.mtp_pending_h)
 	delete(snap.mtp_idx_ring)
 	delete(snap.logits_last)
-	snap.valid = false
+	snap^ = {} // clear the freed slices too: qwen4_save_snapshot reuses any buffer whose length is non-zero
 }
 
 qwen4_save_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, tokens: []u32, snap: ^Qwen4_State_Snapshot) -> bool {

@@ -47,10 +47,10 @@ Server_State :: struct {
 	// 3-level prefix cache for Qwen4 multi-turn agent sessions:
 	//   L1: live_tokens (0 ms, append-only exact match)
 	//   L2: prev_prompt_snap (~4 ms, pre-generation-prompt boundary -> hits on assistant drift AND post-abort user steering!)
-	//   L3: sys_snap (~4 ms, static system + tools header -> fast /new or branch!)
+	//   L3: pcache (persistent checkpoints inside each client's leading system block, see prefix_cache.odin)
 	live_tokens:      [dynamic]u32,
 	prev_prompt_snap: model.Qwen4_State_Snapshot,
-	sys_snap:         model.Qwen4_State_Snapshot,
+	pcache:           Prefix_Cache,
 	req_counter:      u64,
 }
 
@@ -298,7 +298,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	defer chat_request_destroy(&req)
 
 	model_name := req.model if len(req.model) > 0 else st.cfg.model_alias
-	prompt_ids, sys_prefix_len, pre_gen_prefix_len, thinking_open, effort := encode_qwen_chat_prompt(
+	prompt_ids, sys_prefix_len, pre_gen_prefix_len, thinking_open, effort, sys_marks := encode_qwen_chat_prompt(
 		st.tok, &req, st.cfg.is_qwen4, st.cfg.default_reasoning_effort,
 	)
 	defer delete(prompt_ids)
@@ -317,7 +317,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	telemetry.request_begin(len(prompt_ids), effort, len(req.tools_raw_json), req.stream)
 	defer telemetry.request_abandon("killed" if model.abort_requested() else "error")
 
-	// 1. Prefill with 3-level Prefix Cache (L1 live -> L2 prev_prompt_snap -> L3 sys_snap -> Cold reset)
+	// 1. Prefill with 3-level Prefix Cache (L1 live -> L2 prev_prompt_snap -> L3 pcache checkpoint -> Cold reset)
 	t_pre := time.now()
 	cached_prefix := 0
 	new_prefill_toks := 0
@@ -341,33 +341,59 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			cached_prefix = len(st.live_tokens)
 			cur_pos = cached_prefix
 			telemetry.request_cache("prev", cached_prefix)
-		} else if st.sys_snap.valid && len(prompt_ids) > len(st.sys_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.sys_snap.tokens)], st.sys_snap.tokens[:]) {
-			// L3 hit: restore system+tools snapshot (~4 ms)
-			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.sys_snap) {
-				send_error_json(sock, 500, "Internal Server Error", "System snapshot restore failed")
-				return
-			}
-			clear(&st.live_tokens)
-			append(&st.live_tokens, ..st.sys_snap.tokens[:])
-			cached_prefix = len(st.live_tokens)
-			cur_pos = cached_prefix
-			telemetry.request_cache("sys", cached_prefix)
 		} else {
-			// Cold reset
-			if !model.qwen4_reset_state(st.ctx, q4) {
-				send_error_json(sock, 500, "Internal Server Error", "State reset failed")
-				return
-			}
+			// L3: deepest system-block checkpoint matching this prompt (RAM or disk), else cold.
+			use_pc := st.pcache.enabled && sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids)
+			node: ^Prefix_Node
+			if use_pc do node = pc_lookup(&st.pcache, prompt_ids, sys_prefix_len)
+			// Positions from the restore point on are about to be rewritten, so the L2 snapshot (another
+			// prompt's turn boundary, whose KV lives in the same buffers) can no longer be trusted.
+			model.qwen4_snapshot_destroy(&st.prev_prompt_snap)
 			clear(&st.live_tokens)
-			telemetry.request_cache("cold", 0)
-			if sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids) {
-				if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[:sys_prefix_len], 0, compute_last_logits = false) {
-					send_error_json(sock, 500, "Internal Server Error", "System prefix prefill failed")
+			if node != nil {
+				t_rs := time.now()
+				if pc_restore(&st.pcache, st.ctx, q4, node) {
+					fmt.printf("[prefix] restored %d/%d system tokens in %.0f ms\n", node.pos, sys_prefix_len, time.duration_milliseconds(time.since(t_rs)))
+				} else {
+					fmt.eprintln("[prefix] restore failed; prefilling from scratch")
+					node = nil
+				}
+			}
+			if node != nil {
+				append(&st.live_tokens, ..prompt_ids[:node.pos])
+				cached_prefix = node.pos
+				cur_pos = node.pos
+				telemetry.request_cache("sys", cached_prefix)
+			} else {
+				if !model.qwen4_reset_state(st.ctx, q4) {
+					send_error_json(sock, 500, "Internal Server Error", "State reset failed")
 					return
 				}
-				_ = model.qwen4_save_snapshot(st.ctx, q4, prompt_ids[:sys_prefix_len], &st.sys_snap)
-				append(&st.live_tokens, ..prompt_ids[:sys_prefix_len])
-				cur_pos = sys_prefix_len
+				telemetry.request_cache("cold", 0)
+			}
+			if use_pc {
+				// Prefill the rest of the system block checkpoint by checkpoint.
+				parent := node
+				n_saved := 0
+				save_ms: f64 = 0
+				for t in pc_targets(&st.pcache, sys_marks, cur_pos, sys_prefix_len) {
+					if !model.qwen4_prefill(st.ctx, st.qb, st.pool, q4, prompt_ids[cur_pos:t], u32(cur_pos), compute_last_logits = false) {
+						send_prefill_error(sock)
+						return
+					}
+					append(&st.live_tokens, ..prompt_ids[cur_pos:t])
+					cur_pos = t
+					t_sv := time.now()
+					if n := pc_insert(&st.pcache, st.ctx, q4, prompt_ids[:t], parent); n != nil {
+						parent = n
+						n_saved += 1
+					}
+					save_ms += time.duration_milliseconds(time.since(t_sv))
+				}
+				if n_saved > 0 {
+					fmt.printf("[prefix] saved %d checkpoint(s) up to %d tokens in %.0f ms | cache: %d nodes, ram %d MiB, disk %d MiB\n",
+						n_saved, sys_prefix_len, save_ms, len(st.pcache.nodes), st.pcache.ram_bytes >> 20, st.pcache.disk_bytes >> 20)
+				}
 			}
 		}
 

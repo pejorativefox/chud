@@ -505,14 +505,17 @@ emit_tool_calls_xml :: proc(tok: ^tokenizer.Tokenizer, tcs: []Tool_Call_Info, ou
 
 // Render OpenAI messages + tools directly to Qwen4 (or Qwen3.5) token IDs with allow_special=false on payloads.
 // Returns `tokens` and `sys_prefix_len` (end of static system + tools header for snapshot caching).
+// `sys_marks` (temp-allocated) lists the end of chud's header block and of every leading system message
+// (the last one is `sys_prefix_len`): checkpoint positions for the prefix cache.
 encode_qwen_chat_prompt :: proc(
 	tok: ^tokenizer.Tokenizer,
 	req: ^Chat_Request,
 	is_qwen4: bool,
 	default_effort := "high",
 	allocator := context.allocator,
-) -> (tokens: []u32, sys_prefix_len: int, pre_gen_prefix_len: int, thinking_open: bool, effort: string) {
+) -> (tokens: []u32, sys_prefix_len: int, pre_gen_prefix_len: int, thinking_open: bool, effort: string, sys_marks: []int) {
 	out := make([dynamic]u32, 0, 4096, allocator)
+	marks := make([dynamic]int, 0, 8, context.temp_allocator)
 
 	effort = resolve_qwen4_effort(req, default_effort)
 	thinking_open = (effort != "off")
@@ -605,6 +608,7 @@ encode_qwen_chat_prompt :: proc(
 	}
 
 	sys_prefix_len = len(out)
+	if sys_prefix_len > 0 do append(&marks, sys_prefix_len)
 	in_leading_sys := true
 
 	for oi, pos_i in ordered {
@@ -624,6 +628,7 @@ encode_qwen_chat_prompt :: proc(
 			tokenizer.encode_into(tok, "\n", &out, allow_special = false)
 			if in_leading_sys {
 				sys_prefix_len = len(out)
+				append(&marks, sys_prefix_len)
 			}
 		case "assistant":
 			tokenizer.encode_special(tok, "<|im_start|>", &out)
@@ -668,7 +673,7 @@ encode_qwen_chat_prompt :: proc(
 		tokenizer.encode_special(tok, "</think>", &out)
 	}
 
-	return out[:], sys_prefix_len, pre_gen_prefix_len, thinking_open, effort
+	return out[:], sys_prefix_len, pre_gen_prefix_len, thinking_open, effort, marks[:]
 }
 
 // --- Streaming <think> / <tool_call> XML parser + UTF-8 accumulator ---

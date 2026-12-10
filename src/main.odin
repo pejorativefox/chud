@@ -626,10 +626,13 @@ run_model_qwen4 :: proc(
 			q4          = &m,
 			live_tokens = make([dynamic]u32, 0, 8192),
 		}
+		// Persistent system-prompt checkpoints, keyed by everything that changes the cached state's layout or meaning.
+		fp := server.pc_fingerprint("qwen4-prefix-v1", args.model_path, args.ple_gguf, "kv_f16" if args.kv_f16 else "kv_q4_0")
+		server.pc_init(&st.pcache, fp, model.qwen4_state_blob_size(&m))
 		defer {
 			delete(st.live_tokens)
 			model.qwen4_snapshot_destroy(&st.prev_prompt_snap)
-			model.qwen4_snapshot_destroy(&st.sys_snap)
+			server.pc_destroy(&st.pcache)
 		}
 		return server.run_http_server(&st)
 	}
