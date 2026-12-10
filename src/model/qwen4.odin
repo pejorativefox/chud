@@ -726,7 +726,7 @@ ple_prefetch_proc :: proc(job: ^PLE_Prefetch_Job) {
 ple_prefetch_enabled: Maybe(bool)
 
 ple_prefetch_start :: proc(m: ^Qwen4_Model, tokens: []u32) {
-	if m.ple_embd_ptr == nil || len(tokens) <= m.prefill_chunk do return
+	if m.ple_embd_ptr == nil || len(tokens) < 64 do return
 	en, have := ple_prefetch_enabled.?
 	if !have {
 		v, found := os.lookup_env("CHUD_PLE_PREFETCH", context.temp_allocator)
@@ -746,8 +746,9 @@ ple_prefetch_start :: proc(m: ^Qwen4_Model, tokens: []u32) {
 	seen := make(map[uintptr]struct{}, len(row_ids), context.temp_allocator)
 	job := new(PLE_Prefetch_Job)
 	pages := make([dynamic]uintptr, 0, len(row_ids))
-	// Skip the first chunk: its gather starts immediately and would just race the prefetch.
-	for id in row_ids[m.prefill_chunk * n_heads:] {
+	// Includes chunk 0: its gather starts right away, but WILLNEED queues all of its reads at once (deep NVMe
+	// queue) instead of the gather's one-fault-per-pool-thread, so its faults mostly find pages already in flight.
+	for id in row_ids {
 		lo := (base + uintptr(id * row_stride)) & ~uintptr(4095)
 		hi := (base + uintptr((id + 1) * row_stride) - 1) & ~uintptr(4095)
 		for p := lo; p <= hi; p += 4096 {
@@ -983,6 +984,7 @@ Fwd_Prof :: struct {
 	calls:      [FWD_PROF_BUCKETS]u64,
 	prep_us:    [FWD_PROF_BUCKETS]f64, // host embed dequant + PLE gather
 	ple_us:     [FWD_PROF_BUCKETS]f64, // (subset of prep_us) PLE gather
+	ple0_us:    [FWD_PROF_BUCKETS]f64, // (subset of ple_us) PLE gather of the first call in the bucket
 	rec_us:     [FWD_PROF_BUCKETS]f64, // DeltaNet layers: HC mix -> DeltaNet -> HC -> router readback
 	attn_us:    [FWD_PROF_BUCKETS]f64, // QSA layers: HC mix -> QSA -> HC -> router readback
 	qsa_sel_us: [FWD_PROF_BUCKETS]f64, // (subset of attn_us) sparse index readback + CPU top-k select
@@ -1011,9 +1013,9 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 		n := f64(p.calls[bk])
 		if n == 0 do continue
 		f := n * 1000.0
-		fmt.printf("[prof] %-6s calls=%d | total=%.2fms : prep=%.2f (ple=%.2f) rec=%.2f attn=%.2f (qsa_sel=%.2f) route=%.2f moe=%.2f head=%.2f ms/call\n",
+		fmt.printf("[prof] %-6s calls=%d | total=%.2fms : prep=%.2f (ple=%.2f, first=%.2f) rec=%.2f attn=%.2f (qsa_sel=%.2f) route=%.2f moe=%.2f head=%.2f ms/call\n",
 			names[bk], p.calls[bk], p.total_us[bk] / f,
-			p.prep_us[bk] / f, p.ple_us[bk] / f, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
+			p.prep_us[bk] / f, p.ple_us[bk] / f, p.ple0_us[bk] / 1000.0, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
 			p.route_us[bk] / f, p.moe_us[bk] / f, p.head_us[bk] / f)
 	}
 	sb := &m.moe_cache.sb_prof
@@ -1151,7 +1153,9 @@ qwen4_forward_batch_ext :: proc(
 	if m.ple_embd_ptr != nil {
 		t_ple0 := time.now()
 		ple_rebar = gather_ple_rebar_batch(ctx, pool, m, tokens)
-		prof.ple_us[pbk] += time.duration_microseconds(time.since(t_ple0))
+		ple_dt := time.duration_microseconds(time.since(t_ple0))
+		prof.ple_us[pbk] += ple_dt
+		if prof.calls[pbk] == 1 do prof.ple0_us[pbk] = ple_dt
 	}
 
 	res_sl    := cvk.buffer_full_slice(&m.res_hc_buf)
