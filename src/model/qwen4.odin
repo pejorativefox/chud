@@ -4,7 +4,10 @@ import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:slice"
+import "core:sys/linux"
+import "core:thread"
 import "core:time"
 import vk "vendor:vulkan"
 
@@ -659,40 +662,35 @@ ple_gather_worker :: proc(ctx_raw: rawptr, start, end: int) {
 	}
 }
 
-// Compute N-gram PLE rows on host for `batch_b` tokens from shard 2 mmap (IQ4_NL, MADV_RANDOM) and upload via ReBAR.
-// Uses thread pool so random NVMe page faults run concurrently (QD=8) instead of serially!
+// N-gram hash -> PLE table row ids for `tokens` ([len(tokens) * ple_n_heads]), advancing `prev` ([pos-1, pos-2])
+// exactly as the forward pass does. Shared by the gather and the async prefetch so both hit the same rows.
 @(private)
-gather_ple_rebar_batch :: proc(ctx: ^cvk.Context, pool: ^cpu.Thread_Pool, m: ^Qwen4_Model, tokens: []u32) -> cvk.Buffer_Slice {
-	batch_b := len(tokens)
-	row_stride := quant.row_byte_size(.IQ4_NL, u64(m.ple_head_dim))
+ple_row_ids :: proc(m: ^Qwen4_Model, tokens: []u32, prev: ^[2]i32, row_ids: []u64) {
 	m0 := m.ple_multipliers[0]
 	m1 := m.ple_multipliers[1]
 	m2 := m.ple_multipliers[2]
 	n_heads := m.ple_n_heads
-	tok_floats := n_heads * int(m.ple_head_dim)
-	total_rows := batch_b * n_heads
-	row_ids := make([]u64, total_rows, context.temp_allocator)
-
+	batch_b := len(tokens)
 	for b in 0 ..< batch_b {
 		token_id := tokens[b]
 		t0 := i64(token_id)
 		t1: i64
 		t2: i64
 		cut := false
-		if m.ple_prev_toks[0] < 0 || m.ple_prev_toks[0] == m.ple_eos_id {
+		if prev[0] < 0 || prev[0] == m.ple_eos_id {
 			cut = true
 			t1 = i64(m.ple_eos_id)
 		} else {
-			t1 = i64(m.ple_prev_toks[0])
+			t1 = i64(prev[0])
 		}
-		if cut || m.ple_prev_toks[1] < 0 || m.ple_prev_toks[1] == m.ple_eos_id {
+		if cut || prev[1] < 0 || prev[1] == m.ple_eos_id {
 			t2 = i64(m.ple_eos_id)
 		} else {
-			t2 = i64(m.ple_prev_toks[1])
+			t2 = i64(prev[1])
 		}
 
-		m.ple_prev_toks[1] = m.ple_prev_toks[0]
-		m.ple_prev_toks[0] = i32(token_id)
+		prev[1] = prev[0]
+		prev[0] = i32(token_id)
 
 		mix2 := (u64(t0) * m0) ~ (u64(t1) * m1)
 		mix3 := mix2 ~ (u64(t2) * m2)
@@ -706,6 +704,74 @@ gather_ple_rebar_batch :: proc(ctx: ^cvk.Context, pool: ^cpu.Thread_Pool, m: ^Qw
 			row_ids[base_h + h3] = (mix3 % m.ple_head_vocabs[h3]) + m.ple_head_offsets[h3]
 		}
 	}
+}
+
+// Async PLE page prefetch. The PLE table (shard 2, ~11 GB, MADV_RANDOM) mostly does not fit in page cache next to
+// the expert weights, so each prefill chunk took ~4k random 4 KiB major faults inside gather_ple_rebar_batch
+// (~89 ms of ~814 ms per 256-token chunk). The whole prompt is known up front, so a detached thread computes every
+// row's page and issues MADV_WILLNEED (async readahead) in chunk order while earlier chunks run on the GPU/CPU.
+PLE_Prefetch_Job :: struct {
+	pages: []uintptr, // page-aligned addresses, in first-use order, deduplicated
+}
+
+ple_prefetch_proc :: proc(job: ^PLE_Prefetch_Job) {
+	for p in job.pages {
+		_ = linux.madvise(rawptr(p), 4096, .WILLNEED)
+	}
+	delete(job.pages)
+	free(job)
+}
+
+// Env CHUD_PLE_PREFETCH=0 disables (A/B).
+ple_prefetch_enabled: Maybe(bool)
+
+ple_prefetch_start :: proc(m: ^Qwen4_Model, tokens: []u32) {
+	if m.ple_embd_ptr == nil || len(tokens) <= m.prefill_chunk do return
+	en, have := ple_prefetch_enabled.?
+	if !have {
+		v, found := os.lookup_env("CHUD_PLE_PREFETCH", context.temp_allocator)
+		en = !found || v != "0"
+		ple_prefetch_enabled = en
+		if !en do fmt.println("[ple] async page prefetch disabled (CHUD_PLE_PREFETCH=0)")
+	}
+	if !en do return
+
+	n_heads := m.ple_n_heads
+	row_ids := make([]u64, len(tokens) * n_heads, context.temp_allocator)
+	prev := m.ple_prev_toks
+	ple_row_ids(m, tokens, &prev, row_ids)
+
+	row_stride := quant.row_byte_size(.IQ4_NL, u64(m.ple_head_dim))
+	base := uintptr(m.ple_embd_ptr)
+	seen := make(map[uintptr]struct{}, len(row_ids), context.temp_allocator)
+	job := new(PLE_Prefetch_Job)
+	pages := make([dynamic]uintptr, 0, len(row_ids))
+	// Skip the first chunk: its gather starts immediately and would just race the prefetch.
+	for id in row_ids[m.prefill_chunk * n_heads:] {
+		lo := (base + uintptr(id * row_stride)) & ~uintptr(4095)
+		hi := (base + uintptr((id + 1) * row_stride) - 1) & ~uintptr(4095)
+		for p := lo; p <= hi; p += 4096 {
+			if p in seen do continue
+			seen[p] = {}
+			append(&pages, p)
+		}
+	}
+	job.pages = pages[:]
+	thread.create_and_start_with_poly_data(job, ple_prefetch_proc, self_cleanup = true)
+}
+
+// Compute N-gram PLE rows on host for `batch_b` tokens from shard 2 mmap (IQ4_NL, MADV_RANDOM) and upload via ReBAR.
+// Uses thread pool so random NVMe page faults run concurrently (QD=8) instead of serially!
+@(private)
+gather_ple_rebar_batch :: proc(ctx: ^cvk.Context, pool: ^cpu.Thread_Pool, m: ^Qwen4_Model, tokens: []u32) -> cvk.Buffer_Slice {
+	batch_b := len(tokens)
+	row_stride := quant.row_byte_size(.IQ4_NL, u64(m.ple_head_dim))
+	n_heads := m.ple_n_heads
+	tok_floats := n_heads * int(m.ple_head_dim)
+	total_rows := batch_b * n_heads
+	row_ids := make([]u64, total_rows, context.temp_allocator)
+
+	ple_row_ids(m, tokens, &m.ple_prev_toks, row_ids)
 
 	job := PLE_Gather_Job {
 		ple_ptr    = uintptr(m.ple_embd_ptr),
@@ -916,6 +982,7 @@ FWD_PROF_BUCKETS :: 3
 Fwd_Prof :: struct {
 	calls:      [FWD_PROF_BUCKETS]u64,
 	prep_us:    [FWD_PROF_BUCKETS]f64, // host embed dequant + PLE gather
+	ple_us:     [FWD_PROF_BUCKETS]f64, // (subset of prep_us) PLE gather
 	rec_us:     [FWD_PROF_BUCKETS]f64, // DeltaNet layers: HC mix -> DeltaNet -> HC -> router readback
 	attn_us:    [FWD_PROF_BUCKETS]f64, // QSA layers: HC mix -> QSA -> HC -> router readback
 	qsa_sel_us: [FWD_PROF_BUCKETS]f64, // (subset of attn_us) sparse index readback + CPU top-k select
@@ -944,9 +1011,9 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 		n := f64(p.calls[bk])
 		if n == 0 do continue
 		f := n * 1000.0
-		fmt.printf("[prof] %-6s calls=%d | total=%.2fms : prep=%.2f rec=%.2f attn=%.2f (qsa_sel=%.2f) route=%.2f moe=%.2f head=%.2f ms/call\n",
+		fmt.printf("[prof] %-6s calls=%d | total=%.2fms : prep=%.2f (ple=%.2f) rec=%.2f attn=%.2f (qsa_sel=%.2f) route=%.2f moe=%.2f head=%.2f ms/call\n",
 			names[bk], p.calls[bk], p.total_us[bk] / f,
-			p.prep_us[bk] / f, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
+			p.prep_us[bk] / f, p.ple_us[bk] / f, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
 			p.route_us[bk] / f, p.moe_us[bk] / f, p.head_us[bk] / f)
 	}
 	sb := &m.moe_cache.sb_prof
@@ -1082,7 +1149,9 @@ qwen4_forward_batch_ext :: proc(
 	// Gather N-gram PLE rows on host for all `batch_b` tokens -> ReBAR
 	ple_rebar: cvk.Buffer_Slice
 	if m.ple_embd_ptr != nil {
+		t_ple0 := time.now()
 		ple_rebar = gather_ple_rebar_batch(ctx, pool, m, tokens)
+		prof.ple_us[pbk] += time.duration_microseconds(time.since(t_ple0))
 	}
 
 	res_sl    := cvk.buffer_full_slice(&m.res_hc_buf)
@@ -1606,6 +1675,7 @@ qwen4_prefill :: proc(
 ) -> bool {
 	n := len(prompt_ids)
 	live_stats_begin(m, .Prefill, n)
+	ple_prefetch_start(m, prompt_ids)
 	sparse_start := m.idx_top_k + 4 // first pos where (pos+1)/4 > idx_top_k/4
 	i := 0
 	for i < n {
