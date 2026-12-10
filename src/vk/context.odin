@@ -101,19 +101,20 @@ ts_ensure :: proc(ctx: ^Context) -> bool {
 	return vk_check(vk.CreateQueryPool(ctx.device, &qp_ci, nil, &ctx.ts_pool), "CreateQueryPool(timestamp)")
 }
 
-cmd_ts_reset :: proc(ctx: ^Context, cmd: vk.CommandBuffer, count: u32) {
-	vk.CmdResetQueryPool(cmd, ctx.ts_pool, 0, count)
+cmd_ts_reset :: proc(ctx: ^Context, cmd: vk.CommandBuffer, count: u32, first: u32 = 0) {
+	vk.CmdResetQueryPool(cmd, ctx.ts_pool, first, count)
 }
 
 cmd_ts :: proc(ctx: ^Context, cmd: vk.CommandBuffer, idx: u32, stage: vk.PipelineStageFlags = {.COMPUTE_SHADER}) {
 	vk.CmdWriteTimestamp(cmd, stage, ctx.ts_pool, idx)
 }
 
-// Read `len(out_us)` timestamps (after the command buffer has completed), converted to microseconds.
-ts_read_us :: proc(ctx: ^Context, out_us: []f64) -> bool {
+// Read `len(out_us)` timestamps starting at query `first` (after the command buffer has completed), in microseconds.
+// Every query in the range must have been written, or this waits forever.
+ts_read_us :: proc(ctx: ^Context, out_us: []f64, first: u32 = 0) -> bool {
 	raw: [TS_MAX_QUERIES]u64
 	n := u32(len(out_us))
-	if !vk_check(vk.GetQueryPoolResults(ctx.device, ctx.ts_pool, 0, n, int(n) * size_of(u64), &raw[0], size_of(u64), {._64, .WAIT}), "GetQueryPoolResults") {
+	if !vk_check(vk.GetQueryPoolResults(ctx.device, ctx.ts_pool, first, n, int(n) * size_of(u64), &raw[0], size_of(u64), {._64, .WAIT}), "GetQueryPoolResults") {
 		return false
 	}
 	for i in 0 ..< int(n) {

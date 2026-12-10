@@ -178,6 +178,26 @@ MoE_SmallB_Prof :: struct {
 	gpu_stage_us: [2][5]f64,
 }
 
+// Prefill GPU timestamps (env CHUD_PREFILL_TS=1, B > 8 forward calls only). qwen4_forward_batch_ext owns the
+// query ring and sets `base` per layer; moe_forward_prefill writes its two command buffers' start/end into it.
+// Queries per layer: base+0/1 dense cmd, base+2/3 MoE cmd, base+4/5 split-DMA promo cmd (cmd2),
+// base+6/7 the DeltaNet recurrent-step dispatch inside the dense cmd (DeltaNet layers only).
+PF_TS_FIRST      :: 8  // queries 0..5 belong to the small-B CHUD_MOE_TS profiler
+PF_TS_PER_LAYER  :: 8
+PF_TS_HEAD       :: PF_TS_FIRST + 2 * PF_TS_PER_LAYER // head cmd start/end
+Prefill_Gpu_Prof :: struct {
+	enabled:  bool,
+	base:     int,     // query base for the layer being recorded, -1 = off
+	wrote:    [4]bool, // dense, MoE, cmd2, DeltaNet step written for the layer at `base`
+	chunks:   u64,
+	dense_us: f64,     // sum of dense (DeltaNet / QSA + router) cmd durations
+	moe_us:   f64,     // sum of MoE + cmd2 durations
+	head_us:  f64,
+	dn_us:    f64,     // (subset of dense_us) DeltaNet recurrent-step dispatch
+	busy_us:  f64,     // union of all intervals
+	span_us:  f64,     // first dense start -> head end
+}
+
 // moe_forward_prefill breakdown for large prefill chunks (B >= 8)
 MoE_Prefill_Prof :: struct {
 	calls:        u64,
@@ -223,6 +243,7 @@ MoE_Cache :: struct {
 	use_cpu_q8k:          bool, // Zen 3 AVX2 integer Q8_K dot products for CPU MoE misses (env CHUD_CPU_Q8K=0 disables)
 	silu_skip_thresh:     f32,  // Skip CPU `up` row when gate <= thresh (env CHUD_SILU_SKIP; <= -99 disables)
 	gpu_ts_enabled:    bool, // per-layer GPU timestamp queries (env CHUD_MOE_TS=1 enables; forces sync wait)
+	pf_gpu:            Prefill_Gpu_Prof, // prefill GPU timestamps (env CHUD_PREFILL_TS=1)
 	ephem_enabled:        bool, // ephemeral VRAM streaming for prefill & small-B misses (env CHUD_EPHEM_PREFILL=0 disables)
 	prefill_evict:        bool, // legacy prefill persistent eviction + freq/LRU updates (env CHUD_PREFILL_EVICT=1 enables)
 	ephem_in_flight:      bool,
@@ -328,6 +349,11 @@ moe_cache_init :: proc(
 	}
 	if env, found := os.lookup_env("CHUD_MOE_TS", context.temp_allocator); found && env != "0" {
 		mc.gpu_ts_enabled = true
+	}
+	mc.pf_gpu.base = -1
+	if env, found := os.lookup_env("CHUD_PREFILL_TS", context.temp_allocator); found && env != "0" {
+		mc.pf_gpu.enabled = true
+		fmt.println("[moe] prefill GPU timestamps on (CHUD_PREFILL_TS)")
 	}
 	mc.ephem_enabled = (budget_mib >= 512 && max_prefill_tokens >= 64)
 	if env, found := os.lookup_env("CHUD_EPHEM_PREFILL", context.temp_allocator); found {
@@ -2135,6 +2161,8 @@ moe_forward_prefill :: proc(
 		cvk.cmd_ts_reset(ctx, cmd, 6)
 		cvk.cmd_ts(ctx, cmd, 0, {.TOP_OF_PIPE})
 	}
+	pf_ts := mc.pf_gpu.base >= 0
+	if pf_ts do cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 2), {.TOP_OF_PIPE})
 
 	swiglu_pipe,  p1 := cvk.get_pipeline(ctx, "swiglu",            3, size_of(u32),     true); if !p1 do return rebar_partial, false, false
 	scale_sh_p,   p2 := cvk.get_pipeline(ctx, "moe_scale_shexp",   2, size_of(u32),     true); if !p2 do return rebar_partial, false, false
@@ -2194,6 +2222,10 @@ moe_forward_prefill :: proc(
 	}
 	use_ts = use_ts && total_hits > 0
 	if use_ts do cvk.cmd_ts(ctx, cmd, 5)
+	if pf_ts {
+		cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 3), {.BOTTOM_OF_PIPE})
+		mc.pf_gpu.wrote[1] = true
+	}
 
 	do_async := async_chain && !use_ts
 	if !cvk.vk_check(vk.EndCommandBuffer(cmd), "EndCommandBuffer(moe_prefill)") do return rebar_partial, false, false
@@ -2228,6 +2260,7 @@ moe_forward_prefill :: proc(
 
 		cmd2, c2_ok := cvk.begin_compute2(ctx)
 		if !c2_ok do return rebar_partial, false, false
+		if pf_ts do cvk.cmd_ts(ctx, cmd2, u32(mc.pf_gpu.base + 4), {.TOP_OF_PIPE})
 		cvk.cmd_compute_barrier(cmd2) // serialize after cmd's writes to hit_x/tmp_act/hit_y/y_gpu
 		if !moe_record_hit_groups(
 			mc, ctx, qb, cmd2, x_gpu, y_gpu, shexp_gate_gpu, 0,
@@ -2235,6 +2268,10 @@ moe_forward_prefill :: proc(
 			swiglu_pipe, gather_pipe, scatter_pipe, false,
 		) {
 			return rebar_partial, false, false
+		}
+		if pf_ts {
+			cvk.cmd_ts(ctx, cmd2, u32(mc.pf_gpu.base + 5), {.BOTTOM_OF_PIPE})
+			mc.pf_gpu.wrote[2] = true
 		}
 		if !cvk.vk_check(vk.EndCommandBuffer(cmd2), "EndCommandBuffer(moe_promo)") do return rebar_partial, false, false
 		if !cvk.submit_compute2_async(ctx, tl_promo, use_fence = !do_async) do return rebar_partial, false, false

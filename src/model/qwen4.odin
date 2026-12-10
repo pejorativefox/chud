@@ -991,6 +991,7 @@ Fwd_Prof :: struct {
 	route_us:   [FWD_PROF_BUCKETS]f64, // (subset of rec/attn) host readback memcpy + top-k routing
 	moe_us:     [FWD_PROF_BUCKETS]f64, // moe_forward_layer_ext / moe_forward_prefill
 	head_us:    [FWD_PROF_BUCKETS]f64, // final hc_combine + output head + logits readback
+	mtp_us:     [FWD_PROF_BUCKETS]f64, // blk.40 MTP KV / pending_h sync with the trunk (run_mtp_sync)
 	total_us:   [FWD_PROF_BUCKETS]f64,
 }
 
@@ -1004,6 +1005,64 @@ qwen4_prof_reset :: proc(m: ^Qwen4_Model) {
 	m.fwd_prof = {}
 	m.moe_cache.sb_prof = {}
 	m.moe_cache.pf_prof = {}
+	m.moe_cache.pf_gpu = {enabled = m.moe_cache.pf_gpu.enabled, base = -1}
+}
+
+// One command buffer's GPU execution interval, in timestamp microseconds. kind: 0 dense, 1 MoE, 2 MoE cmd2,
+// 3 DeltaNet step (nested in dense, kept out of the busy union), 4 head.
+@(private)
+Pf_Interval :: struct {
+	t0, t1: f64,
+	kind:   int,
+}
+
+// Read the intervals written for the layer whose queries start at `base` (its command buffers must have completed).
+@(private)
+pf_ts_collect :: proc(ctx: ^cvk.Context, base: int, wrote: [4]bool, iv: ^[dynamic]Pf_Interval) {
+	for k in 0 ..< 4 {
+		if !wrote[k] do continue
+		t: [2]f64
+		if cvk.ts_read_us(ctx, t[:], u32(base + 2 * k)) do append(iv, Pf_Interval{t[0], t[1], k})
+	}
+}
+
+// Fold one forward call's intervals into the prefill GPU profile: per-kind sums, union (busy) and span.
+@(private)
+pf_ts_finish :: proc(p: ^Prefill_Gpu_Prof, iv: []Pf_Interval) {
+	n := 0
+	for x in iv { // DeltaNet step intervals are nested inside dense ones: sum them, keep them out of the union
+		if x.kind == 3 {
+			p.dn_us += x.t1 - x.t0
+		} else {
+			iv[n] = x
+			n += 1
+		}
+	}
+	iv := iv[:n]
+	if len(iv) == 0 do return
+	slice.sort_by(iv, proc(a, b: Pf_Interval) -> bool { return a.t0 < b.t0 })
+	busy: f64 = 0
+	cs, ce := iv[0].t0, iv[0].t1
+	hi := iv[0].t1
+	for x in iv {
+		d := x.t1 - x.t0
+		switch x.kind {
+		case 0:    p.dense_us += d
+		case 1, 2: p.moe_us += d
+		case 4:    p.head_us += d
+		}
+		hi = max(hi, x.t1)
+		if x.t0 > ce {
+			busy += ce - cs
+			cs, ce = x.t0, x.t1
+		} else {
+			ce = max(ce, x.t1)
+		}
+	}
+	busy += ce - cs
+	p.chunks += 1
+	p.busy_us += busy
+	p.span_us += hi - iv[0].t0
 }
 
 qwen4_prof_print :: proc(m: ^Qwen4_Model) {
@@ -1017,6 +1076,14 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 			names[bk], p.calls[bk], p.total_us[bk] / f,
 			p.prep_us[bk] / f, p.ple_us[bk] / f, p.ple0_us[bk] / 1000.0, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
 			p.route_us[bk] / f, p.moe_us[bk] / f, p.head_us[bk] / f)
+		if p.mtp_us[bk] > 0 do fmt.printf("[prof] %-6s mtp_sync=%.2f ms/call\n", names[bk], p.mtp_us[bk] / f)
+	}
+	pg := &m.moe_cache.pf_gpu
+	if pg.chunks > 0 {
+		n := f64(pg.chunks) * 1000.0
+		fmt.printf("[prof] gpu B>8 per chunk (%d chunks): busy=%.1f of span=%.1f ms (%.0f%% busy, idle=%.1f) | dense=%.1f (deltanet_step=%.1f) moe=%.1f head=%.1f ms\n",
+			pg.chunks, pg.busy_us / n, pg.span_us / n, 100.0 * pg.busy_us / max(pg.span_us, 1),
+			(pg.span_us - pg.busy_us) / n, pg.dense_us / n, pg.dn_us / n, pg.moe_us / n, pg.head_us / n)
 	}
 	sb := &m.moe_cache.sb_prof
 	if sb.calls > 0 {
@@ -1194,6 +1261,13 @@ qwen4_forward_batch_ext :: proc(
 	prof.prep_us[pbk] += time.duration_microseconds(time.since(t_fwd0))
 
 	// 2. 40 Transformer Layers
+	// Prefill GPU timestamps (CHUD_PREFILL_TS=1): two-layer query ring; layer L's queries are read once dense L+1
+	// has completed, which (same queue, leading barrier) implies MoE L has too.
+	pf_ts := batch_b > 8 && m.moe_cache.pf_gpu.enabled && cvk.ts_ensure(ctx)
+	pf_iv := make([dynamic]Pf_Interval, 0, 3 * m.n_layers + 4) // heap: the per-layer temp guard must not own it
+	defer delete(pf_iv)
+	pf_prev_base := -1
+
 	for l in 0 ..< m.n_layers {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		lyr := &m.layers[l]
@@ -1202,6 +1276,12 @@ qwen4_forward_batch_ext :: proc(
 		cvk.reset_descriptor_pool(ctx)
 		cmd, c_ok := cvk.begin_compute(ctx)
 		if !c_ok do return false
+		pf_base := PF_TS_FIRST + (l % 2) * PF_TS_PER_LAYER
+		pf_dn_wrote := false
+		if pf_ts {
+			cvk.cmd_ts_reset(ctx, cmd, PF_TS_PER_LAYER, u32(pf_base))
+			cvk.cmd_ts(ctx, cmd, u32(pf_base), {.TOP_OF_PIPE})
+		}
 
 		if l == 0 {
 			copy_reg := vk.BufferCopy{srcOffset = res_init_rebar.offset, dstOffset = 0, size = vk.DeviceSize(bu * hc_dim * size_of(f32))}
@@ -1312,8 +1392,13 @@ qwen4_forward_batch_ext :: proc(
 				lyr.dn_ssm_a, lyr.dn_dt_bias, lyr.dn_ssm_norm,
 				lyr.dn_rec_st, dn_o_sl, dn_r_ck,
 			}
+			if pf_ts do cvk.cmd_ts(ctx, cmd, u32(pf_base + 6))
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_dn_step, dn_bufs[:], &dp, size_of(Delta_Push), dp.n_v) do return false
 			cvk.cmd_compute_barrier(cmd)
+			if pf_ts {
+				cvk.cmd_ts(ctx, cmd, u32(pf_base + 7))
+				pf_dn_wrote = true
+			}
 
 			if !quant.gpu_gemv(qb, ctx, cmd, lyr.dn_ssm_out, dn_o_sl, blk_o_sl, bu, 1.0, false) do return false
 			cvk.cmd_compute_barrier(cmd)
@@ -1483,8 +1568,15 @@ qwen4_forward_batch_ext :: proc(
 		vk.CmdCopyBuffer(cmd, m.router_logits_buf.handle, ctx.readback_buf.handle, 1, &c_rtr)
 		vk.CmdCopyBuffer(cmd, m.shexp_gate_buf.handle, ctx.readback_buf.handle, 1, &c_shg)
 
+		if pf_ts do cvk.cmd_ts(ctx, cmd, u32(pf_base + 1), {.BOTTOM_OF_PIPE})
 		if !cvk.end_and_submit_compute(ctx) do return false
 		moe_cache_mark_synced(&m.moe_cache)
+		if pf_ts {
+			if pf_prev_base >= 0 do pf_ts_collect(ctx, pf_prev_base, m.moe_cache.pf_gpu.wrote, &pf_iv)
+			pf_prev_base = pf_base
+			m.moe_cache.pf_gpu.base = pf_base
+			m.moe_cache.pf_gpu.wrote = {true, false, false, pf_dn_wrote}
+		}
 		t_route0 := time.now()
 		// For l >= 1, both ple_rebar (consumed at l==1) and prev_rebar_miss (consumed in hc_combine above) are done!
 		// Resetting the 32 MiB ReBAR ring here guarantees B=256 prefill never overflows ReBAR.
@@ -1561,9 +1653,14 @@ qwen4_forward_batch_ext :: proc(
 
 	// 3. Final layer's FFN hc_combine + (optional) final-token output_hc_mix + output.weight (Q6_K) -> logits
 	t_head0 := time.now()
+	m.moe_cache.pf_gpu.base = -1
 	cvk.reset_descriptor_pool(ctx)
 	cmd, c_ok := cvk.begin_compute(ctx)
 	if !c_ok do return false
+	if pf_ts {
+		cvk.cmd_ts_reset(ctx, cmd, 2, PF_TS_HEAD)
+		cvk.cmd_ts(ctx, cmd, PF_TS_HEAD, {.TOP_OF_PIPE})
+	}
 
 	if prev_ffn_pending {
 		cvk.cmd_compute_barrier(cmd) // serialize after async MoE 39 writes to blk_o_sl!
@@ -1610,8 +1707,15 @@ qwen4_forward_batch_ext :: proc(
 		vk.CmdCopyBuffer(cmd, m.logits_buf.handle, ctx.readback_buf.handle, 1, &cp_log)
 	}
 
+	if pf_ts do cvk.cmd_ts(ctx, cmd, PF_TS_HEAD + 1, {.BOTTOM_OF_PIPE})
 	if !cvk.end_and_submit_compute(ctx) do return false
 	moe_cache_mark_synced(&m.moe_cache)
+	if pf_ts {
+		if pf_prev_base >= 0 do pf_ts_collect(ctx, pf_prev_base, m.moe_cache.pf_gpu.wrote, &pf_iv)
+		t: [2]f64
+		if cvk.ts_read_us(ctx, t[:], PF_TS_HEAD) do append(&pf_iv, Pf_Interval{t[0], t[1], 4})
+		pf_ts_finish(&m.moe_cache.pf_gpu, pf_iv[:])
+	}
 
 	if compute_all_logits && m.mtp_enabled {
 		if greedy_argmax {
@@ -1635,9 +1739,11 @@ qwen4_forward_batch_ext :: proc(
 
 	// Keep blk.40 MTP KV cache + pending_h in sync with trunk during prefill / non-verify steps!
 	if run_mtp_sync && m.mtp_enabled {
+		t_mtp0 := time.now()
 		if !qwen4_mtp_sync_trunk_batch(ctx, qb, pool, m, tokens, start_pos) {
 			return false
 		}
+		prof.mtp_us[pbk] += time.duration_microseconds(time.since(t_mtp0))
 	}
 	return true
 }
