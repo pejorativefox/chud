@@ -225,6 +225,7 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 	for f in ([3]quant.Quant_Format{.IQ2_XS, .IQ2_S, .IQ3_XXS}) {
 		if !check_moe_grouped(ctx, &qb, f, &st) do all_ok = false
 	}
+	if !check_moe_route_plan(ctx, &st) do all_ok = false
 
 	// Extra check: Zen 3 AVX2 Q8_K integer MoE dot products across all 6 MoE formats + indexed batch lookup
 	q8_stride := (COLS / 256) * quant.Q8_K_BLOCK_BYTES
@@ -498,5 +499,158 @@ check_moe_grouped :: proc(ctx: ^cvk.Context, qb: ^quant.Quant_Backend, f: quant.
 	}
 	pass := worst < 1e-4
 	fmt.printf("  %-16s [%s]  moe_gu/gu1 K=2048 + moe_dn/dn1 K=512, 3 groups, cnt 1..5 rel_err=%.2e\n", fmt.tprintf("MoE %v", f), "PASS" if pass else "FAIL", worst)
+	return pass
+}
+
+// moe_route_plan (GPU softmax top-k + resident-hit planning) vs a CPU reference, B = 1..4, K = 8, 256 experts.
+check_moe_route_plan :: proc(ctx: ^cvk.Context, st: ^u32) -> bool {
+	E :: 256
+	K :: 8
+	ok_all := true
+	worst_w: f32 = 0
+	logits := make([]f32, 4 * E)
+	slots := make([]u32, E * 6)
+	out := make([]u32, 1280)
+	defer delete(logits)
+	defer delete(slots)
+	defer delete(out)
+	lb, ok1 := cvk.create_buffer(ctx, vk.DeviceSize(len(logits) * 4), .VRAM_LOCAL)
+	sb, ok2 := cvk.create_buffer(ctx, vk.DeviceSize(len(slots) * 4), .VRAM_LOCAL)
+	ob, ok3 := cvk.create_buffer(ctx, vk.DeviceSize(len(out) * 4), .VRAM_LOCAL)
+	defer cvk.destroy_buffer(ctx, &lb)
+	defer cvk.destroy_buffer(ctx, &sb)
+	defer cvk.destroy_buffer(ctx, &ob)
+	if !ok1 || !ok2 || !ok3 do return false
+	pipe, p_ok := cvk.get_pipeline(ctx, "moe_route_plan", 3, 16, true)
+	if !p_ok do return false
+	addr :: proc(e, k: int) -> u64 { return u64(0x1_0000_0000) * u64(k + 1) + u64(e) * 0x10000 + 0x100 }
+	for trial in 0 ..< 24 {
+		B := 1 + trial % 4
+		for i in 0 ..< len(logits) do logits[i] = rand_f32(st, -4.0, 4.0)
+		if trial % 3 == 0 { // force shared experts across tokens
+			for b in 1 ..< B do for e in 0 ..< 12 do logits[b * E + e * 7] = logits[e * 7] + 6.0
+			for e in 0 ..< 12 do logits[e * 7] += 6.0
+		}
+		fracs := [4]f32{0.0, 0.5, 0.9, 1.0}
+		hit_frac := fracs[trial % 4]
+		for e in 0 ..< E {
+			res := rand_f32(st, 0, 1) < hit_frac
+			for k in 0 ..< 3 {
+				a := addr(e, k) if res else 0
+				slots[e * 6 + k * 2 + 0] = u32(a & 0xFFFFFFFF)
+				slots[e * 6 + k * 2 + 1] = u32(a >> 32)
+			}
+		}
+		for i in 0 ..< len(out) do out[i] = 0xDEADBEEF
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&lb), raw_data(logits), vk.DeviceSize(len(logits) * 4)) do return false
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&sb), raw_data(slots), vk.DeviceSize(len(slots) * 4)) do return false
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&ob), raw_data(out), vk.DeviceSize(len(out) * 4)) do return false
+		cvk.reset_descriptor_pool(ctx)
+		cmd, c_ok := cvk.begin_compute(ctx)
+		if !c_ok do return false
+		Plan_Push :: struct { batch, top_k, gx_gu, gx_dn: u32 }
+		pp := Plan_Push{u32(B), K, 256, 512}
+		bufs := [3]cvk.Buffer_Slice{cvk.buffer_full_slice(&lb), cvk.buffer_full_slice(&sb), cvk.buffer_full_slice(&ob)}
+		if !cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pp, size_of(Plan_Push), 1) do return false
+		if !cvk.end_and_submit_compute(ctx) do return false
+		if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&ob), raw_data(out), vk.DeviceSize(len(out) * 4)) do return false
+
+		fail := ""
+		// CPU reference top-k per token
+		hit_rows := make([dynamic][2]int, context.temp_allocator) // (expert, token) per expected hit assignment
+		want_w := make(map[[2]int]f32, 64, context.temp_allocator)
+		for b in 0 ..< B {
+			lg := logits[b * E : (b + 1) * E]
+			mx := lg[0]
+			for v in lg do mx = max(mx, v)
+			pr: [E]f32
+			sm: f32 = 0
+			for i in 0 ..< E { pr[i] = math.exp(lg[i] - mx); sm += pr[i] }
+			for i in 0 ..< E do pr[i] *= 1.0 / sm
+			ids: [K]int
+			ws: [K]f32
+			wsum: f32 = 0
+			for k in 0 ..< K {
+				bi := -1
+				bp: f32 = -1
+				for i in 0 ..< E do if pr[i] > bp { bp = pr[i]; bi = i }
+				ids[k] = bi
+				ws[k] = bp
+				wsum += bp
+				pr[bi] = -2
+			}
+			for k in 0 ..< K {
+				a := b * K + k
+				ge := int(out[16 + a] & 0xFFFF)
+				gh := (out[16 + a] >> 16) == 1
+				gw := transmute(f32)out[48 + a]
+				if ge != ids[k] { fail = fmt.tprintf("tok %d k %d eid %d want %d", b, k, ge, ids[k]); break }
+				worst_w = max(worst_w, abs(gw - ws[k] / wsum))
+				eh := slots[ge * 6] != 0 || slots[ge * 6 + 1] != 0
+				if gh != eh { fail = fmt.tprintf("hit bit mismatch e %d", ge); break }
+				if eh {
+					append(&hit_rows, [2]int{ge, b})
+					want_w[[2]int{ge, b}] = ws[k] / wsum
+				}
+			}
+			if len(fail) > 0 do break
+		}
+		// Reconstruct rows from the gu tables; check dn tables, args, tok_map.
+		n1 := int(out[1])
+		nm := int(out[5])
+		rows := int(out[3])
+		if len(fail) == 0 && rows != len(hit_rows) do fail = fmt.tprintf("hit rows %d want %d", rows, len(hit_rows))
+		row_of := make([][2]int, max(rows, 1), context.temp_allocator)
+		for i in 0 ..< len(row_of) do row_of[i] = {-1, -1}
+		max_cnt := 0
+		for t in 0 ..< 2 {
+			n := n1 if t == 0 else nm
+			gu_off := 256 if t == 0 else 512
+			dn_off := 768 if t == 0 else 1024
+			for g in 0 ..< n {
+				if len(fail) > 0 do break
+				ge := out[gu_off + g * 8:]
+				gd := out[dn_off + g * 8:]
+				gate := u64(ge[0]) | (u64(ge[1]) << 32)
+				up := u64(ge[2]) | (u64(ge[3]) << 32)
+				down := u64(gd[0]) | (u64(gd[1]) << 32)
+				e := int((gate - addr(0, 0)) / 0x10000)
+				if gate != addr(e, 0) || up != addr(e, 1) || down != addr(e, 2) { fail = "table addresses"; break }
+				off, cnt := int(ge[4]), int(ge[5])
+				if int(gd[4]) != off || int(gd[5]) != cnt || gd[6] != 0xFFFFFFFF { fail = "dn table mismatch"; break }
+				if (t == 0) != (cnt == 1) { fail = "single/multi table"; break }
+				max_cnt = max(max_cnt, cnt)
+				for ti in 0 ..< cnt {
+					if off + ti >= rows { fail = "row out of range"; break }
+					row_of[off + ti] = {e, int((ge[6] >> u32(8 * ti)) & 0xFF)}
+				}
+			}
+		}
+		if len(fail) == 0 {
+			gz := u32(max(1, (max_cnt + 3) / 4))
+			if out[0] != 256 || out[2] != 1 || out[4] != 256 || out[6] != gz || out[8] != 512 || int(out[9]) != n1 || out[12] != 512 || int(out[13]) != nm || out[14] != gz {
+				fail = "indirect args"
+			}
+		}
+		seen := 0
+		for b in 0 ..< B {
+			if len(fail) > 0 do break
+			for c in 0 ..< 8 {
+				r := out[128 + b * 16 + c * 2]
+				if r == 0xFFFFFFFF do break
+				if int(r) >= rows || row_of[r][1] != b { fail = fmt.tprintf("tok_map row %d tok %d", r, b); break }
+				w, found := want_w[row_of[r]]
+				if !found || abs(transmute(f32)out[128 + b * 16 + c * 2 + 1] - w) > 1e-5 { fail = "tok_map weight"; break }
+				seen += 1
+			}
+		}
+		if len(fail) == 0 && seen != len(hit_rows) do fail = fmt.tprintf("tok_map entries %d want %d", seen, len(hit_rows))
+		if len(fail) > 0 {
+			fmt.printf("  route plan trial %d (B=%d): %s\n", trial, B, fail)
+			ok_all = false
+		}
+	}
+	pass := ok_all && worst_w < 1e-5
+	fmt.printf("  %-16s [%s]  softmax top-8 of 256 + hit planning, B=1..4, 24 trials, max |dw|=%.2e\n", "MoE route plan", "PASS" if pass else "FAIL", worst_w)
 	return pass
 }

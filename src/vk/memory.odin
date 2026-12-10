@@ -43,7 +43,7 @@ buffer_sub_slice :: proc(b: ^Buffer, offset: vk.DeviceSize, size: vk.DeviceSize)
 
 create_buffer :: proc(ctx: ^Context, size: vk.DeviceSize, pool: Memory_Pool) -> (buf: Buffer, ok: bool) {
 	alloc_size := max(size, vk.DeviceSize(256))
-	usage: vk.BufferUsageFlags = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS}
+	usage: vk.BufferUsageFlags = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS, .INDIRECT_BUFFER}
 
 	b_ci := vk.BufferCreateInfo {
 		sType       = .BUFFER_CREATE_INFO,

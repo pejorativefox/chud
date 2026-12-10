@@ -204,6 +204,121 @@ cmd_dispatch :: proc(
 	return true
 }
 
+// cmd_dispatch with the workgroup counts read on the GPU from `args` (VkDispatchIndirectCommand: 3 x u32).
+cmd_dispatch_indirect :: proc(
+	ctx: ^Context,
+	cmd: vk.CommandBuffer,
+	pipe: Compute_Pipeline,
+	buffers: []Buffer_Slice,
+	push_data: rawptr,
+	push_size: u32,
+	args: Buffer_Slice,
+) -> bool {
+	assert(u32(len(buffers)) == pipe.num_bindings)
+	ds_layout := pipe.desc_layout
+	ds_ai := vk.DescriptorSetAllocateInfo {
+		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
+		descriptorPool     = ctx.desc_pool,
+		descriptorSetCount = 1,
+		pSetLayouts        = &ds_layout,
+	}
+	ds: vk.DescriptorSet
+	if !vk_check(vk.AllocateDescriptorSets(ctx.device, &ds_ai, &ds), "AllocateDescriptorSets(indirect)") {
+		return false
+	}
+	buf_infos: [16]vk.DescriptorBufferInfo
+	writes: [16]vk.WriteDescriptorSet
+	for i in 0 ..< len(buffers) {
+		buf_infos[i] = vk.DescriptorBufferInfo{buffer = buffers[i].buf, offset = buffers[i].offset, range = buffers[i].range}
+		writes[i] = vk.WriteDescriptorSet {
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = ds,
+			dstBinding      = u32(i),
+			descriptorCount = 1,
+			descriptorType  = .STORAGE_BUFFER,
+			pBufferInfo     = &buf_infos[i],
+		}
+	}
+	vk.UpdateDescriptorSets(ctx.device, u32(len(buffers)), &writes[0], 0, nil)
+	vk.CmdBindPipeline(cmd, .COMPUTE, pipe.pipeline)
+	vk.CmdBindDescriptorSets(cmd, .COMPUTE, pipe.layout, 0, 1, &ds, 0, nil)
+	if push_size > 0 && push_data != nil {
+		vk.CmdPushConstants(cmd, pipe.layout, {.COMPUTE}, 0, push_size, push_data)
+	}
+	vk.CmdDispatchIndirect(cmd, args.buf, args.offset)
+	dprof_after_dispatch(ctx, cmd, pipe.name, 0, 0, 0)
+	return true
+}
+
+// Barrier that also makes compute-shader writes visible to indirect-dispatch argument reads.
+cmd_compute_indirect_barrier :: proc(cmd: vk.CommandBuffer) {
+	mb := vk.MemoryBarrier2 {
+		sType         = .MEMORY_BARRIER_2,
+		srcStageMask  = {.COMPUTE_SHADER, .TRANSFER},
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
+		dstStageMask  = {.COMPUTE_SHADER, .TRANSFER, .DRAW_INDIRECT},
+		dstAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ, .INDIRECT_COMMAND_READ},
+	}
+	dep := vk.DependencyInfo{sType = .DEPENDENCY_INFO, memoryBarrierCount = 1, pMemoryBarriers = &mb}
+	vk.CmdPipelineBarrier2(cmd, &dep)
+}
+
+// Begin the next ping-pong aux command buffer; also makes its descriptor pool the active one.
+begin_aux :: proc(ctx: ^Context) -> (vk.CommandBuffer, bool) {
+	ctx.aux_idx ~= 1
+	i := ctx.aux_idx
+	vk.ResetDescriptorPool(ctx.device, ctx.aux_pools[i], {})
+	ctx.desc_pool = ctx.aux_pools[i]
+	if !vk_check(vk.ResetCommandBuffer(ctx.aux_cmds[i], {}), "ResetCommandBuffer(aux)") do return nil, false
+	begin := vk.CommandBufferBeginInfo{sType = .COMMAND_BUFFER_BEGIN_INFO, flags = {.ONE_TIME_SUBMIT}}
+	if !vk_check(vk.BeginCommandBuffer(ctx.aux_cmds[i], &begin), "BeginCommandBuffer(aux)") do return nil, false
+	return ctx.aux_cmds[i], true
+}
+
+// Ends compute_cmd and the current aux cmd and submits them back to back in one vkQueueSubmit: compute_cmd
+// signals route_sem = returned value when it completes (the aux cmd keeps running). No fence.
+end_and_submit_compute_with_aux :: proc(ctx: ^Context, aux: vk.CommandBuffer) -> (route_val: u64, ok: bool) {
+	if !vk_check(vk.EndCommandBuffer(aux), "EndCommandBuffer(aux)") do return 0, false
+	if !vk_check(vk.EndCommandBuffer(ctx.compute_cmd), "EndCommandBuffer(compute)") do return 0, false
+	ctx.route_val += 1
+	sig := ctx.route_val
+	tl_info := vk.TimelineSemaphoreSubmitInfo {
+		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		signalSemaphoreValueCount = 1,
+		pSignalSemaphoreValues    = &sig,
+	}
+	c0 := ctx.compute_cmd
+	c1 := aux
+	submits := [2]vk.SubmitInfo {
+		{
+			sType                = .SUBMIT_INFO,
+			pNext                = &tl_info,
+			commandBufferCount   = 1,
+			pCommandBuffers      = &c0,
+			signalSemaphoreCount = 1,
+			pSignalSemaphores    = &ctx.route_sem,
+		},
+		{sType = .SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &c1},
+	}
+	if !vk_check(vk.QueueSubmit(ctx.compute_queue, 2, &submits[0], 0), "QueueSubmit(compute+aux)") do return 0, false
+	return sig, true
+}
+
+// Wait (spinning first, see wait_fence_spin) until route_sem reaches `value`.
+wait_route :: proc(ctx: ^Context, value: u64) -> bool {
+	if spin_wait_enabled() {
+		for _ in 0 ..< 20000 {
+			cur: u64
+			r := vk.GetSemaphoreCounterValue(ctx.device, ctx.route_sem, &cur)
+			if r != .SUCCESS do return vk_check(r, "GetSemaphoreCounterValue(route)")
+			if cur >= value do return true
+		}
+	}
+	val := value
+	wi := vk.SemaphoreWaitInfo{sType = .SEMAPHORE_WAIT_INFO, semaphoreCount = 1, pSemaphores = &ctx.route_sem, pValues = &val}
+	return vk_check(vk.WaitSemaphores(ctx.device, &wi, max(u64)), "vkWaitSemaphores(route)")
+}
+
 // Full compute-to-compute memory barrier (Synchronization2).
 cmd_compute_barrier :: proc(cmd: vk.CommandBuffer) {
 	mb := vk.MemoryBarrier2 {

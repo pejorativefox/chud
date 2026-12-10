@@ -47,6 +47,14 @@ Context :: struct {
 	compute_fence_moe:      vk.Fence,
 	transfer_fence:         vk.Fence,
 
+	// GPU-routed MoE: ping-pong aux command buffers + descriptor pools (layer L's aux cmd is recorded while
+	// layer L-1's may still execute) and a compute-only timeline signalled mid-submission (end of dense L).
+	aux_cmds:               [2]vk.CommandBuffer,
+	aux_pools:              [2]vk.DescriptorPool,
+	aux_idx:                u32,
+	route_sem:              vk.Semaphore,
+	route_val:              u64,
+
 	// Timeline semaphore for async Transfer -> Compute handoffs
 	timeline_sem:           vk.Semaphore,
 	timeline_val:           u64,
@@ -626,6 +634,11 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.compute_cmd_moe), "AllocateCommandBuffers(compute_moe)") {
 		return ctx, false
 	}
+	for i in 0 ..< 2 {
+		if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.aux_cmds[i]), "AllocateCommandBuffers(aux)") {
+			return ctx, false
+		}
+	}
 	cb_ai.commandPool = ctx.transfer_cmd_pool
 	if !vk_check(vk.AllocateCommandBuffers(ctx.device, &cb_ai, &ctx.transfer_cmd), "AllocateCommandBuffers(transfer)") {
 		return ctx, false
@@ -662,6 +675,9 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 	if !vk_check(vk.CreateSemaphore(ctx.device, &sem_ci, nil, &ctx.timeline_sem), "CreateSemaphore(timeline)") {
 		return ctx, false
 	}
+	if !vk_check(vk.CreateSemaphore(ctx.device, &sem_ci, nil, &ctx.route_sem), "CreateSemaphore(route)") {
+		return ctx, false
+	}
 
 	pool_sizes := [1]vk.DescriptorPoolSize {
 		{type = .STORAGE_BUFFER, descriptorCount = MAX_STORAGE_BUFS_PER_POOL},
@@ -677,6 +693,15 @@ init_context :: proc(enable_validation := false, shader_dir := "shaders/spv") ->
 	}
 	if !vk_check(vk.CreateDescriptorPool(ctx.device, &dp_ci, nil, &ctx.desc_pool_moe), "CreateDescriptorPool(moe)") {
 		return ctx, false
+	}
+	aux_dp_ci := dp_ci
+	aux_sizes := [1]vk.DescriptorPoolSize{{type = .STORAGE_BUFFER, descriptorCount = 1024}}
+	aux_dp_ci.maxSets = 256
+	aux_dp_ci.pPoolSizes = &aux_sizes[0]
+	for i in 0 ..< 2 {
+		if !vk_check(vk.CreateDescriptorPool(ctx.device, &aux_dp_ci, nil, &ctx.aux_pools[i]), "CreateDescriptorPool(aux)") {
+			return ctx, false
+		}
 	}
 	ctx.desc_pool = ctx.desc_pool_dense
 
@@ -708,6 +733,8 @@ destroy_context :: proc(ctx: ^Context) {
 		destroy_buffer(ctx, &ctx.readback_buf)
 		if ctx.desc_pool_dense != 0 do vk.DestroyDescriptorPool(ctx.device, ctx.desc_pool_dense, nil)
 		if ctx.desc_pool_moe != 0 do vk.DestroyDescriptorPool(ctx.device, ctx.desc_pool_moe, nil)
+		for p in ctx.aux_pools do if p != 0 do vk.DestroyDescriptorPool(ctx.device, p, nil)
+		if ctx.route_sem != 0 do vk.DestroySemaphore(ctx.device, ctx.route_sem, nil)
 		if ctx.ts_pool != 0 do vk.DestroyQueryPool(ctx.device, ctx.ts_pool, nil)
 		if ctx.timeline_sem != 0 do vk.DestroySemaphore(ctx.device, ctx.timeline_sem, nil)
 		if ctx.compute_fence != 0 do vk.DestroyFence(ctx.device, ctx.compute_fence, nil)
