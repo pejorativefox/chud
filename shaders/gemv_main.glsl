@@ -48,6 +48,7 @@ void main() {
     uint safe_row  = min(row, pc.rows - 1u);
 #endif
     uint nt = min(uint(GEMV_NB), cnt - b0);
+    g_nt = nt;
 
     uint xo[GEMV_NB];
     float acc[GEMV_NB];

@@ -2169,6 +2169,9 @@ moe_forward_prefill :: proc(
 		cvk.cmd_ts_reset(ctx, cmd, 6)
 		cvk.cmd_ts(ctx, cmd, 0, {.TOP_OF_PIPE})
 	}
+	// CHUD_MOE_TS=1 + CHUD_DECODE_TS=1: per-dispatch table of the (synchronously waited) small-B MoE command buffer
+	moe_dprof := use_ts && decode_ts_enabled()
+	if moe_dprof do cvk.dprof_begin(ctx, 1, cmd, false)
 	pf_ts := mc.pf_gpu.base >= 0
 	if pf_ts do cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 2), {.TOP_OF_PIPE})
 	if pf_ts && mc.pf_gpu.dispatch do cvk.dprof_begin(ctx, 1, cmd, false)
@@ -2229,6 +2232,7 @@ moe_forward_prefill :: proc(
 			}
 		}
 	}
+	if moe_dprof do cvk.dprof_end(ctx, 1)
 	use_ts = use_ts && total_hits > 0
 	if use_ts do cvk.cmd_ts(ctx, cmd, 5)
 	if pf_ts {
@@ -2441,6 +2445,7 @@ moe_forward_prefill :: proc(
 	}
 	mc.stats.gpu_time_us += time.duration_microseconds(time.since(t_gpu_sub))
 	t_tail0 := time.now()
+	if moe_dprof do cvk.dprof_collect(ctx, 1)
 	if use_ts {
 		ts: [6]f64
 		if cvk.ts_read_us(ctx, ts[:]) {

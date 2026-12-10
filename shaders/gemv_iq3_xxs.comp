@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #define USE_IQ_LUTS
 #define WEIGHT_BUF_CUSTOM
@@ -7,6 +8,60 @@
 #include "common.glsl"
 
 layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+#if defined(MOE_GU) || defined(MOE_DN)
+// MoE K = 2048 / 512 fixed-block-count row dots: per-lane base pointers so every u16 load uses an immediate offset.
+#define IQ3_FAST(NBF) { \
+        uint64_t rb = w_addr + uint64_t(row16) * 2ul; \
+        W16Ptr Pm = W16Ptr(rb + uint64_t(2u * (lane < 16u ? 33u + lane : 0u))); \
+        W16Ptr Pq = W16Ptr(rb + uint64_t(2u * (1u + lane))); \
+        uint mf[NBF], qf[NBF]; \
+        [[unroll]] for (uint j = 0u; j < NBF; ++j) { \
+            mf[j] = (lane <= 16u) ? uint(Pm.h[49u * j]) : 0u; \
+            qf[j] = uint(Pq.h[49u * j]); \
+        } \
+        float dbf[NBF]; uint sgf[NBF], glf[NBF], ghf[NBF]; \
+        [[unroll]] for (uint j = 0u; j < NBF; ++j) { \
+            float d = unpackHalf2x16(subgroupShuffle(mf[j], 16u)).x; \
+            uint aux32 = subgroupShuffle(mf[j], 2u * ib32) | (subgroupShuffle(mf[j], 2u * ib32 + 1u) << 16u); \
+            dbf[j] = d * (0.5 + float(aux32 >> 28u)) * 0.5; \
+            sgf[j] = LUT.d[OFF_KSIGNS + ((aux32 >> s_sh) & 127u)]; \
+            glf[j] = LUT.d[OFF_IQ3XXS + (qf[j] & 0xFFu)]; \
+            ghf[j] = LUT.d[OFF_IQ3XXS + (qf[j] >> 8u)]; \
+        } \
+        uint xl = 8u * ib32 + 2u * l; \
+        [[unroll]] for (uint j = 0u; j < NBF; ++j) { \
+            uint signs = sgf[j], g_lo = glf[j], g_hi = ghf[j]; \
+            float DL = dbf[j]; \
+                vec4 w_lo = vec4( \
+                    uintBitsToFloat(floatBitsToUint(float( g_lo         & 0xFFu)) | ((signs << 31u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_lo >>  8u) & 0xFFu)) | ((signs << 30u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_lo >> 16u) & 0xFFu)) | ((signs << 29u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_lo >> 24u) & 0xFFu)) | ((signs << 28u) & 0x80000000u))); \
+                vec4 w_hi = vec4( \
+                    uintBitsToFloat(floatBitsToUint(float( g_hi         & 0xFFu)) | ((signs << 27u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_hi >>  8u) & 0xFFu)) | ((signs << 26u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_hi >> 16u) & 0xFFu)) | ((signs << 25u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_hi >> 24u) & 0xFFu)) | ((signs << 24u) & 0x80000000u))); \
+                for (uint t = 0u; t < uint(GEMV_NB); ++t) { \
+                    if (t < g_nt) { \
+                        uint xb4 = (xo[t] >> 2u) + j * 64u + xl; \
+                        acc[t] += DL * (dot(w_lo, X4.v[xb4]) + dot(w_hi, X4.v[xb4 + 1u])); \
+                    } \
+                } \
+        } \
+        return; }
+void row_dot_nb8(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    uint ib32 = lane >> 2u, l = lane & 3u, s_sh = 7u * l;
+    uint row16 = row * 8u * 49u;
+    IQ3_FAST(8u)
+}
+void row_dot_nb2(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    uint ib32 = lane >> 2u, l = lane & 3u, s_sh = 7u * l;
+    uint row16 = row * 2u * 49u;
+    IQ3_FAST(2u)
+}
+#endif
 
 #if defined(MOE_GU) || defined(MOE_DN)
 void row_dot(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
@@ -23,6 +78,10 @@ void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc
     uint l     = lane & 3u;  // 0..3 (8 elems per lane)
     uint s_sh  = 7u * l;
 
+#if defined(MOE_GU) || defined(MOE_DN)
+    if (nb == 8u) { row_dot_nb8(w_addr, row, lane, xo, acc); return; }
+    if (nb == 2u) { row_dot_nb2(w_addr, row, lane, xo, acc); return; }
+#endif
     for (uint b = 0u; b < nb; ++b) {
         uint blk16 = row16 + b * 49u;
         // Coalesced wave-wide metadata fetch: lanes 0..15 load aux32[0..7], lane 16 loads d.

@@ -1044,6 +1044,7 @@ qwen4_decode_dprof_print :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	p := &m.fwd_prof
 	if p.dec_ts_calls == 0 do return
 	cvk.dprof_print(ctx, 0, "decode dense-cmd kernels (per forward call)", f64(p.dec_ts_calls))
+	cvk.dprof_print(ctx, 1, "decode moe-cmd kernels (per forward call, needs CHUD_MOE_TS=1)", f64(p.dec_ts_calls))
 	cvk.dprof_reset_stats(ctx)
 }
 

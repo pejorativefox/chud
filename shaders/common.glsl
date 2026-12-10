@@ -104,6 +104,9 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
 #ifndef GEMV_NB
 #define GEMV_NB 1
 #endif
+// Valid tokens in this workgroup's tile (workgroup-uniform). row_dot may skip x loads / FMAs for t >= g_nt
+// (clamped duplicate tokens) to save L1 bandwidth. Set by the MoE entry points; GEMV_NB otherwise.
+uint g_nt = uint(GEMV_NB);
 
 #define GEMV_PROLOGUE                                                              \
     uint lane = gl_LocalInvocationID.x;                                            \

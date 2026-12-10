@@ -217,6 +217,9 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 		if !check_gemv_shape(ctx, &qb, .Q6_K, 8192, 256, &st, "Q6_K K=256") do all_ok = false
 	}
 	if !check_hc_up_collapse(ctx, &qb, &st) do all_ok = false
+	for f in ([3]quant.Quant_Format{.IQ2_XS, .IQ2_S, .IQ3_XXS}) {
+		if !check_moe_grouped(ctx, &qb, f, &st) do all_ok = false
+	}
 
 	// Extra check: Zen 3 AVX2 Q8_K integer MoE dot products across all 6 MoE formats + indexed batch lookup
 	q8_stride := (COLS / 256) * quant.Q8_K_BLOCK_BYTES
@@ -395,5 +398,100 @@ check_hc_up_collapse :: proc(ctx: ^cvk.Context, qb: ^quant.Quant_Backend, st: ^u
 	}
 	pass := worst < 1e-4 && !math.is_nan(worst)
 	fmt.printf("  %-16s [%s]  Q6_K 256->4x2048 + collapse max_abs_err=%.2e (B=1,2,3,4,5,7)\n", "HC up+collapse", "PASS" if pass else "FAIL", worst)
+	return pass
+}
+
+// BDA-unified grouped MoE kernels (moe_gu{,1}: silu(Wg.x)*(Wu.x) at K=2048; moe_dn{,1}: Wd.x at K=512) vs CPU reference.
+// Groups: 3 experts; single-token groups (max_cnt 1 -> *1 shaders) and multi-token groups (cnt 1..5, direct tok_pack + sequential).
+check_moe_grouped :: proc(ctx: ^cvk.Context, qb: ^quant.Quant_Backend, f: quant.Quant_Format, st: ^u32) -> bool {
+	vt, found := qb.vtables[f]
+	if !found || len(vt.moe_gu_shader) == 0 do return true
+	DM :: 2048
+	FF :: 512
+	NE :: 3
+	NT :: 8 // token rows in x / y
+	worst: f32 = 0
+	for gate_up in ([2]bool{true, false}) {
+		rows := FF if gate_up else DM
+		cols := DM if gate_up else FF
+		nw := 2 if gate_up else 1
+		ws: [NE][2][]u8
+		bufs: [NE][2]cvk.Buffer
+		defer for e in 0 ..< NE do for k in 0 ..< nw {
+			delete(ws[e][k])
+			cvk.destroy_buffer(ctx, &bufs[e][k])
+		}
+		for e in 0 ..< NE do for k in 0 ..< nw {
+			ws[e][k] = fill_synthetic_quant_matrix(f, rows, cols, u32(0x5EED + 17 * e + 3 * k + (100 if gate_up else 0)))
+			ok: bool
+			bufs[e][k], ok = cvk.create_buffer(ctx, vk.DeviceSize(len(ws[e][k])), .VRAM_LOCAL)
+			if !ok do return false
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&bufs[e][k]), raw_data(ws[e][k]), vk.DeviceSize(len(ws[e][k]))) do return false
+		}
+		x := make([]f32, NT * cols)
+		defer delete(x)
+		for i in 0 ..< len(x) do x[i] = rand_f32(st, -1.0, 1.0)
+		xb, ok1 := cvk.create_buffer(ctx, vk.DeviceSize(len(x) * size_of(f32)), .VRAM_LOCAL)
+		yb, ok2 := cvk.create_buffer(ctx, vk.DeviceSize(NT * rows * size_of(f32)), .VRAM_LOCAL)
+		tb, ok3 := cvk.create_buffer(ctx, vk.DeviceSize(NE * size_of(quant.Moe_Group_GPU)), .VRAM_LOCAL)
+		defer cvk.destroy_buffer(ctx, &xb)
+		defer cvk.destroy_buffer(ctx, &yb)
+		defer cvk.destroy_buffer(ctx, &tb)
+		if !ok1 || !ok2 || !ok3 do return false
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&xb), raw_data(x), vk.DeviceSize(len(x) * size_of(f32))) do return false
+		// case 0: 3 single-token groups (tok_off 0,1,2), direct x tokens 5,2,7
+		// case 1: cnt 1,2,5 at tok_off 0,1,3; group 1 direct (tokens 6,4), groups 0/2 sequential
+		for cs in 0 ..< 2 {
+			cnts := [NE]u32{1, 1, 1} if cs == 0 else [NE]u32{1, 2, 5}
+			offs := [NE]u32{0, 1, 2} if cs == 0 else [NE]u32{0, 1, 3}
+			packs := [NE]u32{5, 2, 7} if cs == 0 else [NE]u32{0xFFFFFFFF, 6 | (4 << 8), 0xFFFFFFFF}
+			tab: [NE]quant.Moe_Group_GPU
+			max_cnt: u32 = 0
+			for e in 0 ..< NE {
+				tab[e] = quant.Moe_Group_GPU{w0_addr = u64(bufs[e][0].device_addr), w1_addr = u64(bufs[e][1].device_addr) if gate_up else 0, tok_off = offs[e], cnt = cnts[e], tok_pack = packs[e]}
+				max_cnt = max(max_cnt, cnts[e])
+			}
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&tb), &tab[0], vk.DeviceSize(size_of(tab))) do return false
+			got := make([]f32, NT * rows)
+			defer delete(got)
+			for i in 0 ..< len(got) do got[i] = 1e30
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(got), vk.DeviceSize(len(got) * size_of(f32))) do return false
+			cvk.reset_descriptor_pool(ctx)
+			cmd, c_ok := cvk.begin_compute(ctx)
+			if !c_ok do return false
+			if !quant.gpu_moe_grouped(qb, ctx, cmd, f, gate_up, cvk.buffer_full_slice(&tb), cvk.buffer_full_slice(&xb), cvk.buffer_full_slice(&yb), u32(rows), u32(cols), NE, max_cnt) do return false
+			if !cvk.end_and_submit_compute(ctx) do return false
+			if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(got), vk.DeviceSize(len(got) * size_of(f32))) do return false
+			ref0 := make([]f32, rows)
+			ref1 := make([]f32, rows)
+			defer delete(ref0)
+			defer delete(ref1)
+			written := make([]bool, NT)
+			defer delete(written)
+			for e in 0 ..< NE {
+				for ti in 0 ..< int(cnts[e]) {
+					tok := int(offs[e]) + ti
+					if packs[e] != 0xFFFFFFFF do tok = int((packs[e] >> u32(8 * ti)) & 0xFF)
+					xv := x[tok * cols : (tok + 1) * cols]
+					quant.ref_gemv(f, raw_data(ws[e][0]), xv, ref0, rows, cols, 1.0, false)
+					if gate_up do quant.ref_gemv(f, raw_data(ws[e][1]), xv, ref1, rows, cols, 1.0, false)
+					yo := (int(offs[e]) + ti) * rows
+					written[int(offs[e]) + ti] = true
+					if gate_up do for r in 0 ..< rows do ref0[r] = ref0[r] / (1.0 + math.exp(-ref0[r])) * ref1[r]
+					peak: f32 = 1.0 // error relative to this token's largest output (gate*up products cancel heavily)
+					for r in 0 ..< rows do peak = max(peak, abs(ref0[r]))
+					for r in 0 ..< rows {
+						want := ref0[r]
+						err := abs(got[yo + r] - want) / peak
+						if math.is_nan(got[yo + r]) do err = 1e30
+						worst = max(worst, err)
+					}
+				}
+			}
+			for t in 0 ..< NT do if !written[t] && got[t * rows] != 1e30 do worst = 1e30
+		}
+	}
+	pass := worst < 1e-4
+	fmt.printf("  %-16s [%s]  moe_gu/gu1 K=2048 + moe_dn/dn1 K=512, 3 groups, cnt 1..5 rel_err=%.2e\n", fmt.tprintf("MoE %v", f), "PASS" if pass else "FAIL", worst)
 	return pass
 }

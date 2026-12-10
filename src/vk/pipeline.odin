@@ -125,6 +125,10 @@ get_pipeline :: proc(
 		return existing, true
 	}
 	spv_path := fmt.tprintf("%s/%s.spv", ctx.shader_dir, name)
+	// CHUD_PIPE_LOG=1: name each pipeline as it is compiled (pairs with RADV_DEBUG=shaderstats output order)
+	if _, found := os.lookup_env("CHUD_PIPE_LOG", context.temp_allocator); found {
+		fmt.eprintf("\nPIPELINE %s\n", name)
+	}
 	pipe, p_ok := create_compute_pipeline(ctx, spv_path, num_bindings, push_size, lock_wave32)
 	if !p_ok {
 		return p, false

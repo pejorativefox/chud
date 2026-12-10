@@ -1,11 +1,72 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
 #define USE_IQ_LUTS
 #define WEIGHT_BUF_CUSTOM
 #define INPUT_BUF_CUSTOM
 #include "common.glsl"
 
 layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+#if defined(MOE_GU) || defined(MOE_DN)
+// MoE K = 2048 / 512 fixed-block-count row dots: per-lane base pointers so every u16 load uses an immediate offset.
+#define IQ2S_FAST(NBF) { \
+        uint64_t rb = w_addr + uint64_t(row16) * 2ul; \
+        W16Ptr Pd = W16Ptr(rb); \
+        W16Ptr Ps = W16Ptr(rb + uint64_t(2u * (37u + (ib32 >> 1u)))); \
+        W16Ptr Ph = W16Ptr(rb + uint64_t(2u * (33u + (ib32 >> 1u)))); \
+        W16Ptr Pq = W16Ptr(rb + uint64_t(2u * (1u + 2u * ib32 + (l >> 1u)))); \
+        W16Ptr Pg = W16Ptr(rb + uint64_t(2u * (17u + 2u * ib32 + (l >> 1u)))); \
+        float dlf[NBF]; uint sgf[NBF], gif[NBF]; \
+        [[unroll]] for (uint j = 0u; j < NBF; ++j) { \
+            float d = unpackHalf2x16(uint(Pd.h[41u * j])).x; \
+            dlf[j] = d * (0.5 + float((uint(Ps.h[41u * j]) >> sc_sh) & 0xFu)) * 0.25; \
+            uint qhb = (uint(Ph.h[41u * j]) >> ib_sh) & 0xFFu; \
+            gif[j] = ((uint(Pq.h[41u * j]) >> b_sh) & 0xFFu) | ((qhb << qh_sh) & 0x300u); \
+            sgf[j] = (uint(Pg.h[41u * j]) >> b_sh) & 0xFFu; \
+        } \
+        uint glf[NBF], ghf[NBF]; \
+        [[unroll]] for (uint j = 0u; j < NBF; ++j) { \
+            glf[j] = LUT.d[OFF_IQ2S + 2u * gif[j] + 0u]; \
+            ghf[j] = LUT.d[OFF_IQ2S + 2u * gif[j] + 1u]; \
+        } \
+        uint xl = 8u * ib32 + 2u * l; \
+        [[unroll]] for (uint j = 0u; j < NBF; ++j) { \
+            uint signs = sgf[j], g_lo = glf[j], g_hi = ghf[j]; \
+            float DL = dlf[j]; \
+                vec4 w_lo = vec4( \
+                    uintBitsToFloat(floatBitsToUint(float( g_lo         & 0xFFu)) | ((signs << 31u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_lo >>  8u) & 0xFFu)) | ((signs << 30u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_lo >> 16u) & 0xFFu)) | ((signs << 29u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_lo >> 24u) & 0xFFu)) | ((signs << 28u) & 0x80000000u))); \
+                vec4 w_hi = vec4( \
+                    uintBitsToFloat(floatBitsToUint(float( g_hi         & 0xFFu)) | ((signs << 27u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_hi >>  8u) & 0xFFu)) | ((signs << 26u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_hi >> 16u) & 0xFFu)) | ((signs << 25u) & 0x80000000u)), \
+                    uintBitsToFloat(floatBitsToUint(float((g_hi >> 24u) & 0xFFu)) | ((signs << 24u) & 0x80000000u))); \
+                for (uint t = 0u; t < uint(GEMV_NB); ++t) { \
+                    if (t < g_nt) { \
+                        uint xb4 = (xo[t] >> 2u) + j * 64u + xl; \
+                        acc[t] += DL * (dot(w_lo, X4.v[xb4]) + dot(w_hi, X4.v[xb4 + 1u])); \
+                    } \
+                } \
+        } \
+        return; }
+void row_dot_nb8(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    uint ib32 = lane >> 2u, l = lane & 3u;
+    uint b_sh = (l & 1u) * 8u, ib_sh = (ib32 & 1u) * 8u;
+    uint sc_sh = ib_sh + (l >= 2u ? 4u : 0u), qh_sh = 8u - 2u * l;
+    uint row16 = row * 8u * 41u;
+    IQ2S_FAST(8u)
+}
+void row_dot_nb2(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
+    uint ib32 = lane >> 2u, l = lane & 3u;
+    uint b_sh = (l & 1u) * 8u, ib_sh = (ib32 & 1u) * 8u;
+    uint sc_sh = ib_sh + (l >= 2u ? 4u : 0u), qh_sh = 8u - 2u * l;
+    uint row16 = row * 2u * 41u;
+    IQ2S_FAST(2u)
+}
+#endif
 
 #if defined(MOE_GU) || defined(MOE_DN)
 void row_dot(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout float acc[GEMV_NB]) {
@@ -25,6 +86,10 @@ void row_dot(uint w_base, uint row, uint lane, uint xo[GEMV_NB], inout float acc
     uint sc_sh = ib_sh + (l >= 2u ? 4u : 0u);
     uint qh_sh = 8u - 2u * l;
 
+#if defined(MOE_GU) || defined(MOE_DN)
+    if (nb == 8u) { row_dot_nb8(w_addr, row, lane, xo, acc); return; }
+    if (nb == 2u) { row_dot_nb2(w_addr, row, lane, xo, acc); return; }
+#endif
     for (uint b = 0u; b < nb; ++b) {
         uint blk16 = row16 + b * 41u;
         float d = unpackHalf2x16(uint(W16.h[blk16])).x;
