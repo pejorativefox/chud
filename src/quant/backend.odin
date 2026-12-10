@@ -536,6 +536,39 @@ Moe_Group_GPU :: struct #align(8) {
 	_pad:     u32,
 }
 
+// gpu_moe_grouped with the workgroup counts (x, n_groups, token tiles) read from `args` on the GPU
+// (written by moe_route_plan). `single` selects the 1-token-per-group moe_gu1/dn1 variants.
+gpu_moe_grouped_indirect :: proc(
+	qb: ^Quant_Backend,
+	ctx: ^cvk.Context,
+	cmd: vk.CommandBuffer,
+	format: Quant_Format,
+	gate_up: bool,
+	single: bool,
+	table, x, y, args: cvk.Buffer_Slice,
+	rows, cols: u32,
+) -> bool {
+	vt, found := qb.vtables[format]
+	if !found do return false
+	sname: string
+	if single {
+		sname = vt.moe_gu1_shader if gate_up else vt.moe_dn1_shader
+	} else {
+		sname = vt.moe_gu_shader if gate_up else vt.moe_dn_shader
+	}
+	if len(sname) == 0 do return false
+	num_bindings: u32 = 4 if vt.uses_iq_luts else 3
+	pipe, ok := cvk.get_pipeline(ctx, sname, num_bindings, size_of(Gemv_Push), true)
+	if !ok do return false
+	pc := Gemv_Push{rows = rows, cols = cols, batch_size = 0, add_to_y = 0, scale = 1.0}
+	if vt.uses_iq_luts {
+		bufs := [4]cvk.Buffer_Slice{table, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
+		return cvk.cmd_dispatch_indirect(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), args)
+	}
+	bufs := [3]cvk.Buffer_Slice{table, x, y}
+	return cvk.cmd_dispatch_indirect(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), args)
+}
+
 // BDA-unified fused grouped MoE projection over ALL `n_groups` experts across ALL VRAM slabs in 1 dispatch!
 //   gate_up = true : y[tok, rows] = silu(Wg . x) * (Wu . x)
 //   gate_up = false: y[tok, rows] = Wd . x

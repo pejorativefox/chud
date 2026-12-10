@@ -300,7 +300,9 @@ end_and_submit_compute_with_aux :: proc(ctx: ^Context, aux: vk.CommandBuffer) ->
 		},
 		{sType = .SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &c1},
 	}
-	if !vk_check(vk.QueueSubmit(ctx.compute_queue, 2, &submits[0], 0), "QueueSubmit(compute+aux)") do return 0, false
+	// Two separate submits: within one vkQueueSubmit RADV signals route_sem only after the whole call's work.
+	if !vk_check(vk.QueueSubmit(ctx.compute_queue, 1, &submits[0], 0), "QueueSubmit(compute)") do return 0, false
+	if !vk_check(vk.QueueSubmit(ctx.compute_queue, 1, &submits[1], 0), "QueueSubmit(aux)") do return 0, false
 	return sig, true
 }
 

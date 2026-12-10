@@ -1352,10 +1352,12 @@ qwen4_forward_batch_ext :: proc(
 	RB_CUR_OFF :: vk.DeviceSize(0)
 	RB_RTR_OFF := vk.DeviceSize(bu * d_model * size_of(f32))
 	RB_SHG_OFF := RB_RTR_OFF + vk.DeviceSize(bu * u32(m.hp.expert_count) * size_of(f32))
+	RB_ROUTE_OFF := (RB_SHG_OFF + vk.DeviceSize(bu * size_of(f32)) + 255) & ~vk.DeviceSize(255) // GPU route: 32 eid|hit + 32 wts
 
 	top_k := m.hp.expert_used_count
 	eids_batch := make([]u16, batch_b * top_k, context.temp_allocator)
 	ewts_batch := make([]f32, batch_b * top_k, context.temp_allocator)
+	gpu_hit := make([]bool, m.hp.expert_count, context.temp_allocator)
 
 	prof.prep_us[pbk] += time.duration_microseconds(time.since(t_fwd0))
 
@@ -1669,6 +1671,14 @@ qwen4_forward_batch_ext :: proc(
 		if !quant.gpu_gemv(qb, ctx, cmd, lyr.shexp_gate_inp, cur_sl, shg_sl, bu, 1.0, false) do return false
 		cvk.cmd_compute_barrier(cmd)
 
+		// GPU-routed resident hits (CHUD_GPU_ROUTE=1, 2 <= B <= 4): plan here, hits on an aux cmd right behind.
+		gpu_rt := moe_gpu_route_ok(&m.moe_cache, qb, u16(l), batch_b, top_k, m.hp.expert_count, lyr.ram_experts)
+		if gpu_rt {
+			if !moe_record_route_plan(&m.moe_cache, ctx, cmd, u16(l), rtr_sl, batch_b, top_k) do return false
+			c_rt := vk.BufferCopy{srcOffset = 64, dstOffset = RB_ROUTE_OFF, size = 256}
+			vk.CmdCopyBuffer(cmd, m.moe_cache.route_buf.handle, ctx.readback_buf.handle, 1, &c_rt)
+		}
+
 		// Copy cur_buf + router_logits + shexp_gate into HOST_CACHED readback_buf in one shot!
 		c_cur := vk.BufferCopy{srcOffset = 0, dstOffset = RB_CUR_OFF, size = vk.DeviceSize(bu * d_model * size_of(f32))}
 		c_rtr := vk.BufferCopy{srcOffset = 0, dstOffset = RB_RTR_OFF, size = vk.DeviceSize(bu * u32(m.hp.expert_count) * size_of(f32))}
@@ -1683,7 +1693,17 @@ qwen4_forward_batch_ext :: proc(
 		}
 		if dec_ts do cvk.dprof_end(ctx, 0)
 		t_sub0 := time.now()
-		if !cvk.end_and_submit_compute(ctx) do return false
+		if gpu_rt {
+			aux, a_ok := cvk.begin_aux(ctx)
+			if !a_ok do return false
+			sh := Shared_Expert_GPU{enabled = true, gate = lyr.shexp_gate, up = lyr.shexp_up, down = lyr.shexp_down, scale = 1.0}
+			d0 := lyr.ram_experts[0]
+			if !moe_record_gpu_hits(&m.moe_cache, ctx, qb, aux, d0.gate_fmt, d0.down_fmt, cur_sl, blk_o_sl, shg_sl, sh, batch_b) do return false
+			rv, s_ok := cvk.end_and_submit_compute_with_aux(ctx, aux)
+			if !s_ok || !cvk.wait_route(ctx, rv) do return false
+		} else {
+			if !cvk.end_and_submit_compute(ctx) do return false
+		}
 		moe_cache_mark_synced(&m.moe_cache)
 		{
 			t_sub1 := time.now()
@@ -1718,9 +1738,20 @@ qwen4_forward_batch_ext :: proc(
 		cur_rb := (cast([^]f32)(rb_base + uintptr(RB_CUR_OFF)))[:int(bu * d_model)]
 		rtr_rb := (cast([^]f32)(rb_base + uintptr(RB_RTR_OFF)))[:batch_b * m.hp.expert_count]
 
-		for b in 0 ..< batch_b {
-			r_sl := rtr_rb[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
-			route_top_k(r_sl, top_k, eids_batch[b * top_k : (b + 1) * top_k], ewts_batch[b * top_k : (b + 1) * top_k])
+		if gpu_rt {
+			rt_rb := (cast([^]u32)(rb_base + uintptr(RB_ROUTE_OFF)))[:64]
+			for i in 0 ..< len(gpu_hit) do gpu_hit[i] = false
+			for a in 0 ..< batch_b * top_k {
+				v := rt_rb[a]
+				eids_batch[a] = u16(v & 0xFFFF)
+				ewts_batch[a] = transmute(f32)rt_rb[32 + a]
+				if (v >> 16) & 1 != 0 do gpu_hit[v & 0xFFFF] = true
+			}
+		} else {
+			for b in 0 ..< batch_b {
+				r_sl := rtr_rb[b * m.hp.expert_count : (b + 1) * m.hp.expert_count]
+				route_top_k(r_sl, top_k, eids_batch[b * top_k : (b + 1) * top_k], ewts_batch[b * top_k : (b + 1) * top_k])
+			}
 		}
 
 		t_moe0 := time.now()
@@ -1770,6 +1801,7 @@ qwen4_forward_batch_ext :: proc(
 				shexp_desc,
 				async_chain = true,
 				cpu_ram_experts = cpu_exps,
+				gpu_hit = gpu_hit if gpu_rt else nil,
 			)
 		}
 		if !moe_ok do return false

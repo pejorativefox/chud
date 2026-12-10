@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
 
 // GPU MoE routing + resident-hit planning for small batches (B <= 4, 256 experts, top_k <= 8), one workgroup.
 //   1. Per token: softmax over the router logits, top-k (ties -> lowest expert id, as route_top_k), renormalize.
@@ -13,7 +14,7 @@
 //   [16..47] assignment eid|hit<<16, [48..79] weight bits, [128..191] tok_map (B x 8 (slot_k, wt) pairs),
 //   [256..] gu1 table, [512..] gu table, [768..] dn1 table, [1024..] dn table (32 groups x 8 u32 each).
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in; // wave b = token b
 
 layout(set = 0, binding = 0) readonly buffer Logits { float l[]; } LG;
 layout(set = 0, binding = 1) readonly buffer Slots  { uint s[]; } SL;
@@ -30,146 +31,130 @@ const uint E = 256u;
 const uint OFF_ASSIGN = 16u, OFF_WT = 48u, OFF_TOKMAP = 128u;
 const uint OFF_GU1 = 256u, OFF_GU = 512u, OFF_DN1 = 768u, OFF_DN = 1024u;
 
-shared float s_f[8];
-shared uint  s_i[8];
 shared uint  sel_e[32];
 shared float sel_w[32];
-shared int   gid_of[E];
-shared uint  g_e[32], g_cnt[32], g_tok[32 * 4], g_a[32 * 4];
-
-float wg_max(float v) {
-    float m = subgroupMax(v);
-    if (subgroupElect()) s_f[gl_SubgroupID] = m;
-    barrier();
-    float r = s_f[0];
-    for (uint i = 1u; i < gl_NumSubgroups; ++i) r = max(r, s_f[i]);
-    barrier();
-    return r;
-}
-
-float wg_sum(float v) {
-    float m = subgroupAdd(v);
-    if (subgroupElect()) s_f[gl_SubgroupID] = m;
-    barrier();
-    float r = 0.0;
-    for (uint i = 0u; i < gl_NumSubgroups; ++i) r += s_f[i];
-    barrier();
-    return r;
-}
-
-// Index of the largest v (lowest index among equal maxima).
-uint wg_argmax(float v, uint idx) {
-    float m = subgroupMax(v);
-    uint  i = subgroupMin(v == m ? idx : 0xFFFFFFFFu);
-    if (subgroupElect()) { s_f[gl_SubgroupID] = m; s_i[gl_SubgroupID] = i; }
-    barrier();
-    float bm = s_f[0];
-    uint  bi = s_i[0];
-    for (uint k = 1u; k < gl_NumSubgroups; ++k) {
-        if (s_f[k] > bm || (s_f[k] == bm && s_i[k] < bi)) { bm = s_f[k]; bi = s_i[k]; }
-    }
-    barrier();
-    return bi;
-}
+shared uint  s_row[32];  // hit row (tok_off + rank) of each assignment, valid when s_hit
+shared uint  s_hit[32];
 
 void main() {
-    uint e = gl_LocalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint b    = gl_LocalInvocationID.y;
+    uint tid  = b * 32u + lane;
     uint B = pc.batch, K = pc.top_k;
 
-    gid_of[e] = -1;
+
+    // 1. Wave b: softmax + top-k of token b; lane holds experts lane + 32 * j (subgroup ops only, no barriers).
+    if (b < B) {
+        float v[8];
+        float mx = -3.4e38;
+        for (uint j = 0u; j < 8u; ++j) { v[j] = LG.l[b * E + lane + 32u * j]; mx = max(mx, v[j]); }
+        mx = subgroupMax(mx);
+        float sm = 0.0;
+        for (uint j = 0u; j < 8u; ++j) { v[j] = exp(v[j] - mx); sm += v[j]; }
+        float inv = 1.0 / subgroupAdd(sm);
+        for (uint j = 0u; j < 8u; ++j) v[j] *= inv;
+        float wsum = 0.0;
+        float wk[8];
+        uint  ik[8];
+        for (uint k = 0u; k < K; ++k) {
+            float lb = -3.0; uint lj = 0u;
+            for (uint j = 0u; j < 8u; ++j) if (v[j] > lb) { lb = v[j]; lj = j; } // lowest index among this lane's ties
+            float m = subgroupMax(lb);                                          // m, i are subgroup-uniform
+            uint  i = subgroupMin(lb == m ? lane + 32u * lj : 0xFFFFFFFFu);
+            if (lane + 32u * lj == i) v[lj] = -2.0;
+            wsum += m;
+            wk[k] = m;
+            ik[k] = i;
+        }
+        if (lane == 0u) {
+            float inv_w = wsum > 0.0 ? 1.0 / wsum : 1.0;
+            for (uint k = 0u; k < K; ++k) { sel_e[b * K + k] = ik[k]; sel_w[b * K + k] = wsum > 0.0 ? wk[k] / wsum : wk[k]; }
+        }
+    }
     barrier();
 
-    for (uint b = 0u; b < B; ++b) {
-        float lv = LG.l[b * E + e];
-        float mx = wg_max(lv);
-        float p  = exp(lv - mx);
-        float sm = wg_sum(p);
-        float prob = p * (1.0 / sm);
+    // 2. Wave 0, lane a = assignment a (B * K <= 32): group by expert, plan hits with subgroup scans.
+    if (b != 0u) return;
+    uint a = lane;
+    bool valid = a < B * K;
+    uint ex = valid ? sel_e[a] : 0xFFFFu;
+    uint cnt = 0u, rank = 0u;
+    for (uint j = 0u; j < B * K; ++j) {
+        bool same = valid && sel_e[j] == ex;
+        cnt  += same ? 1u : 0u;
+        rank += (same && j < a) ? 1u : 0u;
+    }
+    bool leader = valid && rank == 0u;
+    uint r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u, r5 = 0u;
+    if (valid) {
+        r0 = SL.s[ex * 6u + 0u]; r1 = SL.s[ex * 6u + 1u];
+        r2 = SL.s[ex * 6u + 2u]; r3 = SL.s[ex * 6u + 3u];
+        r4 = SL.s[ex * 6u + 4u]; r5 = SL.s[ex * 6u + 5u];
+    }
+    bool hit = valid && (r0 | r1) != 0u;
+    bool lh  = leader && hit;
+    bool single = cnt == 1u;
+    uint tok_off = subgroupExclusiveAdd(lh ? cnt : 0u);
+    uint i1      = subgroupExclusiveAdd((lh && single) ? 1u : 0u);
+    uint im      = subgroupExclusiveAdd((lh && !single) ? 1u : 0u);
+    uint n1      = subgroupAdd((lh && single) ? 1u : 0u);
+    uint nm      = subgroupAdd((lh && !single) ? 1u : 0u);
+    uint rows    = subgroupAdd(lh ? cnt : 0u);
+    uint maxc    = subgroupMax((lh && !single) ? cnt : 0u);
+    uint ngroups = subgroupAdd(leader ? 1u : 0u);
+
+    if (valid) {
+        OUT.o[OFF_ASSIGN + a] = ex | (hit ? (1u << 16u) : 0u);
+        OUT.o[OFF_WT + a] = floatBitsToUint(sel_w[a]);
+    }
+    if (lh) {
+        uint pack = 0u, sh = 0u;
+        for (uint j = 0u; j < B * K; ++j) {
+            if (sel_e[j] == ex) { pack |= (j / K) << sh; sh += 8u; }
+        }
+        uint gu_base = single ? OFF_GU1 + i1 * 8u : OFF_GU + im * 8u;
+        uint dn_base = single ? OFF_DN1 + i1 * 8u : OFF_DN + im * 8u;
+        OUT.o[gu_base + 0u] = r0; OUT.o[gu_base + 1u] = r1; OUT.o[gu_base + 2u] = r2; OUT.o[gu_base + 3u] = r3;
+        OUT.o[gu_base + 4u] = tok_off; OUT.o[gu_base + 5u] = cnt; OUT.o[gu_base + 6u] = pack; OUT.o[gu_base + 7u] = 0u;
+        OUT.o[dn_base + 0u] = r4; OUT.o[dn_base + 1u] = r5; OUT.o[dn_base + 2u] = 0u; OUT.o[dn_base + 3u] = 0u;
+        OUT.o[dn_base + 4u] = tok_off; OUT.o[dn_base + 5u] = cnt; OUT.o[dn_base + 6u] = 0xFFFFFFFFu; OUT.o[dn_base + 7u] = 0u;
+        s_row[a] = tok_off; // leader publishes its group's row base
+    }
+    s_hit[a] = hit ? 1u : 0u;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    uint base = 0u;
+    if (hit) {
+        uint lead = 0u;
+        for (uint j = 0u; j < B * K; ++j) if (sel_e[j] == ex) { lead = j; break; }
+        base = s_row[lead];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    if (hit) s_row[a] = base + rank;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    // tok_map: lane t = (token tb, slot jj) holds the jj-th hit assignment of token tb, else the end marker.
+    if (lane < B * 8u) {
+        uint tb = lane >> 3u, jj = lane & 7u;
+        uint seen = 0u;
+        uint r = 0xFFFFFFFFu, w = 0xFFFFFFFFu;
         for (uint k = 0u; k < K; ++k) {
-            uint bi = wg_argmax(prob, e);
-            if (e == bi) {
-                sel_e[b * K + k] = e;
-                sel_w[b * K + k] = prob;
-                prob = -2.0;
+            uint a2 = tb * K + k;
+            if (s_hit[a2] != 0u) {
+                if (seen == jj) { r = s_row[a2]; w = floatBitsToUint(sel_w[a2]); }
+                seen += 1u;
             }
         }
+        OUT.o[OFF_TOKMAP + tb * 16u + jj * 2u + 0u] = r;
+        OUT.o[OFF_TOKMAP + tb * 16u + jj * 2u + 1u] = w;
     }
-    barrier();
-
-    if (e != 0u) return;
-    for (uint i = 0u; i < 64u; ++i) OUT.o[OFF_TOKMAP + i] = 0xFFFFFFFFu;
-
-    // Renormalize each token's top-k weights.
-    for (uint b = 0u; b < B; ++b) {
-        float ws = 0.0;
-        for (uint k = 0u; k < K; ++k) ws += sel_w[b * K + k];
-        if (ws > 0.0) for (uint k = 0u; k < K; ++k) sel_w[b * K + k] /= ws;
+    if (lane == 0u) {
+        uint gz = max(1u, (maxc + 3u) / 4u);
+        OUT.o[0]  = pc.gx_gu; OUT.o[1]  = n1; OUT.o[2]  = 1u; OUT.o[3]  = rows;
+        OUT.o[4]  = pc.gx_gu; OUT.o[5]  = nm; OUT.o[6]  = gz; OUT.o[7]  = ngroups;
+        OUT.o[8]  = pc.gx_dn; OUT.o[9]  = n1; OUT.o[10] = 1u; OUT.o[11] = 0u;
+        OUT.o[12] = pc.gx_dn; OUT.o[13] = nm; OUT.o[14] = gz; OUT.o[15] = 0u;
     }
-
-    // Group assignments by expert (tokens in ascending order within a group).
-    uint ng = 0u;
-    for (uint a = 0u; a < B * K; ++a) {
-        uint ex = sel_e[a];
-        int g = gid_of[ex];
-        if (g < 0) {
-            g = int(ng);
-            ng += 1u;
-            gid_of[ex] = g;
-            g_e[g] = ex;
-            g_cnt[g] = 0u;
-        }
-        uint c = g_cnt[g];
-        g_tok[uint(g) * 4u + c] = a / K;
-        g_a[uint(g) * 4u + c] = a;
-        g_cnt[g] = c + 1u;
-    }
-
-    uint tcnt[4] = uint[4](0u, 0u, 0u, 0u);
-    uint off = 0u, n1 = 0u, nm = 0u, maxc = 0u;
-    for (uint g = 0u; g < ng; ++g) {
-        uint ex = g_e[g];
-        uint sb = ex * 6u;
-        bool hit = (SL.s[sb] | SL.s[sb + 1u]) != 0u;
-        uint cnt = g_cnt[g];
-        for (uint ti = 0u; ti < cnt; ++ti) {
-            uint a = g_a[g * 4u + ti];
-            OUT.o[OFF_ASSIGN + a] = ex | (hit ? (1u << 16u) : 0u);
-            OUT.o[OFF_WT + a] = floatBitsToUint(sel_w[a]);
-        }
-        if (!hit) continue;
-
-        uint tok_off = off;
-        off += cnt;
-        uint pack = 0u;
-        for (uint ti = 0u; ti < cnt; ++ti) pack |= g_tok[g * 4u + ti] << (8u * ti);
-
-        uint gu_base, dn_base;
-        if (cnt == 1u) {
-            gu_base = OFF_GU1 + n1 * 8u; dn_base = OFF_DN1 + n1 * 8u; n1 += 1u;
-        } else {
-            gu_base = OFF_GU + nm * 8u;  dn_base = OFF_DN + nm * 8u;  nm += 1u;
-            maxc = max(maxc, cnt);
-        }
-        OUT.o[gu_base + 0u] = SL.s[sb + 0u]; OUT.o[gu_base + 1u] = SL.s[sb + 1u]; // gate
-        OUT.o[gu_base + 2u] = SL.s[sb + 2u]; OUT.o[gu_base + 3u] = SL.s[sb + 3u]; // up
-        OUT.o[gu_base + 4u] = tok_off; OUT.o[gu_base + 5u] = cnt; OUT.o[gu_base + 6u] = pack; OUT.o[gu_base + 7u] = 0u;
-        OUT.o[dn_base + 0u] = SL.s[sb + 4u]; OUT.o[dn_base + 1u] = SL.s[sb + 5u]; // down
-        OUT.o[dn_base + 2u] = 0u; OUT.o[dn_base + 3u] = 0u;
-        OUT.o[dn_base + 4u] = tok_off; OUT.o[dn_base + 5u] = cnt; OUT.o[dn_base + 6u] = 0xFFFFFFFFu; OUT.o[dn_base + 7u] = 0u;
-
-        for (uint ti = 0u; ti < cnt; ++ti) {
-            uint a = g_a[g * 4u + ti];
-            uint tb = g_tok[g * 4u + ti];
-            uint c = tcnt[tb];
-            OUT.o[OFF_TOKMAP + tb * 16u + c * 2u + 0u] = tok_off + ti;
-            OUT.o[OFF_TOKMAP + tb * 16u + c * 2u + 1u] = floatBitsToUint(sel_w[a]);
-            tcnt[tb] = c + 1u;
-        }
-    }
-
-    uint gz = max(1u, (maxc + 3u) / 4u);
-    OUT.o[0]  = pc.gx_gu; OUT.o[1]  = n1; OUT.o[2]  = 1u; OUT.o[3]  = off;
-    OUT.o[4]  = pc.gx_gu; OUT.o[5]  = nm; OUT.o[6]  = gz; OUT.o[7]  = ng;
-    OUT.o[8]  = pc.gx_dn; OUT.o[9]  = n1; OUT.o[10] = 1u; OUT.o[11] = 0u;
-    OUT.o[12] = pc.gx_dn; OUT.o[13] = nm; OUT.o[14] = gz; OUT.o[15] = 0u;
 }

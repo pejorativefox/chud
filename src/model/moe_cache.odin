@@ -241,6 +241,11 @@ MoE_Cache :: struct {
 	small_b_promo:     int,
 	fused_small_b:     bool, // BDA-unified grouped gate/up/down dispatches for B < 8 (env CHUD_FUSED_MOE=0 disables)
 	split_dma:         bool, // submit resident hits before promo copy+DMA (env CHUD_MOE_SPLIT_DMA=0 disables)
+	// GPU-routed resident hits for 2 <= B <= 4 (env CHUD_GPU_ROUTE=1 enables): moe_route_plan + an indirect hits cmd
+	// run right after the dense cmd; the CPU only does bookkeeping, promotions and misses. slot_map mirrors `lookup`.
+	gpu_route:         bool,
+	slot_map:          []i32,      // [SLOT_MAP_LAYERS * 256] slot index of (layer, expert), -1 = not cached
+	route_buf:         cvk.Buffer, // moe_route_plan output (ROUTE_BUF_BYTES)
 	use_cpu_q8k:          bool, // Zen 3 AVX2 integer Q8_K dot products for CPU MoE misses (env CHUD_CPU_Q8K=0 disables)
 	silu_skip_thresh:     f32,  // Skip CPU `up` row when gate <= thresh (env CHUD_SILU_SKIP; <= -99 disables)
 	gpu_ts_enabled:    bool, // per-layer GPU timestamp queries (env CHUD_MOE_TS=1 enables; forces sync wait)
@@ -330,6 +335,11 @@ moe_cache_init :: proc(
 	mc.fused_small_b = true
 	if env, found := os.lookup_env("CHUD_FUSED_MOE", context.temp_allocator); found {
 		mc.fused_small_b = env != "0"
+	}
+	mc.gpu_route = false
+	if env, found := os.lookup_env("CHUD_GPU_ROUTE", context.temp_allocator); found {
+		mc.gpu_route = env != "0"
+		fmt.printf("[moe] GPU-routed small-B hits = %v (CHUD_GPU_ROUTE)\n", mc.gpu_route)
 	}
 	mc.split_dma = true
 	if env, found := os.lookup_env("CHUD_MOE_SPLIT_DMA", context.temp_allocator); found {
@@ -530,6 +540,8 @@ moe_cache_init :: proc(
 	}
 	mc.slots = make([]Cache_Slot, num_slots + mc.ephem_slots)
 	mc.lookup = make(map[Expert_Key]int, num_slots * 2)
+	mc.slot_map = make([]i32, SLOT_MAP_LAYERS * 256)
+	for i in 0 ..< len(mc.slot_map) do mc.slot_map[i] = -1
 	mc.freq = make(map[Expert_Key]u16, num_slots * 4)
 	mc.freq_window = num_slots * 16
 	if env, found := os.lookup_env("CHUD_MOE_ADMIT", context.temp_allocator); found && env == "0" {
@@ -618,9 +630,11 @@ moe_cache_destroy :: proc(ctx: ^cvk.Context, mc: ^MoE_Cache) {
 	cvk.destroy_buffer(ctx, &mc.tmp_act)
 	cvk.destroy_buffer(ctx, &mc.hit_x_buf)
 	cvk.destroy_buffer(ctx, &mc.hit_y_buf)
+	cvk.destroy_buffer(ctx, &mc.route_buf)
 	cvk.slab_destroy(ctx, &mc.slab_alloc)
 	delete(mc.slots)
 	delete(mc.lookup)
+	delete(mc.slot_map)
 	delete(mc.freq)
 	delete(mc.cpu_gate)
 	delete(mc.cpu_up)
@@ -633,6 +647,124 @@ moe_cache_destroy :: proc(ctx: ^cvk.Context, mc: ^MoE_Cache) {
 	delete(mc.cpu_x_q8)
 	delete(mc.cpu_act_q8)
 	delete(mc.promo_buf)
+}
+
+SLOT_MAP_LAYERS :: 64
+ROUTE_BUF_BYTES :: 5120 // moe_route_plan output: args, assignments, tok_map @512, gu1/gu/dn1/dn tables @1024/2048/3072/4096
+
+@(private)
+lookup_set :: proc(mc: ^MoE_Cache, key: Expert_Key, slot_idx: int) {
+	mc.lookup[key] = slot_idx
+	if int(key.layer_idx) < SLOT_MAP_LAYERS && key.expert_id < 256 {
+		mc.slot_map[int(key.layer_idx) * 256 + int(key.expert_id)] = i32(slot_idx)
+	}
+}
+
+@(private)
+lookup_del :: proc(mc: ^MoE_Cache, key: Expert_Key) {
+	delete_key(&mc.lookup, key)
+	if int(key.layer_idx) < SLOT_MAP_LAYERS && key.expert_id < 256 {
+		mc.slot_map[int(key.layer_idx) * 256 + int(key.expert_id)] = -1
+	}
+}
+
+// True if this layer's MoE can take the GPU-routed hit path for `batch_b` tokens.
+moe_gpu_route_ok :: proc(mc: ^MoE_Cache, qb: ^quant.Quant_Backend, layer_idx: u16, batch_b, top_k, n_exp: int, ram_experts: []Expert_RAM_Desc) -> bool {
+	if !mc.gpu_route || !mc.fused_small_b || mc.gpu_ts_enabled || mc.pf_gpu.base >= 0 do return false
+	if batch_b < 2 || batch_b > 4 || top_k > 8 || n_exp != 256 || int(layer_idx) >= SLOT_MAP_LAYERS || len(ram_experts) == 0 do return false
+	d := ram_experts[0]
+	if d.gate_fmt != d.up_fmt do return false
+	vg, f1 := qb.vtables[d.gate_fmt]
+	vd, f2 := qb.vtables[d.down_fmt]
+	return f1 && f2 && len(vg.moe_gu_shader) > 0 && len(vg.moe_gu1_shader) > 0 && len(vd.moe_dn_shader) > 0 && len(vd.moe_dn1_shader) > 0
+}
+
+// Records moe_route_plan for `layer_idx` into the dense cmd (router logits -> route_buf). The slot row only lists
+// experts whose slot is valid and whose promotion DMA has completed; anything else is planned as a miss.
+moe_record_route_plan :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, cmd: vk.CommandBuffer, layer_idx: u16, logits: cvk.Buffer_Slice, batch_b, top_k: int) -> bool {
+	if mc.route_buf.handle == 0 {
+		b, ok := cvk.create_buffer(ctx, ROUTE_BUF_BYTES, .VRAM_LOCAL)
+		if !ok do return false
+		mc.route_buf = b
+	}
+	row: [256 * 6]u32
+	base := int(layer_idx) * 256
+	for e in 0 ..< 256 {
+		si := mc.slot_map[base + e]
+		if si < 0 do continue
+		s := &mc.slots[si]
+		if !s.valid do continue
+		if s.ready_timeline > 0 {
+			if !cvk.is_timeline_complete(ctx, s.ready_timeline) do continue
+			s.ready_timeline = 0
+		}
+		g := u64(s.gate_slice.device_addr)
+		u := u64(s.up_slice.device_addr)
+		d := u64(s.down_slice.device_addr)
+		row[e * 6 + 0] = u32(g); row[e * 6 + 1] = u32(g >> 32)
+		row[e * 6 + 2] = u32(u); row[e * 6 + 3] = u32(u >> 32)
+		row[e * 6 + 4] = u32(d); row[e * 6 + 5] = u32(d >> 32)
+	}
+	slots_sl := cvk.rebar_write(ctx, &row[0], size_of(row))
+	pipe := cvk.get_pipeline(ctx, "moe_route_plan", 3, 16, true) or_return
+	Plan_Push :: struct { batch, top_k, gx_gu, gx_dn: u32 }
+	pp := Plan_Push{u32(batch_b), u32(top_k), (mc.d_ff + 1) / 2, (mc.d_model + 3) / 4}
+	bufs := [3]cvk.Buffer_Slice{logits, slots_sl, cvk.buffer_full_slice(&mc.route_buf)}
+	if !cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pp, size_of(Plan_Push), 1) do return false
+	cvk.cmd_compute_indirect_barrier(cmd)
+	return true
+}
+
+// Records the GPU-routed hits of one layer (shared expert + indirect moe_gu1/gu/dn1/dn over route_buf's tables +
+// scatter): y = y_shexp * sigmoid(shg) + sum_hits w * expert(x). Valid in any order after moe_record_route_plan.
+moe_record_gpu_hits :: proc(
+	mc: ^MoE_Cache, ctx: ^cvk.Context, qb: ^quant.Quant_Backend, cmd: vk.CommandBuffer,
+	gate_fmt, down_fmt: quant.Quant_Format,
+	x_gpu, y_gpu, shexp_gate_gpu: cvk.Buffer_Slice, shexp: Shared_Expert_GPU, batch_b: int,
+) -> bool {
+	MAX_ROWS :: 32
+	d_ff := int(mc.d_ff)
+	d_model := int(mc.d_model)
+	rb := &mc.route_buf
+	args := proc(rb: ^cvk.Buffer, i: int) -> cvk.Buffer_Slice { return cvk.buffer_sub_slice(rb, vk.DeviceSize(16 * i), 16) }
+	tab := proc(rb: ^cvk.Buffer, i: int) -> cvk.Buffer_Slice { return cvk.buffer_sub_slice(rb, vk.DeviceSize(1024 * (i + 1)), 1024) }
+	tok_map := cvk.buffer_sub_slice(rb, 512, 256)
+	act_sl := cvk.buffer_sub_slice(&mc.tmp_act, 0, vk.DeviceSize(MAX_ROWS * d_ff * size_of(f32)))
+	hit_y_sl := cvk.buffer_sub_slice(&mc.hit_y_buf, 0, vk.DeviceSize(MAX_ROWS * d_model * size_of(f32)))
+	sh_g := cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
+	sh_u := cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
+	sh_a := cvk.buffer_sub_slice(&mc.tmp_act,  vk.DeviceSize(MAX_ROWS * d_ff * size_of(f32)), vk.DeviceSize(batch_b * d_ff * size_of(f32)))
+	swiglu_pipe  := cvk.get_pipeline(ctx, "swiglu", 3, size_of(u32), true) or_return
+	scatter_pipe := cvk.get_pipeline(ctx, "moe_scatter_add", 4, 4 * size_of(u32), true) or_return
+
+	cvk.cmd_compute_barrier(cmd)
+	if shexp.enabled {
+		if !quant.gpu_gemv(qb, ctx, cmd, shexp.gate, x_gpu, sh_g, u32(batch_b), 1.0, false) do return false
+		if !quant.gpu_gemv(qb, ctx, cmd, shexp.up,   x_gpu, sh_u, u32(batch_b), 1.0, false) do return false
+	}
+	if !quant.gpu_moe_grouped_indirect(qb, ctx, cmd, gate_fmt, true, true,  tab(rb, 0), x_gpu, act_sl, args(rb, 0), mc.d_ff, mc.d_model) do return false
+	if !quant.gpu_moe_grouped_indirect(qb, ctx, cmd, gate_fmt, true, false, tab(rb, 1), x_gpu, act_sl, args(rb, 1), mc.d_ff, mc.d_model) do return false
+	cvk.cmd_compute_barrier(cmd)
+	if shexp.enabled {
+		n_sh := u32(batch_b * d_ff)
+		sw_b := [3]cvk.Buffer_Slice{sh_g, sh_u, sh_a}
+		if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_b[:], &n_sh, size_of(u32), (n_sh + 255) / 256) do return false
+	}
+	if !quant.gpu_moe_grouped_indirect(qb, ctx, cmd, down_fmt, false, true,  tab(rb, 2), act_sl, hit_y_sl, args(rb, 2), mc.d_model, mc.d_ff) do return false
+	if !quant.gpu_moe_grouped_indirect(qb, ctx, cmd, down_fmt, false, false, tab(rb, 3), act_sl, hit_y_sl, args(rb, 3), mc.d_model, mc.d_ff) do return false
+	cvk.cmd_compute_barrier(cmd)
+	scale_mode: u32 = 3
+	if shexp.enabled {
+		if !quant.gpu_gemv(qb, ctx, cmd, shexp.down, sh_a, y_gpu, u32(batch_b), 1.0, false) do return false
+		cvk.cmd_compute_barrier(cmd)
+		scale_mode = 1
+	}
+	Scatter_Push :: struct { dim, max_k, scale_mode: u32, const_scale: f32 }
+	sp := Scatter_Push{dim = mc.d_model, max_k = 8, scale_mode = scale_mode, const_scale = 1.0}
+	sc_bufs := [4]cvk.Buffer_Slice{y_gpu, hit_y_sl, tok_map, shexp_gate_gpu}
+	if !cvk.cmd_dispatch(ctx, cmd, scatter_pipe, sc_bufs[:], &sp, size_of(Scatter_Push), (mc.d_model + 255) / 256, u32(batch_b), 1) do return false
+	cvk.cmd_compute_barrier(cmd)
+	return true
 }
 
 @(private)
@@ -726,7 +858,7 @@ promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key,
 		// Evict LRU tail of this size tier
 		slot_idx = t.lru_tail
 		old_key := mc.slots[slot_idx].key
-		delete_key(&mc.lookup, old_key)
+		lookup_del(mc, old_key)
 		if int(old_key.layer_idx) < len(mc.layer_cached) {
 			mc.layer_cached[old_key.layer_idx] -= 1
 		}
@@ -772,7 +904,7 @@ promote_expert_async :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, key: Expert_Key,
 	slot_bind_desc(s, desc, mc.d_model, mc.d_ff)
 	s.ready_timeline = sig_val
 
-	mc.lookup[key] = slot_idx
+	lookup_set(mc, key, slot_idx)
 	if int(key.layer_idx) < len(mc.layer_cached) {
 		mc.layer_cached[key.layer_idx] += 1
 	}
@@ -1819,8 +1951,12 @@ moe_forward_prefill :: proc(
 	shexp: Shared_Expert_GPU,
 	async_chain := false,
 	cpu_ram_experts: []Expert_RAM_Desc = nil,
+	// GPU-routed mode (moe_record_route_plan + moe_record_gpu_hits already submitted): gpu_hit[e] = the plan ran
+	// expert e as a resident hit. Those only get bookkeeping here; everything else is promoted (cmd2) or CPU.
+	gpu_hit: []bool = nil,
 ) -> (rebar_partial: cvk.Buffer_Slice, has_cpu_miss: bool, ok: bool) {
 	t_start := time.now()
+	gpu_mode := gpu_hit != nil
 	n_exp := len(ram_experts)
 	d_model := int(mc.d_model)
 	d_ff := int(mc.d_ff)
@@ -1865,7 +2001,7 @@ moe_forward_prefill :: proc(
 		}
 	}
 
-	Miss_Cand :: struct { expert_id: u16, cnt: int }
+	Miss_Cand :: struct { expert_id: u16, cnt: int, no_promo: bool }
 	miss_cands := make([dynamic]Miss_Cand, 0, n_exp, context.temp_allocator)
 	is_promoted := make([]bool, n_exp, context.temp_allocator)
 	active_hit_slot := make([]bool, mc.num_slots, context.temp_allocator)
@@ -1879,6 +2015,21 @@ moe_forward_prefill :: proc(
 		mc.stats.total_routed += u64(cnt)
 		if update_policy {
 			moe_freq_bump(mc, key, cnt)
+		}
+		if gpu_mode {
+			slot_idx, found := mc.lookup[key]
+			if gpu_hit[e] {
+				// Ran on the GPU: the plan only lists valid, DMA-complete slots of this layer.
+				assert(found)
+				if update_policy do lru_touch(mc, slot_idx)
+				active_hit_slot[slot_idx] = true
+				mc.stats.gpu_hits += u64(cnt)
+			} else {
+				// Not resident, or resident but its promotion DMA was still in flight when planned: CPU miss
+				// (never re-promoted: it already has a slot).
+				append(&miss_cands, Miss_Cand{expert_id = u16(e), cnt = cnt, no_promo = found})
+			}
+			continue
 		}
 		if slot_idx, found := mc.lookup[key]; found && mc.slots[slot_idx].valid {
 			if update_policy {
@@ -1960,6 +2111,7 @@ moe_forward_prefill :: proc(
 		cur_src_off: vk.DeviceSize = 0
 		for cand in miss_cands {
 			if len(promo_items) >= max_promo || cand.cnt < min_cnt do break
+			if cand.no_promo do continue
 			slot_idx := -1
 			if t_layer.free_cursor < t_layer.slot_end {
 				slot_idx = t_layer.free_cursor
@@ -1975,7 +2127,7 @@ moe_forward_prefill :: proc(
 				slot_idx = evict_cur
 				evict_cur = mc.slots[slot_idx].lru_prev
 				old_key := mc.slots[slot_idx].key
-				delete_key(&mc.lookup, old_key)
+				lookup_del(mc, old_key)
 				if int(old_key.layer_idx) < len(mc.layer_cached) {
 					mc.layer_cached[old_key.layer_idx] -= 1
 				}
@@ -2036,7 +2188,7 @@ moe_forward_prefill :: proc(
 				base_slot := mc.num_slots + ephem_bank_used * bank_slots
 				for cand in miss_cands {
 					if ephem_used >= ephem_target || cur_src_off + mc.slot_bytes > staging_slot_bytes do break
-					if picked_cand[cand.expert_id] do continue
+					if picked_cand[cand.expert_id] || cand.no_promo do continue
 					picked_cand[cand.expert_id] = true
 					slot_idx := base_slot + ephem_used
 					ephem_used += 1
@@ -2060,7 +2212,7 @@ moe_forward_prefill :: proc(
 
 		if len(promo_items) > 0 {
 			direct_rebar := (ephem_used == 0) && (mc.slots[promo_items[0].slot_idx].gate_slice.mapped != nil)
-			do_split_dma = mc.split_dma && !direct_rebar && (len(hit_groups) > 0 || shexp.enabled)
+			do_split_dma = (mc.split_dma && !direct_rebar && (len(hit_groups) > 0 || shexp.enabled)) || gpu_mode
 
 			tl_promo: u64 = 0
 			if !do_split_dma {
@@ -2111,7 +2263,7 @@ moe_forward_prefill :: proc(
 					key := Expert_Key{layer_idx = layer_idx, expert_id = it.expert_id}
 					s.key = key
 					s.valid = true
-					mc.lookup[key] = it.slot_idx
+					lookup_set(mc, key, it.slot_idx)
 					if int(layer_idx) < len(mc.layer_cached) {
 						mc.layer_cached[layer_idx] += 1
 					}
@@ -2159,91 +2311,97 @@ moe_forward_prefill :: proc(
 		mc.pf_prof.n_hit_toks += u64(len(hit_tok_idx) + len(promo_hit_tok_idx))
 	}
 
-	cvk.reset_descriptor_pool_moe(ctx)
-	cmd, c_ok := cvk.begin_compute_moe(ctx)
-	if !c_ok do return rebar_partial, false, false
-
-	// GPU timestamps for small-B profiling (opt-in CHUD_MOE_TS=1; disables async_chain for accurate reads)
-	use_ts := sbp_on && mc.gpu_ts_enabled && cvk.ts_ensure(ctx)
-	if use_ts {
-		cvk.cmd_ts_reset(ctx, cmd, 6)
-		cvk.cmd_ts(ctx, cmd, 0, {.TOP_OF_PIPE})
-	}
-	// CHUD_MOE_TS=1 + CHUD_DECODE_TS=1: per-dispatch table of the (synchronously waited) small-B MoE command buffer
-	moe_dprof := use_ts && decode_ts_enabled()
-	if moe_dprof do cvk.dprof_begin(ctx, 1, cmd, false)
-	pf_ts := mc.pf_gpu.base >= 0
-	if pf_ts do cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 2), {.TOP_OF_PIPE})
-	if pf_ts && mc.pf_gpu.dispatch do cvk.dprof_begin(ctx, 1, cmd, false)
-
+	use_ts, moe_dprof, pf_ts := false, false, false
+	total_hits := 0
 	swiglu_pipe,  p1 := cvk.get_pipeline(ctx, "swiglu",            3, size_of(u32),     true); if !p1 do return rebar_partial, false, false
 	scale_sh_p,   p2 := cvk.get_pipeline(ctx, "moe_scale_shexp",   2, size_of(u32),     true); if !p2 do return rebar_partial, false, false
 	gather_pipe,  p3 := cvk.get_pipeline(ctx, "moe_gather_tokens", 3, size_of(u32),     true); if !p3 do return rebar_partial, false, false
 	scatter_pipe, p4 := cvk.get_pipeline(ctx, "moe_scatter_add",   4, 4 * size_of(u32), true); if !p4 do return rebar_partial, false, false
+	if !gpu_mode {
+		cvk.reset_descriptor_pool_moe(ctx)
+		cmd, c_ok := cvk.begin_compute_moe(ctx)
+		if !c_ok do return rebar_partial, false, false
 
-	// 2a+2b. Shared Expert + Resident GPU Hit Experts (overlapped with BDA when grouped!)
-	total_hits := len(hit_tok_idx)
-	if total_hits > 0 && moe_use_grouped(mc, qb, hit_groups[:], batch_b) {
-		if use_ts do cvk.cmd_ts(ctx, cmd, 1)
-		if !moe_record_grouped_bda(
-			mc, ctx, qb, cmd, x_gpu, y_gpu, shexp_gate_gpu, shexp, true,
-			hit_groups[:], hit_tok_idx[:], tok_map, batch_b,
-			swiglu_pipe, gather_pipe, scatter_pipe, use_ts,
-		) {
-			return rebar_partial, false, false
+		// GPU timestamps for small-B profiling (opt-in CHUD_MOE_TS=1; disables async_chain for accurate reads)
+		use_ts = sbp_on && mc.gpu_ts_enabled && cvk.ts_ensure(ctx)
+		if use_ts {
+			cvk.cmd_ts_reset(ctx, cmd, 6)
+			cvk.cmd_ts(ctx, cmd, 0, {.TOP_OF_PIPE})
 		}
-	} else {
-		if shexp.enabled {
-			sh_g := cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
-			sh_u := cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
-			sh_a := cvk.buffer_sub_slice(&mc.tmp_act,  0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
-			if !quant.gpu_gemv(qb, ctx, cmd, shexp.gate, x_gpu, sh_g, u32(batch_b), 1.0, false) do return rebar_partial, false, false
-			if !quant.gpu_gemv(qb, ctx, cmd, shexp.up,   x_gpu, sh_u, u32(batch_b), 1.0, false) do return rebar_partial, false, false
-			cvk.cmd_compute_barrier(cmd)
+		// CHUD_MOE_TS=1 + CHUD_DECODE_TS=1: per-dispatch table of the (synchronously waited) small-B MoE command buffer
+		moe_dprof = use_ts && decode_ts_enabled()
+		if moe_dprof do cvk.dprof_begin(ctx, 1, cmd, false)
+		pf_ts = mc.pf_gpu.base >= 0
+		if pf_ts do cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 2), {.TOP_OF_PIPE})
+		if pf_ts && mc.pf_gpu.dispatch do cvk.dprof_begin(ctx, 1, cmd, false)
 
-			n_sh := u32(batch_b * d_ff)
-			sw_b := [3]cvk.Buffer_Slice{sh_g, sh_u, sh_a}
-			if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_b[:], &n_sh, size_of(u32), (n_sh + 255) / 256) do return rebar_partial, false, false
-			cvk.cmd_compute_barrier(cmd)
 
-			if !quant.gpu_gemv(qb, ctx, cmd, shexp.down, sh_a, y_gpu, u32(batch_b), 1.0, false) do return rebar_partial, false, false
-			cvk.cmd_compute_barrier(cmd)
-
-			if total_hits == 0 {
-				dm := mc.d_model
-				sc_b := [2]cvk.Buffer_Slice{y_gpu, shexp_gate_gpu}
-				if !cvk.cmd_dispatch(ctx, cmd, scale_sh_p, sc_b[:], &dm, size_of(u32), (mc.d_model + 255) / 256, u32(batch_b), 1) do return rebar_partial, false, false
-				cvk.cmd_compute_barrier(cmd)
-			}
-		} else if total_hits == 0 {
-			vk.CmdFillBuffer(cmd, y_gpu.buf, y_gpu.offset, vk.DeviceSize(batch_b * d_model * size_of(f32)), 0)
-			cvk.cmd_compute_barrier(cmd)
-		}
-		if use_ts do cvk.cmd_ts(ctx, cmd, 1)
-
-		if total_hits > 0 {
-			sc_mode: u32 = 1 if shexp.enabled else 3
-			if !moe_record_hit_groups(
-				mc, ctx, qb, cmd, x_gpu, y_gpu, shexp_gate_gpu, sc_mode,
+		// 2a+2b. Shared Expert + Resident GPU Hit Experts (overlapped with BDA when grouped!)
+		total_hits = len(hit_tok_idx)
+		if total_hits > 0 && moe_use_grouped(mc, qb, hit_groups[:], batch_b) {
+			if use_ts do cvk.cmd_ts(ctx, cmd, 1)
+			if !moe_record_grouped_bda(
+				mc, ctx, qb, cmd, x_gpu, y_gpu, shexp_gate_gpu, shexp, true,
 				hit_groups[:], hit_tok_idx[:], tok_map, batch_b,
 				swiglu_pipe, gather_pipe, scatter_pipe, use_ts,
 			) {
 				return rebar_partial, false, false
 			}
-		}
-	}
-	if moe_dprof do cvk.dprof_end(ctx, 1)
-	use_ts = use_ts && total_hits > 0
-	if use_ts do cvk.cmd_ts(ctx, cmd, 5)
-	if pf_ts {
-		if mc.pf_gpu.dispatch do cvk.dprof_end(ctx, 1)
-		cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 3), {.BOTTOM_OF_PIPE})
-		mc.pf_gpu.wrote[1] = true
-	}
+		} else {
+			if shexp.enabled {
+				sh_g := cvk.buffer_sub_slice(&mc.tmp_gate, 0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
+				sh_u := cvk.buffer_sub_slice(&mc.tmp_up,   0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
+				sh_a := cvk.buffer_sub_slice(&mc.tmp_act,  0, vk.DeviceSize(batch_b * d_ff * size_of(f32)))
+				if !quant.gpu_gemv(qb, ctx, cmd, shexp.gate, x_gpu, sh_g, u32(batch_b), 1.0, false) do return rebar_partial, false, false
+				if !quant.gpu_gemv(qb, ctx, cmd, shexp.up,   x_gpu, sh_u, u32(batch_b), 1.0, false) do return rebar_partial, false, false
+				cvk.cmd_compute_barrier(cmd)
 
+				n_sh := u32(batch_b * d_ff)
+				sw_b := [3]cvk.Buffer_Slice{sh_g, sh_u, sh_a}
+				if !cvk.cmd_dispatch(ctx, cmd, swiglu_pipe, sw_b[:], &n_sh, size_of(u32), (n_sh + 255) / 256) do return rebar_partial, false, false
+				cvk.cmd_compute_barrier(cmd)
+
+				if !quant.gpu_gemv(qb, ctx, cmd, shexp.down, sh_a, y_gpu, u32(batch_b), 1.0, false) do return rebar_partial, false, false
+				cvk.cmd_compute_barrier(cmd)
+
+				if total_hits == 0 {
+					dm := mc.d_model
+					sc_b := [2]cvk.Buffer_Slice{y_gpu, shexp_gate_gpu}
+					if !cvk.cmd_dispatch(ctx, cmd, scale_sh_p, sc_b[:], &dm, size_of(u32), (mc.d_model + 255) / 256, u32(batch_b), 1) do return rebar_partial, false, false
+					cvk.cmd_compute_barrier(cmd)
+				}
+			} else if total_hits == 0 {
+				vk.CmdFillBuffer(cmd, y_gpu.buf, y_gpu.offset, vk.DeviceSize(batch_b * d_model * size_of(f32)), 0)
+				cvk.cmd_compute_barrier(cmd)
+			}
+			if use_ts do cvk.cmd_ts(ctx, cmd, 1)
+
+			if total_hits > 0 {
+				sc_mode: u32 = 1 if shexp.enabled else 3
+				if !moe_record_hit_groups(
+					mc, ctx, qb, cmd, x_gpu, y_gpu, shexp_gate_gpu, sc_mode,
+					hit_groups[:], hit_tok_idx[:], tok_map, batch_b,
+					swiglu_pipe, gather_pipe, scatter_pipe, use_ts,
+				) {
+					return rebar_partial, false, false
+				}
+			}
+		}
+		if moe_dprof do cvk.dprof_end(ctx, 1)
+		use_ts = use_ts && total_hits > 0
+		if use_ts do cvk.cmd_ts(ctx, cmd, 5)
+		if pf_ts {
+			if mc.pf_gpu.dispatch do cvk.dprof_end(ctx, 1)
+			cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 3), {.BOTTOM_OF_PIPE})
+			mc.pf_gpu.wrote[1] = true
+		}
+
+		if !cvk.vk_check(vk.EndCommandBuffer(cmd), "EndCommandBuffer(moe_prefill)") do return rebar_partial, false, false
+		if !cvk.submit_compute_moe_async(ctx, max_wait_tl, use_fence = !(async_chain && !use_ts)) do return rebar_partial, false, false
+	} else {
+		cvk.reset_descriptor_pool_moe(ctx) // cmd2 (promotions) records from the MoE pool
+	}
 	do_async := async_chain && !use_ts
-	if !cvk.vk_check(vk.EndCommandBuffer(cmd), "EndCommandBuffer(moe_prefill)") do return rebar_partial, false, false
-	if !cvk.submit_compute_moe_async(ctx, max_wait_tl, use_fence = !do_async) do return rebar_partial, false, false
 
 	// 2c. If split-DMA: while GPU is ALREADY chewing through shexp + resident hits, copy promoted experts to
 	// staging, kick async DMA, and submit cmd2 (waiting on tl_promo) so DMA overlaps completely with GPU compute!
