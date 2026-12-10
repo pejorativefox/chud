@@ -187,6 +187,7 @@ PF_TS_PER_LAYER  :: 8
 PF_TS_HEAD       :: PF_TS_FIRST + 2 * PF_TS_PER_LAYER // head cmd start/end
 Prefill_Gpu_Prof :: struct {
 	enabled:  bool,
+	dispatch: bool,    // CHUD_PREFILL_TS=2: also per-dispatch breakdown of the dense + MoE cmds (cvk dprof)
 	base:     int,     // query base for the layer being recorded, -1 = off
 	wrote:    [4]bool, // dense, MoE, cmd2, DeltaNet step written for the layer at `base`
 	chunks:   u64,
@@ -353,7 +354,8 @@ moe_cache_init :: proc(
 	mc.pf_gpu.base = -1
 	if env, found := os.lookup_env("CHUD_PREFILL_TS", context.temp_allocator); found && env != "0" {
 		mc.pf_gpu.enabled = true
-		fmt.println("[moe] prefill GPU timestamps on (CHUD_PREFILL_TS)")
+		mc.pf_gpu.dispatch = env == "2"
+		fmt.printf("[moe] prefill GPU timestamps on (CHUD_PREFILL_TS=%s)\n", env)
 	}
 	mc.ephem_enabled = (budget_mib >= 512 && max_prefill_tokens >= 64)
 	if env, found := os.lookup_env("CHUD_EPHEM_PREFILL", context.temp_allocator); found {
@@ -2163,6 +2165,7 @@ moe_forward_prefill :: proc(
 	}
 	pf_ts := mc.pf_gpu.base >= 0
 	if pf_ts do cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 2), {.TOP_OF_PIPE})
+	if pf_ts && mc.pf_gpu.dispatch do cvk.dprof_begin(ctx, 1, cmd, false)
 
 	swiglu_pipe,  p1 := cvk.get_pipeline(ctx, "swiglu",            3, size_of(u32),     true); if !p1 do return rebar_partial, false, false
 	scale_sh_p,   p2 := cvk.get_pipeline(ctx, "moe_scale_shexp",   2, size_of(u32),     true); if !p2 do return rebar_partial, false, false
@@ -2223,6 +2226,7 @@ moe_forward_prefill :: proc(
 	use_ts = use_ts && total_hits > 0
 	if use_ts do cvk.cmd_ts(ctx, cmd, 5)
 	if pf_ts {
+		if mc.pf_gpu.dispatch do cvk.dprof_end(ctx, 1)
 		cvk.cmd_ts(ctx, cmd, u32(mc.pf_gpu.base + 3), {.BOTTOM_OF_PIPE})
 		mc.pf_gpu.wrote[1] = true
 	}

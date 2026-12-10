@@ -12,6 +12,7 @@ Compute_Pipeline :: struct {
 	num_bindings:  u32,
 	push_size:     u32,
 	wave32_locked: bool,
+	name:          string, // shader name (set by get_pipeline; used by the dispatch profiler)
 }
 
 create_compute_pipeline :: proc(
@@ -129,6 +130,7 @@ get_pipeline :: proc(
 		return p, false
 	}
 	key := strings.clone(name)
+	pipe.name = key
 	ctx.pipelines[key] = pipe
 	return pipe, true
 }
@@ -194,6 +196,7 @@ cmd_dispatch :: proc(
 		vk.CmdPushConstants(cmd, pipe.layout, {.COMPUTE}, 0, push_size, push_data)
 	}
 	vk.CmdDispatch(cmd, gx, gy, gz)
+	dprof_after_dispatch(ctx, cmd, pipe.name, gx, gy, gz)
 	return true
 }
 

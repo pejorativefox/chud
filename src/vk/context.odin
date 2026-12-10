@@ -4,6 +4,7 @@ import "core:c"
 import "core:dynlib"
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import vk "vendor:vulkan"
 
@@ -85,9 +86,133 @@ Context :: struct {
 
 	// GPU timestamp queries (profiling only; created lazily by ts_ensure)
 	ts_pool:                vk.QueryPool,
+	dprof:                  Dispatch_Prof,
 }
 
-TS_MAX_QUERIES :: 64
+TS_MAX_QUERIES :: 512
+
+// ---- Per-dispatch GPU profiler ----
+// A slot records one command buffer: a timestamp at its start, then a BOTTOM_OF_PIPE timestamp after every
+// cmd_dispatch on it. Each dispatch is charged the time since the previous timestamp, so barrier waits and copies
+// recorded before it count toward it. BOTTOM_OF_PIPE drains the GPU between dispatches, so totals run a bit high
+// (no overlap between neighbouring dispatches): use it to rank kernels, not for absolute timings.
+// Queries: slot 0 = 32..271, slot 1 = 272..511 (0..31 are used by the other profilers).
+DPROF_SLOTS     :: 2
+DPROF_FIRST     :: 32
+DPROF_PER_SLOT  :: (TS_MAX_QUERIES - DPROF_FIRST) / DPROF_SLOTS
+
+Dispatch_Key :: struct {
+	name:       string,
+	gx, gy, gz: u32,
+}
+
+Dispatch_Stat :: struct {
+	us:    f64,
+	calls: u64,
+}
+
+Dispatch_Slot :: struct {
+	cmd:      vk.CommandBuffer, // recording target; nil = not recording
+	by_shape: bool,             // key by grid shape too (else by kernel name only)
+	n:        int,              // dispatch timestamps written after the start one
+	overflow: bool,
+	pending:  bool,             // recorded, not yet collected
+	labels:   [DPROF_PER_SLOT]Dispatch_Key,
+	stats:    map[Dispatch_Key]Dispatch_Stat,
+}
+
+Dispatch_Prof :: struct {
+	slots: [DPROF_SLOTS]Dispatch_Slot,
+}
+
+dprof_slot_first :: #force_inline proc(slot: int) -> u32 {
+	return u32(DPROF_FIRST + slot * DPROF_PER_SLOT)
+}
+
+// Start recording `cmd` into `slot` (the slot must have been collected). Call right after BeginCommandBuffer.
+dprof_begin :: proc(ctx: ^Context, slot: int, cmd: vk.CommandBuffer, by_shape: bool) {
+	s := &ctx.dprof.slots[slot]
+	first := dprof_slot_first(slot)
+	vk.CmdResetQueryPool(cmd, ctx.ts_pool, first, DPROF_PER_SLOT)
+	vk.CmdWriteTimestamp(cmd, {.TOP_OF_PIPE}, ctx.ts_pool, first)
+	s.cmd = cmd
+	s.by_shape = by_shape
+	s.n = 0
+	s.overflow = false
+	s.pending = true
+}
+
+@(private)
+dprof_after_dispatch :: proc(ctx: ^Context, cmd: vk.CommandBuffer, name: string, gx, gy, gz: u32) {
+	for slot in 0 ..< DPROF_SLOTS {
+		s := &ctx.dprof.slots[slot]
+		if s.cmd != cmd || cmd == nil do continue
+		if s.n >= DPROF_PER_SLOT - 2 { // keep one query for the closing "<rest>" timestamp
+			s.overflow = true
+			return
+		}
+		s.labels[s.n] = Dispatch_Key{name, gx, gy, gz} if s.by_shape else Dispatch_Key{name = name}
+		s.n += 1
+		vk.CmdWriteTimestamp(cmd, {.BOTTOM_OF_PIPE}, ctx.ts_pool, dprof_slot_first(slot) + u32(s.n))
+		return
+	}
+}
+
+// Stop recording (call before EndCommandBuffer). Dispatches past the query budget are lumped into "<rest>".
+dprof_end :: proc(ctx: ^Context, slot: int) {
+	s := &ctx.dprof.slots[slot]
+	if s.cmd == nil do return
+	if s.overflow {
+		s.labels[s.n] = Dispatch_Key{name = "<rest>"}
+		s.n += 1
+		vk.CmdWriteTimestamp(s.cmd, {.BOTTOM_OF_PIPE}, ctx.ts_pool, dprof_slot_first(slot) + u32(s.n))
+	}
+	s.cmd = nil
+}
+
+// Read a recorded slot once its command buffer has completed and add the per-dispatch times to its stats.
+dprof_collect :: proc(ctx: ^Context, slot: int) {
+	s := &ctx.dprof.slots[slot]
+	if !s.pending do return
+	s.pending = false
+	t: [DPROF_PER_SLOT]f64
+	if !ts_read_us(ctx, t[:s.n + 1], dprof_slot_first(slot)) do return
+	for i in 0 ..< s.n {
+		st := s.stats[s.labels[i]]
+		st.us += t[i + 1] - t[i]
+		st.calls += 1
+		s.stats[s.labels[i]] = st
+	}
+}
+
+dprof_reset_stats :: proc(ctx: ^Context) {
+	for &s in ctx.dprof.slots do clear(&s.stats)
+}
+
+// Print a slot's kernels sorted by total time, per `per` units (e.g. per prefill chunk).
+dprof_print :: proc(ctx: ^Context, slot: int, title: string, per: f64) {
+	s := &ctx.dprof.slots[slot]
+	if len(s.stats) == 0 do return
+	Row :: struct { key: Dispatch_Key, st: Dispatch_Stat }
+	rows := make([dynamic]Row, 0, len(s.stats), context.temp_allocator)
+	total: f64 = 0
+	for k, v in s.stats {
+		append(&rows, Row{k, v})
+		total += v.us
+	}
+	slice.sort_by(rows[:], proc(a, b: Row) -> bool { return a.st.us > b.st.us })
+	fmt.printf("[prof] %s: %.1f ms per chunk across %d kernels (BOTTOM_OF_PIPE-serialized)\n", title, total / per / 1000.0, len(rows))
+	for r, i in rows {
+		if i >= 25 do break
+		if r.key.gx > 0 {
+			fmt.printf("[prof]   %6.1f ms %5.1f%% %6.1f calls  %s [%d,%d,%d]\n", r.st.us / per / 1000.0, 100.0 * r.st.us / total,
+				f64(r.st.calls) / per, r.key.name, r.key.gx, r.key.gy, r.key.gz)
+		} else {
+			fmt.printf("[prof]   %6.1f ms %5.1f%% %6.1f calls  %s\n", r.st.us / per / 1000.0, 100.0 * r.st.us / total,
+				f64(r.st.calls) / per, r.key.name)
+		}
+	}
+}
 
 // Lazily create the timestamp query pool. Returns false if timestamps are unsupported.
 ts_ensure :: proc(ctx: ^Context) -> bool {

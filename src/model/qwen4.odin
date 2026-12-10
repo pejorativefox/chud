@@ -1005,7 +1005,16 @@ qwen4_prof_reset :: proc(m: ^Qwen4_Model) {
 	m.fwd_prof = {}
 	m.moe_cache.sb_prof = {}
 	m.moe_cache.pf_prof = {}
-	m.moe_cache.pf_gpu = {enabled = m.moe_cache.pf_gpu.enabled, base = -1}
+	m.moe_cache.pf_gpu = {enabled = m.moe_cache.pf_gpu.enabled, dispatch = m.moe_cache.pf_gpu.dispatch, base = -1}
+}
+
+// Per-kernel prefill tables (CHUD_PREFILL_TS=2): print per chunk, then clear. Call before qwen4_prof_reset.
+qwen4_dprof_print :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
+	pg := &m.moe_cache.pf_gpu
+	if !pg.dispatch || pg.chunks == 0 do return
+	cvk.dprof_print(ctx, 0, "dense-cmd kernels", f64(pg.chunks))
+	cvk.dprof_print(ctx, 1, "moe-cmd kernels", f64(pg.chunks))
+	cvk.dprof_reset_stats(ctx)
 }
 
 // One command buffer's GPU execution interval, in timestamp microseconds. kind: 0 dense, 1 MoE, 2 MoE cmd2,
@@ -1281,6 +1290,7 @@ qwen4_forward_batch_ext :: proc(
 		if pf_ts {
 			cvk.cmd_ts_reset(ctx, cmd, PF_TS_PER_LAYER, u32(pf_base))
 			cvk.cmd_ts(ctx, cmd, u32(pf_base), {.TOP_OF_PIPE})
+			if m.moe_cache.pf_gpu.dispatch do cvk.dprof_begin(ctx, 0, cmd, true)
 		}
 
 		if l == 0 {
@@ -1568,10 +1578,15 @@ qwen4_forward_batch_ext :: proc(
 		vk.CmdCopyBuffer(cmd, m.router_logits_buf.handle, ctx.readback_buf.handle, 1, &c_rtr)
 		vk.CmdCopyBuffer(cmd, m.shexp_gate_buf.handle, ctx.readback_buf.handle, 1, &c_shg)
 
-		if pf_ts do cvk.cmd_ts(ctx, cmd, u32(pf_base + 1), {.BOTTOM_OF_PIPE})
+		if pf_ts {
+			if m.moe_cache.pf_gpu.dispatch do cvk.dprof_end(ctx, 0)
+			cvk.cmd_ts(ctx, cmd, u32(pf_base + 1), {.BOTTOM_OF_PIPE})
+		}
 		if !cvk.end_and_submit_compute(ctx) do return false
 		moe_cache_mark_synced(&m.moe_cache)
 		if pf_ts {
+			cvk.dprof_collect(ctx, 0) // dense L done
+			cvk.dprof_collect(ctx, 1) // and therefore MoE L-1 too
 			if pf_prev_base >= 0 do pf_ts_collect(ctx, pf_prev_base, m.moe_cache.pf_gpu.wrote, &pf_iv)
 			pf_prev_base = pf_base
 			m.moe_cache.pf_gpu.base = pf_base
@@ -1711,6 +1726,7 @@ qwen4_forward_batch_ext :: proc(
 	if !cvk.end_and_submit_compute(ctx) do return false
 	moe_cache_mark_synced(&m.moe_cache)
 	if pf_ts {
+		cvk.dprof_collect(ctx, 1) // last layer's MoE
 		if pf_prev_base >= 0 do pf_ts_collect(ctx, pf_prev_base, m.moe_cache.pf_gpu.wrote, &pf_iv)
 		t: [2]f64
 		if cvk.ts_read_us(ctx, t[:], PF_TS_HEAD) do append(&pf_iv, Pf_Interval{t[0], t[1], 4})

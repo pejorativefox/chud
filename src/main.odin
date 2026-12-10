@@ -664,6 +664,7 @@ run_model_qwen4 :: proc(
 	if args.bench {
 		fmt.println("[prof] --- prefill ---")
 		model.qwen4_prof_print(&m)
+		model.qwen4_dprof_print(ctx, &m)
 	}
 	model.qwen4_prof_reset(&m)
 
