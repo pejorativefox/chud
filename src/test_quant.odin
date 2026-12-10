@@ -217,6 +217,11 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 		if !check_gemv_shape(ctx, &qb, .Q6_K, 8192, 256, &st, "Q6_K K=256") do all_ok = false
 	}
 	if !check_hc_up_collapse(ctx, &qb, &st) do all_ok = false
+	if qb.gemv_rpw {
+		if !check_gemv_shape(ctx, &qb, .Q5_K, 1030, 2048, &st, "Q5_K r4") do all_ok = false
+		if !check_gemv_shape(ctx, &qb, .Q6_K, 1030, 4096, &st, "Q6_K r4") do all_ok = false
+		if !check_gemv_shape(ctx, &qb, .Q6_K, 4100, 2048, &st, "Q6_K r4") do all_ok = false
+	}
 	for f in ([3]quant.Quant_Format{.IQ2_XS, .IQ2_S, .IQ3_XXS}) {
 		if !check_moe_grouped(ctx, &qb, f, &st) do all_ok = false
 	}

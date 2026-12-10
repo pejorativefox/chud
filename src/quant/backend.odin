@@ -182,6 +182,8 @@ Quant_Backend :: struct {
 	// Q6_K gemv with K = 256 (HC up-projections) via gemv{,4}_k256_q6_k: x in VGPRs, 8 rows per wave.
 	// Env CHUD_GEMV_K256=0 disables.
 	gemv_k256:      bool,
+	// Q5_K / Q6_K gemv via gemv{,4}_r4_<fmt>: 4 rows per wave, x in VGPRs, no LDS/barriers. Env CHUD_GEMV_RPW=0 disables.
+	gemv_rpw:       bool,
 }
 
 GEMV_SK_SLOT_BYTES :: 256 * 1024
@@ -273,6 +275,19 @@ default_gpu_gemv :: proc(
 		k_pipe := cvk.get_pipeline(ctx, "gemv4_k256_q6_k" if use_gemv4 else "gemv_k256_q6_k", 3, size_of(Gemv_Push), true) or_return
 		k_bufs := [3]cvk.Buffer_Slice{w.slice, x, y}
 		return cvk.cmd_dispatch(ctx, cmd, k_pipe, k_bufs[:], &pc, size_of(Gemv_Push), (w.rows + 31) / 32, 1, gz)
+	}
+	if !use_gemm && qb.gemv_rpw && w.cols % 256 == 0 {
+		r_name := ""
+		#partial switch w.format {
+		case .Q5_K: r_name = "gemv4_r4_q5_k" if use_gemv4 else "gemv_r4_q5_k"
+		case .Q6_K: r_name = "gemv4_r4_q6_k" if use_gemv4 else "gemv_r4_q6_k"
+		}
+		if len(r_name) > 0 {
+			r_pipe := cvk.get_pipeline(ctx, r_name, 3, size_of(Gemv_Push), true) or_return
+			r_gx := (w.rows + 15) / 16
+			r_bufs := [3]cvk.Buffer_Slice{w.slice, x, y}
+			return cvk.cmd_dispatch(ctx, cmd, r_pipe, r_bufs[:], &pc, size_of(Gemv_Push), r_gx, 1, gz)
+		}
 	}
 	if vt.uses_iq_luts {
 		bufs := [4]cvk.Buffer_Slice{w.slice, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
@@ -417,6 +432,11 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 	}
 	qb.gemv_split_k = 8
 	qb.gemv_k256 = true
+	qb.gemv_rpw = true
+	if env, found := os.lookup_env("CHUD_GEMV_RPW", context.temp_allocator); found {
+		qb.gemv_rpw = env != "0"
+		fmt.printf("[quant] gemv_rpw = %v (CHUD_GEMV_RPW)\n", qb.gemv_rpw)
+	}
 	if env, found := os.lookup_env("CHUD_GEMV_K256", context.temp_allocator); found {
 		qb.gemv_k256 = env != "0"
 		fmt.printf("[quant] gemv_k256 = %v (CHUD_GEMV_K256)\n", qb.gemv_k256)

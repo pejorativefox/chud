@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
+#include "common.glsl"
+
+// Q6_K gemv, RPW rows per wave (built as gemv_r4_q6_k / gemv4_r4_q6_k, see build.sh).
+// Per 256-weight block, each lane loads its 8 x values per token once into VGPRs and reuses them for all
+// RPW rows; the RPW rows' weight loads are issued together. No LDS, no barriers.
+// Grid: x = ceil(rows / (4 * RPW)), z = GEMV_NB-token tiles. Lane layout as gemv_q6_k (half_i = lane >> 4).
+
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec2 { vec2 v[]; } X2;
+
+#define RPW 4u
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y) * RPW;
+    uint b0   = gl_WorkGroupID.z * uint(GEMV_NB);
+    if (row0 >= pc.rows || b0 >= pc.batch_size) return; // wave-uniform, no barriers below
+    uint nt = min(uint(GEMV_NB), pc.batch_size - b0);
+    uint nb = pc.cols >> 8u;
+
+    uint half_i  = lane >> 4u;            // 0 or 1
+    uint l2      = lane & 15u;            // 0..15
+    int  sc_sh   = int((l2 >> 3u) * 8u);  // 0 or 8
+    uint sc_base = half_i * 4u;
+    uint tl_l    = min(lane, 8u);
+
+    uint xo2[GEMV_NB];
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) xo2[t] = ((b0 + min(t, nt - 1u)) * pc.cols) >> 1u;
+    uint rbase[RPW];
+    for (uint r = 0u; r < RPW; ++r) rbase[r] = min(row0 + r, pc.rows - 1u) * nb * 105u;
+
+    float acc[RPW][GEMV_NB];
+    for (uint r = 0u; r < RPW; ++r)
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[r][t] = 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint tl[RPW], q0[RPW], q1[RPW], qh[RPW];
+        [[unroll]] for (uint r = 0u; r < RPW; ++r) {
+            uint blk16 = rbase[r] + b * 105u;
+            tl[r] = uint(W16.h[blk16 + 96u + tl_l]); // lanes 0..8: scales[16] + d (lanes > 8 duplicate d)
+            q0[r] = uint(W16.h[blk16 + half_i * 32u + l2]);
+            q1[r] = uint(W16.h[blk16 + half_i * 32u + l2 + 16u]);
+            qh[r] = uint(W16.h[blk16 + 64u + half_i * 16u + l2]);
+        }
+        uint xi2 = b * 128u + half_i * 64u + l2;
+        vec2 xv[GEMV_NB][4];
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) xv[t][j] = (t < nt) ? X2.v[xo2[t] + xi2 + 16u * j] : vec2(0.0);
+        }
+        [[unroll]] for (uint r = 0u; r < RPW; ++r) {
+            float d = unpackHalf2x16(subgroupShuffle(tl[r], 8u)).x;
+            float s0 = d * float(bitfieldExtract(int(subgroupShuffle(tl[r], sc_base + 0u)), sc_sh, 8));
+            float s1 = d * float(bitfieldExtract(int(subgroupShuffle(tl[r], sc_base + 1u)), sc_sh, 8));
+            float s2 = d * float(bitfieldExtract(int(subgroupShuffle(tl[r], sc_base + 2u)), sc_sh, 8));
+            float s3 = d * float(bitfieldExtract(int(subgroupShuffle(tl[r], sc_base + 3u)), sc_sh, 8));
+            uint ql0 = q0[r], ql1 = q1[r], h = qh[r];
+            vec2 w1 = s0 * vec2(
+                float(int((ql0 & 0xFu) | ((h & 3u) << 4u)) - 32),
+                float(int(((ql0 >> 8u) & 0xFu) | (((h >> 8u) & 3u) << 4u)) - 32));
+            vec2 w2 = s1 * vec2(
+                float(int((ql1 & 0xFu) | (((h >> 2u) & 3u) << 4u)) - 32),
+                float(int(((ql1 >> 8u) & 0xFu) | (((h >> 10u) & 3u) << 4u)) - 32));
+            vec2 w3 = s2 * vec2(
+                float(int(((ql0 >> 4u) & 0xFu) | (((h >> 4u) & 3u) << 4u)) - 32),
+                float(int(((ql0 >> 12u) & 0xFu) | (((h >> 12u) & 3u) << 4u)) - 32));
+            vec2 w4 = s3 * vec2(
+                float(int(((ql1 >> 4u) & 0xFu) | (((h >> 6u) & 3u) << 4u)) - 32),
+                float(int(((ql1 >> 12u) & 0xFu) | (((h >> 14u) & 3u) << 4u)) - 32));
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+                acc[r][t] += dot(w1, xv[t][0]) + dot(w2, xv[t][1]) + dot(w3, xv[t][2]) + dot(w4, xv[t][3]);
+            }
+        }
+    }
+
+    for (uint r = 0u; r < RPW; ++r) {
+        uint row = row0 + r;
+        if (row < pc.rows) { // wave-uniform
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+                if (t < nt) store_gemv_result(row, b0 + t, lane, acc[r][t]);
+            }
+        }
+    }
+}
