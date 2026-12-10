@@ -3,7 +3,8 @@
 //   MOE_GU  : BDA-unified fused gate + up + SwiGLU over ALL hit expert groups across ALL VRAM slabs in 1 dispatch!
 //   MOE_DN  : BDA-unified fused down projection over ALL hit expert groups across ALL VRAM slabs in 1 dispatch!
 // MoE grid: y = group, z = GEMV_NB-token tile within the group;
-//   MOE_DN: x = rows / 4 (4 subgroups = 4 rows)
+//   MOE_DN: x = rows / (4 * MOE_DN_RPW) (4 subgroups, each looping over MOE_DN_RPW consecutive rows: one wave per
+//           512-wide row made the per-wave launch/setup cost dominate)
 //   MOE_GU: x = rows / 2 (subgroups 0,1 = gate rows r, r+1; subgroups 2,3 = up rows r, r+1; LDS exchange)
 // Group table GT at binding 0 (32 bytes / group): { w0_addr, w1_addr, tok_off, cnt, tok_pack, _pad }.
 // When tok_pack != 0xFFFFFFFFu (B <= 4 direct-X), MOE_GU reads X directly from cur_buf[tok_pack_byte[ti]] (zero gather!).
@@ -23,6 +24,7 @@ layout(set = 0, binding = 0, std430) readonly buffer GroupTab { MoeGroup g[]; } 
 shared float s_up[2][GEMV_NB];
 #endif
 
+
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint grp  = gl_WorkGroupID.y;
@@ -31,7 +33,7 @@ void main() {
     uint row    = gl_WorkGroupID.x * 2u + (sg & 1u);
     bool is_up  = sg >= 2u;
 #else
-    uint row  = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y) * MOE_DN_RPW;
 #endif
     MoeGroup mg  = GT.g[grp];
     uint tok_off  = mg.tok_off;
@@ -43,9 +45,7 @@ void main() {
     if (gl_WorkGroupID.x * 2u >= pc.rows || b0 >= cnt) return;
     uint safe_row = min(row, pc.rows - 1u);
 #else
-    if (gl_WorkGroupID.x * 4u >= pc.rows || b0 >= cnt) return;
-    bool valid_row = (row < pc.rows);
-    uint safe_row  = min(row, pc.rows - 1u);
+    if (row0 >= pc.rows || b0 >= cnt) return; // no barriers in MOE_DN: per-wave exit is fine
 #endif
     uint nt = min(uint(GEMV_NB), cnt - b0);
     g_nt = nt;
@@ -78,13 +78,38 @@ void main() {
         }
     }
 #else
-    row_dot(mg.w0_addr, safe_row, lane, xo, acc);
-    if (valid_row) {
+    // Lane r keeps row0 + r's sums, then lanes < MOE_DN_RPW store them (coalesced per token).
+    float res[GEMV_NB];
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) res[t] = 0.0;
+#if defined(HAS_ROW_DOT_MULTI_K512)
+    if (pc.cols == 512u && row0 + MOE_DN_RPW <= pc.rows) {
+        float accr[MOE_DN_RPW][GEMV_NB];
+        for (uint r = 0u; r < MOE_DN_RPW; ++r) for (uint t = 0u; t < uint(GEMV_NB); ++t) accr[r][t] = 0.0;
+        row_dot_multi_k512(mg.w0_addr, row0, lane, xo, accr);
+        for (uint r = 0u; r < MOE_DN_RPW; ++r) {
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+                if (t < nt) {
+                    float sum = subgroupAdd(accr[r][t]);
+                    if (lane == r) res[t] = sum;
+                }
+            }
+        }
+    } else
+#endif
+    for (uint r = 0u; r < MOE_DN_RPW; ++r) {
+        uint row = min(row0 + r, pc.rows - 1u);
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[t] = 0.0;
+        row_dot(mg.w0_addr, row, lane, xo, acc);
         for (uint t = 0u; t < uint(GEMV_NB); ++t) {
             if (t < nt) {
                 float sum = subgroupAdd(acc[t]);
-                if (lane == 0u) Y.y[(tok_off + b0 + t) * pc.rows + row] = sum;
+                if (lane == r) res[t] = sum;
             }
+        }
+    }
+    if (lane < MOE_DN_RPW && row0 + lane < pc.rows) {
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            if (t < nt) Y.y[(tok_off + b0 + t) * pc.rows + row0 + lane] = res[t];
         }
     }
 #endif

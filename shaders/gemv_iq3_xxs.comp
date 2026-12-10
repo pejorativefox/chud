@@ -61,6 +61,57 @@ void row_dot_nb2(uint64_t w_addr, uint row, uint lane, uint xo[GEMV_NB], inout f
     uint row16 = row * 2u * 49u;
     IQ3_FAST(2u)
 }
+#if defined(MOE_DN)
+// K = 512 down rows row0 .. row0+MOE_DN_RPW-1 (contiguous, 2 blocks each): all weight loads, then all grid/sign
+// lookups, before any math (see gemv_iq2_s.comp).
+#define HAS_ROW_DOT_MULTI_K512 1
+void row_dot_multi_k512(uint64_t w_addr, uint row0, uint lane, uint xo[GEMV_NB], inout float accr[MOE_DN_RPW][GEMV_NB]) {
+    const uint NBF = 2u * MOE_DN_RPW;
+    uint ib32 = lane >> 2u, l = lane & 3u, s_sh = 7u * l;
+    uint64_t rb = w_addr + uint64_t(row0 * 2u * 49u) * 2ul;
+    W16Ptr Pm = W16Ptr(rb + uint64_t(2u * (lane < 16u ? 33u + lane : 0u)));
+    W16Ptr Pq = W16Ptr(rb + uint64_t(2u * (1u + lane)));
+    uint mf[NBF], qf[NBF];
+    [[unroll]] for (uint j = 0u; j < NBF; ++j) {
+        mf[j] = (lane <= 16u) ? uint(Pm.h[49u * j]) : 0u;
+        qf[j] = uint(Pq.h[49u * j]);
+    }
+    float dbf[NBF]; uint sgf[NBF], glf[NBF], ghf[NBF];
+    [[unroll]] for (uint j = 0u; j < NBF; ++j) {
+        float d = unpackHalf2x16(subgroupShuffle(mf[j], 16u)).x;
+        uint aux32 = subgroupShuffle(mf[j], 2u * ib32) | (subgroupShuffle(mf[j], 2u * ib32 + 1u) << 16u);
+        dbf[j] = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+        sgf[j] = LUT.d[OFF_KSIGNS + ((aux32 >> s_sh) & 127u)];
+        glf[j] = LUT.d[OFF_IQ3XXS + (qf[j] & 0xFFu)];
+        ghf[j] = LUT.d[OFF_IQ3XXS + (qf[j] >> 8u)];
+    }
+    uint xl = 8u * ib32 + 2u * l;
+    vec4 xv[GEMV_NB][4];
+    [[unroll]] for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+        uint xb4 = (xo[t] >> 2u) + xl;
+        if (t < g_nt) { xv[t][0] = X4.v[xb4]; xv[t][1] = X4.v[xb4 + 1u]; xv[t][2] = X4.v[xb4 + 64u]; xv[t][3] = X4.v[xb4 + 65u]; }
+        else { xv[t][0] = vec4(0.0); xv[t][1] = vec4(0.0); xv[t][2] = vec4(0.0); xv[t][3] = vec4(0.0); }
+    }
+    [[unroll]] for (uint j = 0u; j < NBF; ++j) {
+        uint signs = sgf[j], g_lo = glf[j], g_hi = ghf[j];
+        float DL = dbf[j];
+        vec4 w_lo = vec4(
+            uintBitsToFloat(floatBitsToUint(float( g_lo         & 0xFFu)) | ((signs << 31u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_lo >>  8u) & 0xFFu)) | ((signs << 30u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_lo >> 16u) & 0xFFu)) | ((signs << 29u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_lo >> 24u) & 0xFFu)) | ((signs << 28u) & 0x80000000u)));
+        vec4 w_hi = vec4(
+            uintBitsToFloat(floatBitsToUint(float( g_hi         & 0xFFu)) | ((signs << 27u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_hi >>  8u) & 0xFFu)) | ((signs << 26u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_hi >> 16u) & 0xFFu)) | ((signs << 25u) & 0x80000000u)),
+            uintBitsToFloat(floatBitsToUint(float((g_hi >> 24u) & 0xFFu)) | ((signs << 24u) & 0x80000000u)));
+        uint xs = (j & 1u) * 2u;
+        [[unroll]] for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            accr[j >> 1u][t] += DL * (dot(w_lo, xv[t][xs]) + dot(w_hi, xv[t][xs + 1u]));
+        }
+    }
+}
+#endif
 #endif
 
 #if defined(MOE_GU) || defined(MOE_DN)

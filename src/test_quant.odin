@@ -2,6 +2,7 @@ package chud
 
 import "core:fmt"
 import "core:math"
+import "core:os"
 import vk "vendor:vulkan"
 
 import "cpu"
@@ -91,6 +92,7 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 	// Exercise all three GPU paths: B=1 gemv, 2<=B<8 gemv4 (incl. partial 4-token tiles), B>=8 gemm
 	qb.use_gemv4 = true
 	qb.gemm_min_batch = 8
+	if _, bm := os.lookup_env("CHUD_BENCH_MOE", context.temp_allocator); bm do return bench_moe(ctx, &qb)
 	GPU_BATCHES :: [?]u32{1, 2, 3, 4, 5, 7, BATCH}
 
 	pool := cpu.pool_init(num_threads)

@@ -596,7 +596,7 @@ gpu_moe_grouped :: proc(
 	pipe, ok := cvk.get_pipeline(ctx, sname, num_bindings, size_of(Gemv_Push), true)
 	if !ok do return false
 	pc := Gemv_Push{rows = rows, cols = cols, batch_size = 0, add_to_y = 0, scale = 1.0}
-	gx := ((rows + 1) / 2) if gate_up else ((rows + 3) / 4) // gate_up: 2 rows x {gate, up} per workgroup
+	gx := ((rows + 1) / 2) if gate_up else ((rows + MOE_DN_ROWS_PER_WG - 1) / MOE_DN_ROWS_PER_WG) // gate_up: 2 rows x {gate, up} per workgroup
 	gz := 1 if max_cnt == 1 else (max_cnt + 3) / 4
 	if vt.uses_iq_luts {
 		bufs := [4]cvk.Buffer_Slice{table, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
@@ -605,6 +605,9 @@ gpu_moe_grouped :: proc(
 	bufs := [3]cvk.Buffer_Slice{table, x, y}
 	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, n_groups, gz)
 }
+
+// Output rows per moe_dn{,1} workgroup (4 waves x MOE_DN_RPW in gemv_main.glsl).
+MOE_DN_ROWS_PER_WG :: 16
 
 gpu_moe_grouped_supported :: proc(qb: ^Quant_Backend, format: Quant_Format) -> bool {
 	vt, found := qb.vtables[format]

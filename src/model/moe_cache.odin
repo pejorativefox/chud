@@ -708,7 +708,7 @@ moe_record_route_plan :: proc(mc: ^MoE_Cache, ctx: ^cvk.Context, cmd: vk.Command
 	slots_sl := cvk.rebar_write(ctx, &row[0], size_of(row))
 	pipe := cvk.get_pipeline(ctx, "moe_route_plan", 3, 16, true) or_return
 	Plan_Push :: struct { batch, top_k, gx_gu, gx_dn: u32 }
-	pp := Plan_Push{u32(batch_b), u32(top_k), (mc.d_ff + 1) / 2, (mc.d_model + 3) / 4}
+	pp := Plan_Push{u32(batch_b), u32(top_k), (mc.d_ff + 1) / 2, (mc.d_model + quant.MOE_DN_ROWS_PER_WG - 1) / quant.MOE_DN_ROWS_PER_WG}
 	bufs := [3]cvk.Buffer_Slice{logits, slots_sl, cvk.buffer_full_slice(&mc.route_buf)}
 	if !cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pp, size_of(Plan_Push), 1) do return false
 	cvk.cmd_compute_indirect_barrier(cmd)

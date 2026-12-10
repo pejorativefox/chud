@@ -107,6 +107,9 @@ void store_gemv_result(uint row, uint batch, uint lane, float acc) {
 // Valid tokens in this workgroup's tile (workgroup-uniform). row_dot may skip x loads / FMAs for t >= g_nt
 // (clamped duplicate tokens) to save L1 bandwidth. Set by the MoE entry points; GEMV_NB otherwise.
 uint g_nt = uint(GEMV_NB);
+#if defined(MOE_DN) && !defined(MOE_DN_RPW)
+#define MOE_DN_RPW 4u // rows per wave in moe_dn{,1}; keep in sync with quant.MOE_DN_ROWS_PER_WG = 4 * MOE_DN_RPW
+#endif
 
 #define GEMV_PROLOGUE                                                              \
     uint lane = gl_LocalInvocationID.x;                                            \
