@@ -353,9 +353,17 @@ static float dot_iq4_xs(const uint8_t *w, const float *x, uint32_t cols) {
 static float SIGN_MASKS_F32[256][8] __attribute__((aligned(32)));
 static int8_t SIGN_I8[256][8] __attribute__((aligned(32)));
 static int8_t KSIGNS_IQ2XS_I8[128][8] __attribute__((aligned(32)));
+// IQ2_XS / IQ2_S packed 4-bit scale pair -> int16 {1 + 2*lo (x8), 1 + 2*hi (x8)}: one load per 32 weights
+static int16_t IQ2_SC16_LUT[256][16] __attribute__((aligned(32)));
 
 __attribute__((constructor))
 static void init_sign_masks(void) {
+    for (int s = 0; s < 256; ++s) {
+        for (int i = 0; i < 8; ++i) {
+            IQ2_SC16_LUT[s][i]     = (int16_t)(1 + 2 * (s & 0xF));
+            IQ2_SC16_LUT[s][8 + i] = (int16_t)(1 + 2 * (s >> 4));
+        }
+    }
     uint32_t *u = (uint32_t *)SIGN_MASKS_F32;
     for (int s = 0; s < 256; ++s) {
         for (int b = 0; b < 8; ++b) {
@@ -1111,6 +1119,14 @@ static inline __m256i pack_4x64_u8(const void *p0, const void *p1, const void *p
     return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
 
+// 4 sign bytes (bit set = negative) -> 32 x int8 {+1, -1} without table loads or 64-bit shuffles
+static inline __m256i expand_signs_4x8(uint32_t s4) {
+    const __m256i bshuf = _mm256_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m256i bitsel = _mm256_set1_epi64x(0x8040201008040201ll);
+    __m256i sb = _mm256_shuffle_epi8(_mm256_set1_epi32((int)s4), bshuf);
+    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, bitsel), bitsel), _mm256_set1_epi8(1));
+}
+
 static inline __m256i gather_iq3xxs_grid8(const uint8_t *qs) {
     __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)qs));
     return _mm256_i32gather_epi32((const int *)IQ3XXS_GRID, idx, 4);
@@ -1137,10 +1153,7 @@ static void dot_iq2_xs_q8k_m##M(const uint8_t *w, const chud_block_q8_k *const *
         __m256i sumi[M]; \
         for (int t = 0; t < M; ++t) sumi[t] = _mm256_setzero_si256(); \
         for (int ib32 = 0; ib32 < 8; ++ib32) { \
-            uint8_t sc = scales[ib32]; \
-            int16_t sc_lo = (int16_t)(1 + 2 * (sc & 0xF)); \
-            int16_t sc_hi = (int16_t)(1 + 2 * (sc >>  4)); \
-            __m256i sc16 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16(sc_lo)), _mm_set1_epi16(sc_hi), 1); \
+            __m256i sc16 = _mm256_load_si256((const __m256i *)IQ2_SC16_LUT[scales[ib32]]); \
             uint16_t q0 = qs[4*ib32+0], q1 = qs[4*ib32+1], q2 = qs[4*ib32+2], q3 = qs[4*ib32+3]; \
             __m256i g32 = pack_4x64_u8(&IQ2XS_GRID[q0 & 511], &IQ2XS_GRID[q1 & 511], &IQ2XS_GRID[q2 & 511], &IQ2XS_GRID[q3 & 511]); \
             __m256i sg32 = pack_4x64_u8(KSIGNS_IQ2XS_I8[q0 >> 9], KSIGNS_IQ2XS_I8[q1 >> 9], KSIGNS_IQ2XS_I8[q2 >> 9], KSIGNS_IQ2XS_I8[q3 >> 9]); \
@@ -1170,15 +1183,13 @@ static void dot_iq2_s_q8k_m##M(const uint8_t *w, const chud_block_q8_k *const *X
         __m256i sumi[M]; \
         for (int t = 0; t < M; ++t) sumi[t] = _mm256_setzero_si256(); \
         for (int ib32 = 0; ib32 < 8; ++ib32) { \
-            uint8_t sc = scales[ib32]; \
-            int16_t sc_lo = (int16_t)(1 + 2 * (sc & 0xF)); \
-            int16_t sc_hi = (int16_t)(1 + 2 * (sc >>  4)); \
-            __m256i sc16 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16(sc_lo)), _mm_set1_epi16(sc_hi), 1); \
+            __m256i sc16 = _mm256_load_si256((const __m256i *)IQ2_SC16_LUT[scales[ib32]]); \
             uint32_t qhb = qh[ib32]; \
             __m256i g32 = pack_4x64_u8( \
                 &IQ2S_GRID[qs[0] | ((qhb << 8) & 0x300u)], &IQ2S_GRID[qs[1] | ((qhb << 6) & 0x300u)], \
                 &IQ2S_GRID[qs[2] | ((qhb << 4) & 0x300u)], &IQ2S_GRID[qs[3] | ((qhb << 2) & 0x300u)]); \
-            __m256i sg32 = pack_4x64_u8(SIGN_I8[signs[0]], SIGN_I8[signs[1]], SIGN_I8[signs[2]], SIGN_I8[signs[3]]); \
+            uint32_t s4; memcpy(&s4, signs, 4); \
+            __m256i sg32 = expand_signs_4x8(s4); \
             for (int t = 0; t < M; ++t) { \
                 __m256i x32 = _mm256_loadu_si256((const __m256i *)(X[t][b].qs + 32 * ib32)); \
                 __m256i p16 = _mm256_maddubs_epi16(g32, _mm256_sign_epi8(x32, sg32)); \
