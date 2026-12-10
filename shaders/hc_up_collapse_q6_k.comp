@@ -1,0 +1,100 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+// Fused HC pre-block gate + collapse for a Q6_K up-projection with K = 256 and hc = 4 streams:
+//   gate[b, c*S + i] = W_up[c*S + i] . lo[b]                       (256 -> 4*S, never stored)
+//   cur[b, i]        = (1/4) * sum_c xn[b, c*S + i] * sigmoid(gate[b, c*S + i])
+// Each wave owns 2 positions i and computes their 4 stream rows each (8 Q6_K rows); its x (lo) slice stays in VGPRs.
+// Workgroup = 4 waves = 8 positions. Grid: x = S / 8, z = ceil(B / 4) (4 tokens per tile).
+
+layout(set = 0, binding = 0) readonly  buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly  buffer LoVec2    { vec2 v[]; } X2;   // lo [B, 256]
+layout(set = 0, binding = 2) readonly  buffer XnBuf     { float x[]; } XN;  // xn [B, 4*S]
+layout(set = 0, binding = 3) writeonly buffer CurBuf    { float y[]; } CUR; // cur [B, S]
+
+layout(push_constant) uniform HcUpPush {
+    uint stream_dim; // S = 2048
+    uint batch_size;
+} hp;
+
+#define NB 4u
+#define HC 4u
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint i0   = (gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y) * 2u;
+    uint b0   = gl_WorkGroupID.z * NB;
+    if (i0 >= hp.stream_dim || b0 >= hp.batch_size) return; // wave-uniform, no barriers below
+    uint nt = min(NB, hp.batch_size - b0);
+    uint S  = hp.stream_dim;
+
+    uint half_i  = lane >> 4u;
+    uint l2      = lane & 15u;
+    int  sc_sh   = int((l2 >> 3u) * 8u);
+    uint sc_base = half_i * 4u;
+    uint xi2     = half_i * 64u + l2;
+
+    vec2 xv[NB][4];
+    for (uint t = 0u; t < NB; ++t) {
+        uint xb2 = (b0 + min(t, nt - 1u)) * 128u + xi2; // 256 floats = 128 vec2 per token
+        xv[t][0] = X2.v[xb2];
+        xv[t][1] = X2.v[xb2 + 16u];
+        xv[t][2] = X2.v[xb2 + 32u];
+        xv[t][3] = X2.v[xb2 + 48u];
+    }
+
+    float out_acc[2][NB];
+    for (uint p = 0u; p < 2u; ++p)
+        for (uint t = 0u; t < NB; ++t) out_acc[p][t] = 0.0;
+
+    for (uint p = 0u; p < 2u; ++p) {
+        uint i = i0 + p;
+        for (uint c = 0u; c < HC; ++c) {
+            uint row   = c * S + i;
+            uint blk16 = row * 105u; // 210-byte Q6_K block = 105 u16
+            uint tail16 = (lane < 9u) ? uint(W16.h[blk16 + 96u + lane]) : 0u;
+            float d  = unpackHalf2x16(subgroupShuffle(tail16, 8u)).x;
+            float s0 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 0u)), sc_sh, 8));
+            float s1 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 1u)), sc_sh, 8));
+            float s2 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 2u)), sc_sh, 8));
+            float s3 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 3u)), sc_sh, 8));
+
+            uint ql_base = blk16 + half_i * 32u + l2;
+            uint ql0 = uint(W16.h[ql_base]);
+            uint ql1 = uint(W16.h[ql_base + 16u]);
+            uint qh  = uint(W16.h[blk16 + 64u + half_i * 16u + l2]);
+
+            vec2 w1 = s0 * vec2(
+                float(int((ql0 & 0xFu) | ((qh & 3u) << 4u)) - 32),
+                float(int(((ql0 >> 8u) & 0xFu) | (((qh >> 8u) & 3u) << 4u)) - 32));
+            vec2 w2 = s1 * vec2(
+                float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32),
+                float(int(((ql1 >> 8u) & 0xFu) | (((qh >> 10u) & 3u) << 4u)) - 32));
+            vec2 w3 = s2 * vec2(
+                float(int(((ql0 >> 4u) & 0xFu) | (((qh >> 4u) & 3u) << 4u)) - 32),
+                float(int(((ql0 >> 12u) & 0xFu) | (((qh >> 12u) & 3u) << 4u)) - 32));
+            vec2 w4 = s3 * vec2(
+                float(int(((ql1 >> 4u) & 0xFu) | (((qh >> 6u) & 3u) << 4u)) - 32),
+                float(int(((ql1 >> 12u) & 0xFu) | (((qh >> 14u) & 3u) << 4u)) - 32));
+
+            for (uint t = 0u; t < NB; ++t) {
+                if (t < nt) {
+                    float g = subgroupAdd(dot(w1, xv[t][0]) + dot(w2, xv[t][1]) + dot(w3, xv[t][2]) + dot(w4, xv[t][3]));
+                    float xn = XN.x[(b0 + t) * HC * S + row];
+                    out_acc[p][t] += xn / (1.0 + exp(-g));
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint p = 0u; p < 2u; ++p)
+            for (uint t = 0u; t < nt; ++t)
+                CUR.y[(b0 + t) * S + i0 + p] = out_acc[p][t] * (1.0 / float(HC));
+    }
+}

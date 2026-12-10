@@ -843,6 +843,18 @@ cmd_hc_mix_batch :: proc(
 		cvk.cmd_compute_barrier(cmd)
 	}
 
+	// 4+5 fused (B <= 8, Q6_K K=256 up, hc = 4): gate rows never leave VGPRs; collapse written straight to cur.
+	if qb.gemv_k256 && batch_b <= 8 && w_up.format == .Q6_K && w_up.cols == 256 && m.hc_count == 4 &&
+	   w_up.rows == 4 * d_model && d_model % 8 == 0 {
+		Hc_Up_Push :: struct { stream_dim, batch_size: u32 }
+		hp := Hc_Up_Push{stream_dim = d_model, batch_size = batch_b}
+		fpipe := cvk.get_pipeline(ctx, "hc_up_collapse_q6_k", 4, size_of(Hc_Up_Push), true) or_return
+		f_bufs := [4]cvk.Buffer_Slice{w_up.slice, lo_sl, xn_sl, cur_sl}
+		if !cvk.cmd_dispatch(ctx, cmd, fpipe, f_bufs[:], &hp, size_of(Hc_Up_Push), d_model / 8, 1, (batch_b + 3) / 4) do return false
+		cvk.cmd_compute_barrier(cmd)
+		return true
+	}
+
 	// 4. gate = w_up @ hc_lo_buf[B, 256] -> [B, 8192]
 	if !quant.gpu_gemv(qb, ctx, cmd, w_up, lo_sl, gate_sl, batch_b, 1.0, false) do return false
 	cvk.cmd_compute_barrier(cmd)

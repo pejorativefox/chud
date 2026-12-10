@@ -209,59 +209,14 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 		}
 	}
 
-	// Extra check: split-K Q8_0 gemv/gemv4 at the HC down-inject shape (260 x 8192), incl. add_to_y
+	// Extra checks: the special-shape GPU gemv paths (split-K Q8_0 HC down-inject, K=256 Q6_K HC up), incl. add_to_y
 	if qb.gemv_split_k > 1 {
-		SK_ROWS :: 260
-		SK_COLS :: 8192
-		SK_B    :: 7
-		xs := make([]f32, SK_B * SK_COLS)
-		defer delete(xs)
-		for i in 0 ..< len(xs) do xs[i] = rand_f32(&st, -0.5, 0.5)
-		ws := fill_synthetic_quant_matrix(.Q8_0, SK_ROWS, SK_COLS, 0xC0FFEE)
-		defer delete(ws)
-		yr := make([]f32, SK_B * SK_ROWS)
-		yg := make([]f32, SK_B * SK_ROWS)
-		defer delete(yr)
-		defer delete(yg)
-		sk_scale: f32 = 0.25
-		for b in 0 ..< SK_B {
-			quant.ref_gemv(.Q8_0, raw_data(ws), xs[b * SK_COLS : (b + 1) * SK_COLS], yr[b * SK_ROWS : (b + 1) * SK_ROWS], SK_ROWS, SK_COLS, sk_scale, false)
-		}
-		xb, _ := cvk.create_buffer(ctx, vk.DeviceSize(len(xs) * size_of(f32)), .VRAM_LOCAL)
-		wb, _ := cvk.create_buffer(ctx, vk.DeviceSize(len(ws)), .VRAM_LOCAL)
-		yb, _ := cvk.create_buffer(ctx, vk.DeviceSize(len(yg) * size_of(f32)), .VRAM_LOCAL)
-		defer cvk.destroy_buffer(ctx, &xb)
-		defer cvk.destroy_buffer(ctx, &wb)
-		defer cvk.destroy_buffer(ctx, &yb)
-		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&xb), raw_data(xs), vk.DeviceSize(len(xs) * size_of(f32))) do return false
-		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&wb), raw_data(ws), vk.DeviceSize(len(ws))) do return false
-		sk_tv := quant.Tensor_View{format = .Q8_0, slice = cvk.buffer_full_slice(&wb), rows = SK_ROWS, cols = SK_COLS}
-		worst: f32 = 0
-		ymax: f32 = 1e-6
-		for v in yr do ymax = max(ymax, abs(v))
-		for add in ([2]bool{false, true}) {
-			for gb in ([6]u32{1, 2, 3, 4, 5, 7}) {
-				for i in 0 ..< len(yg) do yg[i] = 1.0 if add else 1e30
-				if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(yg), vk.DeviceSize(len(yg) * size_of(f32))) do return false
-				cvk.reset_descriptor_pool(ctx)
-				cmd, c_ok := cvk.begin_compute(ctx)
-				if !c_ok do return false
-				if !quant.gpu_gemv(&qb, ctx, cmd, sk_tv, cvk.buffer_full_slice(&xb), cvk.buffer_full_slice(&yb), gb, sk_scale, add) do return false
-				if !cvk.end_and_submit_compute(ctx) do return false
-				if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(yg), vk.DeviceSize(len(yg) * size_of(f32))) do return false
-				n := int(gb) * SK_ROWS
-				for i in 0 ..< n {
-					want := yr[i] + (1.0 if add else 0.0)
-					worst = max(worst, abs(yg[i] - want) / ymax)
-				}
-				if n < len(yg) && yg[n] != (1.0 if add else 1e30) do worst = 1e30
-			}
-		}
-		sk_pass := worst < 1e-4 && !math.is_nan(worst)
-		fmt.printf("  Q8_0 split-K=%d [%s]  260x8192 rel_err=%.2e (B=1,2,3,4,5,7, add_to_y off/on)\n",
-			qb.gemv_split_k, "PASS" if sk_pass else "FAIL", worst)
-		if !sk_pass do all_ok = false
+		if !check_gemv_shape(ctx, &qb, .Q8_0, 260, 8192, &st, fmt.tprintf("Q8_0 split-K=%d", qb.gemv_split_k)) do all_ok = false
 	}
+	if qb.gemv_k256 {
+		if !check_gemv_shape(ctx, &qb, .Q6_K, 8192, 256, &st, "Q6_K K=256") do all_ok = false
+	}
+	if !check_hc_up_collapse(ctx, &qb, &st) do all_ok = false
 
 	// Extra check: Zen 3 AVX2 Q8_K integer MoE dot products across all 6 MoE formats + indexed batch lookup
 	q8_stride := (COLS / 256) * quant.Q8_K_BLOCK_BYTES
@@ -322,4 +277,123 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 	}
 	fmt.println("[PASS] All 14 quant formats + IQ4_NL PLE gather verified bit-accurately across GPU Wave32 & Zen 3 AVX2!")
 	return true
+}
+
+// GPU gemv at one (rows, cols) shape vs the scalar reference, B = 1..5, 7, add_to_y off and on.
+check_gemv_shape :: proc(ctx: ^cvk.Context, qb: ^quant.Quant_Backend, f: quant.Quant_Format, rows, cols: u32, st: ^u32, label: string) -> bool {
+	NB :: 7
+	xs := make([]f32, NB * int(cols))
+	defer delete(xs)
+	for i in 0 ..< len(xs) do xs[i] = rand_f32(st, -0.5, 0.5)
+	ws := fill_synthetic_quant_matrix(f, int(rows), int(cols), 0xC0FFEE)
+	defer delete(ws)
+	yr := make([]f32, NB * int(rows))
+	yg := make([]f32, NB * int(rows))
+	defer delete(yr)
+	defer delete(yg)
+	scale: f32 = 0.25
+	for b in 0 ..< NB {
+		quant.ref_gemv(f, raw_data(ws), xs[b * int(cols) : (b + 1) * int(cols)], yr[b * int(rows) : (b + 1) * int(rows)], int(rows), int(cols), scale, false)
+	}
+	xb, ok1 := cvk.create_buffer(ctx, vk.DeviceSize(len(xs) * size_of(f32)), .VRAM_LOCAL)
+	wb, ok2 := cvk.create_buffer(ctx, vk.DeviceSize(len(ws)), .VRAM_LOCAL)
+	yb, ok3 := cvk.create_buffer(ctx, vk.DeviceSize(len(yg) * size_of(f32)), .VRAM_LOCAL)
+	defer cvk.destroy_buffer(ctx, &xb)
+	defer cvk.destroy_buffer(ctx, &wb)
+	defer cvk.destroy_buffer(ctx, &yb)
+	if !ok1 || !ok2 || !ok3 do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&xb), raw_data(xs), vk.DeviceSize(len(xs) * size_of(f32))) do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&wb), raw_data(ws), vk.DeviceSize(len(ws))) do return false
+	tv := quant.Tensor_View{format = f, slice = cvk.buffer_full_slice(&wb), rows = rows, cols = cols}
+	worst: f32 = 0
+	ymax: f32 = 1e-6
+	for v in yr do ymax = max(ymax, abs(v))
+	for add in ([2]bool{false, true}) {
+		for gb in ([6]u32{1, 2, 3, 4, 5, 7}) {
+			for i in 0 ..< len(yg) do yg[i] = 1.0 if add else 1e30
+			if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(yg), vk.DeviceSize(len(yg) * size_of(f32))) do return false
+			cvk.reset_descriptor_pool(ctx)
+			cmd, c_ok := cvk.begin_compute(ctx)
+			if !c_ok do return false
+			if !quant.gpu_gemv(qb, ctx, cmd, tv, cvk.buffer_full_slice(&xb), cvk.buffer_full_slice(&yb), gb, scale, add) do return false
+			if !cvk.end_and_submit_compute(ctx) do return false
+			if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(yg), vk.DeviceSize(len(yg) * size_of(f32))) do return false
+			n := int(gb) * int(rows)
+			for i in 0 ..< n {
+				want := yr[i] + (1.0 if add else 0.0)
+				worst = max(worst, abs(yg[i] - want) / ymax)
+			}
+			if n < len(yg) && yg[n] != (1.0 if add else 1e30) do worst = 1e30
+		}
+	}
+	pass := worst < 1e-4 && !math.is_nan(worst)
+	fmt.printf("  %-16s [%s]  %dx%d rel_err=%.2e (B=1,2,3,4,5,7, add_to_y off/on)\n", label, "PASS" if pass else "FAIL", rows, cols, worst)
+	return pass
+}
+
+// Fused hc_up_collapse_q6_k (Q6_K 256 -> 4*2048 gate, then cur = mean_c xn * sigmoid(gate)) vs a CPU reference.
+check_hc_up_collapse :: proc(ctx: ^cvk.Context, qb: ^quant.Quant_Backend, st: ^u32) -> bool {
+	S :: 2048
+	HC :: 4
+	K :: 256
+	NB :: 7
+	lo := make([]f32, NB * K)
+	xn := make([]f32, NB * HC * S)
+	gate := make([]f32, NB * HC * S)
+	want := make([]f32, NB * S)
+	got := make([]f32, NB * S)
+	defer delete(lo)
+	defer delete(xn)
+	defer delete(gate)
+	defer delete(want)
+	defer delete(got)
+	for i in 0 ..< len(lo) do lo[i] = rand_f32(st, -0.5, 0.5)
+	for i in 0 ..< len(xn) do xn[i] = rand_f32(st, -2.0, 2.0)
+	ws := fill_synthetic_quant_matrix(.Q6_K, HC * S, K, 0xBADC0DE)
+	defer delete(ws)
+	for b in 0 ..< NB {
+		quant.ref_gemv(.Q6_K, raw_data(ws), lo[b * K : (b + 1) * K], gate[b * HC * S : (b + 1) * HC * S], HC * S, K, 1.0, false)
+	}
+	lob, ok1 := cvk.create_buffer(ctx, vk.DeviceSize(len(lo) * size_of(f32)), .VRAM_LOCAL)
+	xnb, ok2 := cvk.create_buffer(ctx, vk.DeviceSize(len(xn) * size_of(f32)), .VRAM_LOCAL)
+	wb, ok3 := cvk.create_buffer(ctx, vk.DeviceSize(len(ws)), .VRAM_LOCAL)
+	cb, ok4 := cvk.create_buffer(ctx, vk.DeviceSize(len(got) * size_of(f32)), .VRAM_LOCAL)
+	defer cvk.destroy_buffer(ctx, &lob)
+	defer cvk.destroy_buffer(ctx, &xnb)
+	defer cvk.destroy_buffer(ctx, &wb)
+	defer cvk.destroy_buffer(ctx, &cb)
+	if !ok1 || !ok2 || !ok3 || !ok4 do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&lob), raw_data(lo), vk.DeviceSize(len(lo) * size_of(f32))) do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&xnb), raw_data(xn), vk.DeviceSize(len(xn) * size_of(f32))) do return false
+	if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&wb), raw_data(ws), vk.DeviceSize(len(ws))) do return false
+	pipe, p_ok := cvk.get_pipeline(ctx, "hc_up_collapse_q6_k", 4, 8, true)
+	if !p_ok do return false
+	worst: f32 = 0
+	for gb in ([6]u32{1, 2, 3, 4, 5, 7}) {
+		for i in 0 ..< len(got) do got[i] = 1e30
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&cb), raw_data(got), vk.DeviceSize(len(got) * size_of(f32))) do return false
+		cvk.reset_descriptor_pool(ctx)
+		cmd, c_ok := cvk.begin_compute(ctx)
+		if !c_ok do return false
+		Push :: struct { stream_dim, batch_size: u32 }
+		pp := Push{S, gb}
+		bufs := [4]cvk.Buffer_Slice{cvk.buffer_full_slice(&wb), cvk.buffer_full_slice(&lob), cvk.buffer_full_slice(&xnb), cvk.buffer_full_slice(&cb)}
+		if !cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pp, size_of(Push), S / 8, 1, (gb + 3) / 4) do return false
+		if !cvk.end_and_submit_compute(ctx) do return false
+		if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&cb), raw_data(got), vk.DeviceSize(len(got) * size_of(f32))) do return false
+		for b in 0 ..< int(gb) {
+			for i in 0 ..< S {
+				acc: f32 = 0
+				for c in 0 ..< HC {
+					idx := b * HC * S + c * S + i
+					acc += xn[idx] / (1.0 + math.exp(-gate[idx]))
+				}
+				worst = max(worst, abs(got[b * S + i] - acc / HC))
+			}
+		}
+		if int(gb) * S < len(got) && got[int(gb) * S] != 1e30 do worst = 1e30
+	}
+	pass := worst < 1e-4 && !math.is_nan(worst)
+	fmt.printf("  %-16s [%s]  Q6_K 256->4x2048 + collapse max_abs_err=%.2e (B=1,2,3,4,5,7)\n", "HC up+collapse", "PASS" if pass else "FAIL", worst)
+	return pass
 }

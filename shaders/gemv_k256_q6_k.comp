@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
+#include "common.glsl"
+
+// Q6_K gemv for K = 256 (one super-block per row: the 256 -> 8192 HC up-projections).
+// Built as gemv_k256_q6_k (GEMV_NB=1) and gemv4_k256_q6_k (GEMV_NB=4, see build.sh).
+// Each lane loads its 8 x values per token ONCE into VGPRs (no LDS, no barriers) and reuses them for the
+// RPW rows of its wave; a workgroup (4 waves) covers 4 * RPW rows. Grid: x = ceil(rows / (4 * RPW)), z = token tiles.
+
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec2 { vec2 v[]; } X2;
+
+#define RPW 8u
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y) * RPW;
+    uint b0   = gl_WorkGroupID.z * uint(GEMV_NB);
+    if (row0 >= pc.rows || b0 >= pc.batch_size) return; // wave-uniform, no barriers below
+    uint nt = min(uint(GEMV_NB), pc.batch_size - b0);
+
+    uint half_i  = lane >> 4u;            // 0 or 1: which 128-element half of the block
+    uint l2      = lane & 15u;            // covers elements 2*l2, 2*l2+1 of each 32-element quarter
+    int  sc_sh   = int((l2 >> 3u) * 8u);  // 0 or 8
+    uint sc_base = half_i * 4u;
+    uint xi2     = half_i * 64u + l2;
+
+    vec2 xv[GEMV_NB][4];
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+        uint xb2 = (((b0 + min(t, nt - 1u)) * pc.cols) >> 1u) + xi2;
+        xv[t][0] = X2.v[xb2];
+        xv[t][1] = X2.v[xb2 + 16u];
+        xv[t][2] = X2.v[xb2 + 32u];
+        xv[t][3] = X2.v[xb2 + 48u];
+    }
+
+    for (uint r = 0u; r < RPW; ++r) {
+        uint row = row0 + r;
+        if (row >= pc.rows) break; // wave-uniform
+        uint blk16 = row * 105u;   // 210-byte Q6_K block = 105 u16
+        uint tail16 = (lane < 9u) ? uint(W16.h[blk16 + 96u + lane]) : 0u;
+        float d  = unpackHalf2x16(subgroupShuffle(tail16, 8u)).x;
+        float s0 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 0u)), sc_sh, 8));
+        float s1 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 1u)), sc_sh, 8));
+        float s2 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 2u)), sc_sh, 8));
+        float s3 = d * float(bitfieldExtract(int(subgroupShuffle(tail16, sc_base + 3u)), sc_sh, 8));
+
+        uint ql_base = blk16 + half_i * 32u + l2;
+        uint ql0 = uint(W16.h[ql_base]);
+        uint ql1 = uint(W16.h[ql_base + 16u]);
+        uint qh  = uint(W16.h[blk16 + 64u + half_i * 16u + l2]);
+
+        vec2 w1 = s0 * vec2(
+            float(int((ql0 & 0xFu) | ((qh & 3u) << 4u)) - 32),
+            float(int(((ql0 >> 8u) & 0xFu) | (((qh >> 8u) & 3u) << 4u)) - 32));
+        vec2 w2 = s1 * vec2(
+            float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32),
+            float(int(((ql1 >> 8u) & 0xFu) | (((qh >> 10u) & 3u) << 4u)) - 32));
+        vec2 w3 = s2 * vec2(
+            float(int(((ql0 >> 4u) & 0xFu) | (((qh >> 4u) & 3u) << 4u)) - 32),
+            float(int(((ql0 >> 12u) & 0xFu) | (((qh >> 12u) & 3u) << 4u)) - 32));
+        vec2 w4 = s3 * vec2(
+            float(int(((ql1 >> 4u) & 0xFu) | (((qh >> 6u) & 3u) << 4u)) - 32),
+            float(int(((ql1 >> 12u) & 0xFu) | (((qh >> 14u) & 3u) << 4u)) - 32));
+
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+            if (t < nt) {
+                float a = dot(w1, xv[t][0]) + dot(w2, xv[t][1]) + dot(w3, xv[t][2]) + dot(w4, xv[t][3]);
+                float sum = subgroupAdd(a) * pc.scale;
+                if (lane == 0u) {
+                    uint o = (b0 + t) * pc.rows + row;
+                    if (pc.add_to_y != 0u) Y.y[o] += sum; else Y.y[o] = sum;
+                }
+            }
+        }
+    }
+}
