@@ -759,6 +759,7 @@ run_model_qwen4 :: proc(
 			ms.draft_us / sf, ms.verify_us / sf, ms.rollback_us / sf, ms.catchup_us / sf)
 	}
 	model.qwen4_prof_print(&m)
+	model.qwen4_decode_dprof_print(ctx, &m)
 	fmt.printf("[moe]  routed=%d | gpu_hits=%d (%.1f%%) | fetched=%d (%.1f%%) | cpu_misses=%d | promotions=%d | evictions=%d | admit_rej=%d | avg_gpu=%.1fms/tok avg_cpu=%.1fms/tok\n",
 		st.total_routed, st.gpu_hits, hit_rate, st.fetch_hits, 100.0 * f64(st.fetch_hits) / f64(max(st.total_routed, 1)),
 		st.cpu_misses, st.promotions, st.evictions, st.admit_rejects,

@@ -992,6 +992,12 @@ Fwd_Prof :: struct {
 	moe_us:     [FWD_PROF_BUCKETS]f64, // moe_forward_layer_ext / moe_forward_prefill
 	head_us:    [FWD_PROF_BUCKETS]f64, // final hc_combine + output head + logits readback
 	mtp_us:     [FWD_PROF_BUCKETS]f64, // blk.40 MTP KV / pending_h sync with the trunk (run_mtp_sync)
+	// CHUD_DECODE_TS=1 (B <= 8): host split of each dense segment into command recording vs submit + fence wait
+	dn_rec_us:  [FWD_PROF_BUCKETS]f64, // DeltaNet layers: begin_compute .. before submit
+	dn_wait_us: [FWD_PROF_BUCKETS]f64, // DeltaNet layers: submit + wait
+	at_rec_us:  [FWD_PROF_BUCKETS]f64,
+	at_wait_us: [FWD_PROF_BUCKETS]f64,
+	dec_ts_calls: u64,                 // forward calls recorded by the decode dispatch profiler
 	total_us:   [FWD_PROF_BUCKETS]f64,
 }
 
@@ -999,6 +1005,29 @@ fwd_prof_bucket :: #force_inline proc(batch_b: int) -> int {
 	if batch_b <= 1 do return 0
 	if batch_b <= 8 do return 1
 	return 2
+}
+
+// CHUD_DECODE_TS=1: per-kernel GPU timestamps of the dense (non-MoE) command buffers for B <= 8 forwards.
+@(private = "file")
+g_decode_ts: int = -1
+
+decode_ts_enabled :: proc() -> bool {
+	if g_decode_ts < 0 {
+		g_decode_ts = 0
+		if env, found := os.lookup_env("CHUD_DECODE_TS", context.temp_allocator); found && env != "0" {
+			g_decode_ts = 1
+			fmt.println("[prof] decode dense-kernel GPU timestamps on (CHUD_DECODE_TS)")
+		}
+	}
+	return g_decode_ts == 1
+}
+
+// Per-kernel decode tables (CHUD_DECODE_TS=1): print per forward call, then clear.
+qwen4_decode_dprof_print :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
+	p := &m.fwd_prof
+	if p.dec_ts_calls == 0 do return
+	cvk.dprof_print(ctx, 0, "decode dense-cmd kernels (per forward call)", f64(p.dec_ts_calls))
+	cvk.dprof_reset_stats(ctx)
 }
 
 qwen4_prof_reset :: proc(m: ^Qwen4_Model) {
@@ -1086,6 +1115,10 @@ qwen4_prof_print :: proc(m: ^Qwen4_Model) {
 			p.prep_us[bk] / f, p.ple_us[bk] / f, p.ple0_us[bk] / 1000.0, p.rec_us[bk] / f, p.attn_us[bk] / f, p.qsa_sel_us[bk] / f,
 			p.route_us[bk] / f, p.moe_us[bk] / f, p.head_us[bk] / f)
 		if p.mtp_us[bk] > 0 do fmt.printf("[prof] %-6s mtp_sync=%.2f ms/call\n", names[bk], p.mtp_us[bk] / f)
+		if p.dn_wait_us[bk] > 0 {
+			fmt.printf("[prof] %-6s dense host split: deltanet record=%.2f submit+wait=%.2f | attn record=%.2f submit+wait=%.2f ms/call\n",
+				names[bk], p.dn_rec_us[bk] / f, p.dn_wait_us[bk] / f, p.at_rec_us[bk] / f, p.at_wait_us[bk] / f)
+		}
 	}
 	pg := &m.moe_cache.pf_gpu
 	if pg.chunks > 0 {
@@ -1276,6 +1309,8 @@ qwen4_forward_batch_ext :: proc(
 	pf_iv := make([dynamic]Pf_Interval, 0, 3 * m.n_layers + 4) // heap: the per-layer temp guard must not own it
 	defer delete(pf_iv)
 	pf_prev_base := -1
+	dec_ts := batch_b <= 8 && decode_ts_enabled() && cvk.ts_ensure(ctx)
+	if dec_ts do prof.dec_ts_calls += 1
 
 	for l in 0 ..< m.n_layers {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
@@ -1292,6 +1327,7 @@ qwen4_forward_batch_ext :: proc(
 			cvk.cmd_ts(ctx, cmd, u32(pf_base), {.TOP_OF_PIPE})
 			if m.moe_cache.pf_gpu.dispatch do cvk.dprof_begin(ctx, 0, cmd, true)
 		}
+		if dec_ts do cvk.dprof_begin(ctx, 0, cmd, true)
 
 		if l == 0 {
 			copy_reg := vk.BufferCopy{srcOffset = res_init_rebar.offset, dstOffset = 0, size = vk.DeviceSize(bu * hc_dim * size_of(f32))}
@@ -1582,8 +1618,23 @@ qwen4_forward_batch_ext :: proc(
 			if m.moe_cache.pf_gpu.dispatch do cvk.dprof_end(ctx, 0)
 			cvk.cmd_ts(ctx, cmd, u32(pf_base + 1), {.BOTTOM_OF_PIPE})
 		}
+		if dec_ts do cvk.dprof_end(ctx, 0)
+		t_sub0 := time.now()
 		if !cvk.end_and_submit_compute(ctx) do return false
 		moe_cache_mark_synced(&m.moe_cache)
+		{
+			t_sub1 := time.now()
+			rec_us := time.duration_microseconds(time.diff(t_lyr0, t_sub0))
+			wait_us := time.duration_microseconds(time.diff(t_sub0, t_sub1))
+			if lyr.is_recurrent {
+				prof.dn_rec_us[pbk] += rec_us
+				prof.dn_wait_us[pbk] += wait_us
+			} else {
+				prof.at_rec_us[pbk] += rec_us
+				prof.at_wait_us[pbk] += wait_us
+			}
+		}
+		if dec_ts do cvk.dprof_collect(ctx, 0)
 		if pf_ts {
 			cvk.dprof_collect(ctx, 0) // dense L done
 			cvk.dprof_collect(ctx, 1) // and therefore MoE L-1 too
