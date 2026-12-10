@@ -1,0 +1,71 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define WEIGHT_BUF_CUSTOM
+#define INPUT_BUF_CUSTOM
+#include "common.glsl"
+
+// Split-K Q8_0 gemv for few rows x long rows (the 8192 -> 260 HC down-injects).
+// Built as gemv_sk_q8_0 (GEMV_NB=1) and gemv4_sk_q8_0 (GEMV_NB=4, see build.sh).
+// Workgroup = 4 waves x RPW rows (16 rows); each lane's x vec4 is loaded once and reused for all RPW rows.
+// Grid: x = ceil(rows / 16), y = split_k (contiguous K block ranges), z = GEMV_NB-token tiles.
+// Writes PART[split][token][row] * pc.scale to binding 2; exl3_splitk_reduce sums the splits (+ add_to_y).
+
+layout(set = 0, binding = 0) readonly buffer WeightU16 { uint16_t h[]; } W16;
+layout(set = 0, binding = 1) readonly buffer InputVec4 { vec4 v[]; } X4;
+
+#define RPW 4u
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y) * RPW;
+    uint b0   = gl_WorkGroupID.z * uint(GEMV_NB);
+    if (row0 >= pc.rows || b0 >= pc.batch_size) return; // wave-uniform, no barriers below
+    uint nt = min(uint(GEMV_NB), pc.batch_size - b0);
+
+    uint nb  = pc.cols >> 5u;
+    uint per = (nb + gl_NumWorkGroups.y - 1u) / gl_NumWorkGroups.y;
+    uint kb0 = gl_WorkGroupID.y * per;
+    uint kb1 = min(nb, kb0 + per);
+
+    uint blk_i = lane >> 3u; // 0..3: which of 4 blocks in flight
+    uint l4    = lane & 7u;  // 0..7: 4 weights per lane
+
+    uint xo4[GEMV_NB];
+    for (uint t = 0u; t < uint(GEMV_NB); ++t) xo4[t] = ((b0 + min(t, nt - 1u)) * pc.cols) >> 2u;
+    uint rbase[RPW];
+    for (uint r = 0u; r < RPW; ++r) rbase[r] = min(row0 + r, pc.rows - 1u) * nb * 17u;
+
+    float acc[RPW][GEMV_NB];
+    for (uint r = 0u; r < RPW; ++r)
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[r][t] = 0.0;
+
+    for (uint b = kb0 + blk_i; b < kb1; b += 4u) {
+        uint xi4 = b * 8u + l4;
+        vec4 xv[GEMV_NB];
+        for (uint t = 0u; t < uint(GEMV_NB); ++t) xv[t] = X4.v[xo4[t] + xi4];
+        for (uint r = 0u; r < RPW; ++r) {
+            uint blk16 = rbase[r] + b * 17u;
+            float d  = unpackHalf2x16(uint(W16.h[blk16])).x;
+            uint q01 = uint(W16.h[blk16 + 1u + l4 * 2u]);
+            uint q23 = uint(W16.h[blk16 + 2u + l4 * 2u]);
+            vec4 w = d * vec4(
+                float(bitfieldExtract(int(q01), 0, 8)),
+                float(bitfieldExtract(int(q01), 8, 8)),
+                float(bitfieldExtract(int(q23), 0, 8)),
+                float(bitfieldExtract(int(q23), 8, 8)));
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) acc[r][t] += dot(w, xv[t]);
+        }
+    }
+
+    for (uint r = 0u; r < RPW; ++r) {
+        uint row = row0 + r;
+        if (row < pc.rows) { // wave-uniform
+            for (uint t = 0u; t < uint(GEMV_NB); ++t) {
+                if (t < nt) {
+                    float s = subgroupAdd(acc[r][t]) * pc.scale;
+                    if (lane == 0u) Y.y[(gl_WorkGroupID.y * pc.batch_size + b0 + t) * pc.rows + row] = s;
+                }
+            }
+        }
+    }
+}

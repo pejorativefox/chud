@@ -174,7 +174,14 @@ Quant_Backend :: struct {
 	gemm_min_batch: u32,
 	// Use gemv4_* (weight loaded once per 4 tokens) for 2 <= B < gemm_min_batch. Env CHUD_GEMV4=0 disables.
 	use_gemv4:      bool,
+	// Split-K for GGUF Q8_0 gemv/gemv4 with few rows and long rows (the 8192 -> 260 HC down-injects launch only
+	// 65 workgroups otherwise). Env CHUD_GEMV_SPLITK=N (0/1 = off). Partials live in a 2-slot ring.
+	gemv_split_k:   u32,
+	gemv_sk_buf:    cvk.Buffer,
+	gemv_sk_slot:   u32,
 }
+
+GEMV_SK_SLOT_BYTES :: 256 * 1024
 
 @(private)
 CPU_Gemv_Job :: struct {
@@ -248,12 +255,68 @@ default_gpu_gemv :: proc(
 	}
 	gx := ((w.rows + 7) / 8) if use_gemm else ((w.rows + 3) / 4)
 	gz := ((batch_size + 31) / 32) if use_gemm else (((batch_size + 3) / 4) if use_gemv4 else batch_size)
+
+	if part_sl, split_k, eligible, sk_ok := gemv_q8_splitk_partials(qb, ctx, cmd, w, x, batch_size, scale, use_gemv4); eligible {
+		if !sk_ok do return false
+		cvk.cmd_compute_barrier(cmd)
+		p_red, r_ok := cvk.get_pipeline(ctx, "exl3_splitk_reduce", 2, 4 * size_of(u32), true)
+		if !r_ok do return false
+		Red_Push :: struct { rows, batch_size, split_k, add_to_y: u32 }
+		rp := Red_Push{rows = w.rows, batch_size = batch_size, split_k = split_k, add_to_y = 1 if add_to_y else 0}
+		rb := [2]cvk.Buffer_Slice{part_sl, y}
+		return cvk.cmd_dispatch(ctx, cmd, p_red, rb[:], &rp, size_of(Red_Push), (w.rows + 255) / 256, batch_size, 1)
+	}
 	if vt.uses_iq_luts {
 		bufs := [4]cvk.Buffer_Slice{w.slice, x, y, cvk.buffer_full_slice(&qb.iq_lut_buf)}
 		return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
 	}
 	bufs := [3]cvk.Buffer_Slice{w.slice, x, y}
 	return cvk.cmd_dispatch(ctx, cmd, pipe, bufs[:], &pc, size_of(Gemv_Push), gx, 1, gz)
+}
+
+// Split-K partials for GGUF Q8_0 with rows <= 512 and >= 4096 columns (>= 8 blocks per split): dispatches
+// gemv{,4}_sk_q8_0 into the next 2-slot ring buffer. eligible = false -> nothing recorded, use the plain path.
+@(private)
+gemv_q8_splitk_partials :: proc(
+	qb: ^Quant_Backend, ctx: ^cvk.Context, cmd: vk.CommandBuffer, w: Tensor_View, x: cvk.Buffer_Slice,
+	batch_size: u32, scale: f32, use_gemv4: bool,
+) -> (part_sl: cvk.Buffer_Slice, split_k: u32, eligible: bool, ok: bool) {
+	split_k = qb.gemv_split_k
+	if w.format != .Q8_0 || split_k <= 1 || w.rows > 512 || w.cols < 4096 || w.cols / 32 < split_k * 8 ||
+	   u64(split_k) * u64(batch_size) * u64(w.rows) * size_of(f32) > GEMV_SK_SLOT_BYTES ||
+	   batch_size >= qb.gemm_min_batch {
+		return {}, 0, false, true
+	}
+	eligible = true
+	if qb.gemv_sk_buf.handle == 0 {
+		qb.gemv_sk_buf = cvk.create_buffer(ctx, 2 * GEMV_SK_SLOT_BYTES, .VRAM_LOCAL) or_return
+	}
+	part_bytes := vk.DeviceSize(u64(split_k) * u64(batch_size) * u64(w.rows) * size_of(f32))
+	part_sl = cvk.buffer_sub_slice(&qb.gemv_sk_buf, vk.DeviceSize(qb.gemv_sk_slot) * GEMV_SK_SLOT_BYTES, part_bytes)
+	qb.gemv_sk_slot ~= 1
+	sk_pipe := cvk.get_pipeline(ctx, "gemv4_sk_q8_0" if use_gemv4 else "gemv_sk_q8_0", 3, size_of(Gemv_Push), true) or_return
+	pc := Gemv_Push{rows = w.rows, cols = w.cols, batch_size = batch_size, add_to_y = 0, scale = scale}
+	gz := ((batch_size + 3) / 4) if use_gemv4 else batch_size
+	sk_bufs := [3]cvk.Buffer_Slice{w.slice, x, part_sl}
+	ok = cvk.cmd_dispatch(ctx, cmd, sk_pipe, sk_bufs[:], &pc, size_of(Gemv_Push), (w.rows + 15) / 16, split_k, gz)
+	return
+}
+
+// HC low-rank mix: y = (W @ x) * scale ([B, rows]) and lo = silu(y[:, :n_silu]) ([B, n_silu]) in split-K form,
+// with the reduce and the SiLU fused into one dispatch. handled = false -> caller runs gemv + silu itself.
+gpu_gemv_q8_splitk_silu :: proc(
+	qb: ^Quant_Backend, ctx: ^cvk.Context, cmd: vk.CommandBuffer, w: Tensor_View, x, y, lo: cvk.Buffer_Slice,
+	n_silu: u32, batch_size: u32, scale: f32,
+) -> (handled: bool, ok: bool) {
+	use_gemv4 := batch_size > 1 && qb.use_gemv4
+	part_sl, split_k, eligible := gemv_q8_splitk_partials(qb, ctx, cmd, w, x, batch_size, scale, use_gemv4) or_return
+	if !eligible do return false, true
+	cvk.cmd_compute_barrier(cmd)
+	p_red := cvk.get_pipeline(ctx, "splitk_reduce_silu", 3, 4 * size_of(u32), true) or_return
+	Red_Push :: struct { rows, batch_size, split_k, n_silu: u32 }
+	rp := Red_Push{rows = w.rows, batch_size = batch_size, split_k = split_k, n_silu = n_silu}
+	rb := [3]cvk.Buffer_Slice{part_sl, y, lo}
+	return true, cvk.cmd_dispatch(ctx, cmd, p_red, rb[:], &rp, size_of(Red_Push), (w.rows + 255) / 256, batch_size, 1)
 }
 
 @(private)
@@ -344,6 +407,13 @@ backend_init :: proc(ctx: ^cvk.Context) -> (qb: Quant_Backend, ok: bool) {
 		qb.use_gemv4 = env != "0"
 		fmt.printf("[quant] use_gemv4 = %v (CHUD_GEMV4)\n", qb.use_gemv4)
 	}
+	qb.gemv_split_k = 8
+	if env, found := os.lookup_env("CHUD_GEMV_SPLITK", context.temp_allocator); found {
+		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
+			qb.gemv_split_k = u32(v)
+			fmt.printf("[quant] gemv_split_k = %d (CHUD_GEMV_SPLITK)\n", v)
+		}
+	}
 	if env, found := os.lookup_env("CHUD_EXL3_CPU_WIDE_MIN_B", context.temp_allocator); found {
 		if v, v_ok := strconv.parse_int(env); v_ok && v >= 0 {
 			avx2_exl3_set_wide_min_batch(u32(v))
@@ -409,6 +479,9 @@ backend_destroy :: proc(ctx: ^cvk.Context, qb: ^Quant_Backend) {
 	cvk.destroy_buffer(ctx, &qb.iq_lut_buf)
 	if qb.exl3_xh_buf.handle != 0 {
 		cvk.destroy_buffer(ctx, &qb.exl3_xh_buf)
+	}
+	if qb.gemv_sk_buf.handle != 0 {
+		cvk.destroy_buffer(ctx, &qb.gemv_sk_buf)
 	}
 	for _, vt in qb.vtables {
 		delete(vt.gemv4_shader)

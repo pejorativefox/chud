@@ -829,12 +829,17 @@ cmd_hc_mix_batch :: proc(
 		if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &sp, size_of(Silu_Push), (m.hc_low_rank + 255) / 256, batch_b, 1) do return false
 		cvk.cmd_compute_barrier(cmd)
 	} else {
-		if !quant.gpu_gemv(qb, ctx, cmd, w_down, xn_sl, li_sl, batch_b, 1.0 / f32(m.hc_count), false) do return false
-		cvk.cmd_compute_barrier(cmd)
-		// 3. Compact & SiLU lo[0..255] -> hc_lo_buf[B, 256] (preserving inject[256..259] in hc_lo_inj_buf!)
-		sp := Silu_Push{n = m.hc_low_rank, in_stride = w_down.rows}
-		si_bufs := [2]cvk.Buffer_Slice{li_sl, lo_sl}
-		if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &sp, size_of(Silu_Push), (m.hc_low_rank + 255) / 256, batch_b, 1) do return false
+		// Split-K Q8_0 path: one fused reduce + SiLU dispatch writes both li (260 wide) and lo (silu, 256)
+		handled, sk_ok := quant.gpu_gemv_q8_splitk_silu(qb, ctx, cmd, w_down, xn_sl, li_sl, lo_sl, m.hc_low_rank, batch_b, 1.0 / f32(m.hc_count))
+		if !sk_ok do return false
+		if !handled {
+			if !quant.gpu_gemv(qb, ctx, cmd, w_down, xn_sl, li_sl, batch_b, 1.0 / f32(m.hc_count), false) do return false
+			cvk.cmd_compute_barrier(cmd)
+			// 3. Compact & SiLU lo[0..255] -> hc_lo_buf[B, 256] (preserving inject[256..259] in hc_lo_inj_buf!)
+			sp := Silu_Push{n = m.hc_low_rank, in_stride = w_down.rows}
+			si_bufs := [2]cvk.Buffer_Slice{li_sl, lo_sl}
+			if !cvk.cmd_dispatch(ctx, cmd, m.p_silu_in, si_bufs[:], &sp, size_of(Silu_Push), (m.hc_low_rank + 255) / 256, batch_b, 1) do return false
+		}
 		cvk.cmd_compute_barrier(cmd)
 	}
 

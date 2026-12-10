@@ -209,6 +209,60 @@ run_test_quant :: proc(ctx: ^cvk.Context, num_threads: int) -> bool {
 		}
 	}
 
+	// Extra check: split-K Q8_0 gemv/gemv4 at the HC down-inject shape (260 x 8192), incl. add_to_y
+	if qb.gemv_split_k > 1 {
+		SK_ROWS :: 260
+		SK_COLS :: 8192
+		SK_B    :: 7
+		xs := make([]f32, SK_B * SK_COLS)
+		defer delete(xs)
+		for i in 0 ..< len(xs) do xs[i] = rand_f32(&st, -0.5, 0.5)
+		ws := fill_synthetic_quant_matrix(.Q8_0, SK_ROWS, SK_COLS, 0xC0FFEE)
+		defer delete(ws)
+		yr := make([]f32, SK_B * SK_ROWS)
+		yg := make([]f32, SK_B * SK_ROWS)
+		defer delete(yr)
+		defer delete(yg)
+		sk_scale: f32 = 0.25
+		for b in 0 ..< SK_B {
+			quant.ref_gemv(.Q8_0, raw_data(ws), xs[b * SK_COLS : (b + 1) * SK_COLS], yr[b * SK_ROWS : (b + 1) * SK_ROWS], SK_ROWS, SK_COLS, sk_scale, false)
+		}
+		xb, _ := cvk.create_buffer(ctx, vk.DeviceSize(len(xs) * size_of(f32)), .VRAM_LOCAL)
+		wb, _ := cvk.create_buffer(ctx, vk.DeviceSize(len(ws)), .VRAM_LOCAL)
+		yb, _ := cvk.create_buffer(ctx, vk.DeviceSize(len(yg) * size_of(f32)), .VRAM_LOCAL)
+		defer cvk.destroy_buffer(ctx, &xb)
+		defer cvk.destroy_buffer(ctx, &wb)
+		defer cvk.destroy_buffer(ctx, &yb)
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&xb), raw_data(xs), vk.DeviceSize(len(xs) * size_of(f32))) do return false
+		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&wb), raw_data(ws), vk.DeviceSize(len(ws))) do return false
+		sk_tv := quant.Tensor_View{format = .Q8_0, slice = cvk.buffer_full_slice(&wb), rows = SK_ROWS, cols = SK_COLS}
+		worst: f32 = 0
+		ymax: f32 = 1e-6
+		for v in yr do ymax = max(ymax, abs(v))
+		for add in ([2]bool{false, true}) {
+			for gb in ([6]u32{1, 2, 3, 4, 5, 7}) {
+				for i in 0 ..< len(yg) do yg[i] = 1.0 if add else 1e30
+				if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(yg), vk.DeviceSize(len(yg) * size_of(f32))) do return false
+				cvk.reset_descriptor_pool(ctx)
+				cmd, c_ok := cvk.begin_compute(ctx)
+				if !c_ok do return false
+				if !quant.gpu_gemv(&qb, ctx, cmd, sk_tv, cvk.buffer_full_slice(&xb), cvk.buffer_full_slice(&yb), gb, sk_scale, add) do return false
+				if !cvk.end_and_submit_compute(ctx) do return false
+				if !cvk.download_bytes(ctx, cvk.buffer_full_slice(&yb), raw_data(yg), vk.DeviceSize(len(yg) * size_of(f32))) do return false
+				n := int(gb) * SK_ROWS
+				for i in 0 ..< n {
+					want := yr[i] + (1.0 if add else 0.0)
+					worst = max(worst, abs(yg[i] - want) / ymax)
+				}
+				if n < len(yg) && yg[n] != (1.0 if add else 1e30) do worst = 1e30
+			}
+		}
+		sk_pass := worst < 1e-4 && !math.is_nan(worst)
+		fmt.printf("  Q8_0 split-K=%d [%s]  260x8192 rel_err=%.2e (B=1,2,3,4,5,7, add_to_y off/on)\n",
+			qb.gemv_split_k, "PASS" if sk_pass else "FAIL", worst)
+		if !sk_pass do all_ok = false
+	}
+
 	// Extra check: Zen 3 AVX2 Q8_K integer MoE dot products across all 6 MoE formats + indexed batch lookup
 	q8_stride := (COLS / 256) * quant.Q8_K_BLOCK_BYTES
 	x_q8_all := make([]u8, BATCH * q8_stride)
