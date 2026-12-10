@@ -313,8 +313,34 @@ submit_compute2_async :: proc(ctx: ^Context, wait_timeline_val: u64 = 0, use_fen
 	return submit_cmd_with_fence(ctx, ctx.compute_cmd2, f, wait_timeline_val)
 }
 
+// Spin on vkGetFenceStatus before blocking (the per-layer dense waits are on the decode critical path and a
+// sleeping WaitForFences adds wake-up latency). Env CHUD_SPIN_WAIT=0 disables.
+spin_wait_on: Maybe(bool)
+
+spin_wait_enabled :: proc() -> bool {
+	en, have := spin_wait_on.?
+	if !have {
+		v, found := os.lookup_env("CHUD_SPIN_WAIT", context.temp_allocator)
+		en = !found || v != "0"
+		spin_wait_on = en
+		if !en do fmt.println("[vk] fence spin-wait disabled (CHUD_SPIN_WAIT=0)")
+	}
+	return en
+}
+
+wait_fence_spin :: proc(ctx: ^Context, f: ^vk.Fence, what: string) -> bool {
+	if spin_wait_enabled() {
+		for _ in 0 ..< 20000 { // ~bounded to a few ms, then fall back to a blocking wait
+			r := vk.GetFenceStatus(ctx.device, f^)
+			if r == .SUCCESS do return true
+			if r != .NOT_READY do return vk_check(r, what)
+		}
+	}
+	return vk_check(vk.WaitForFences(ctx.device, 1, f, true, max(u64)), what)
+}
+
 wait_compute :: proc(ctx: ^Context) -> bool {
-	return vk_check(vk.WaitForFences(ctx.device, 1, &ctx.compute_fence, true, max(u64)), "WaitForFences(compute)")
+	return wait_fence_spin(ctx, &ctx.compute_fence, "WaitForFences(compute)")
 }
 
 wait_compute_moe :: proc(ctx: ^Context) -> bool {

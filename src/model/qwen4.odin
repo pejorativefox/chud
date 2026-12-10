@@ -761,6 +761,33 @@ ple_prefetch_start :: proc(m: ^Qwen4_Model, tokens: []u32) {
 	thread.create_and_start_with_poly_data(job, ple_prefetch_proc, self_cleanup = true)
 }
 
+ple_defer_on: Maybe(bool)
+
+ple_defer_enabled :: proc() -> bool {
+	en, have := ple_defer_on.?
+	if !have {
+		v, found := os.lookup_env("CHUD_PLE_DEFER", context.temp_allocator)
+		en = !found || v != "0"
+		ple_defer_on = en
+		if !en do fmt.println("[ple] deferred gather disabled (CHUD_PLE_DEFER=0)")
+	}
+	return en
+}
+
+// Queue async readahead (MADV_WILLNEED) of the pages holding `tokens`' PLE rows; does not advance the n-gram state.
+ple_readahead :: proc(m: ^Qwen4_Model, tokens: []u32) {
+	row_ids := make([]u64, len(tokens) * m.ple_n_heads, context.temp_allocator)
+	prev := m.ple_prev_toks
+	ple_row_ids(m, tokens, &prev, row_ids)
+	row_stride := quant.row_byte_size(.IQ4_NL, u64(m.ple_head_dim))
+	base := uintptr(m.ple_embd_ptr)
+	for id in row_ids {
+		lo := (base + uintptr(id * row_stride)) & ~uintptr(4095)
+		hi := (base + uintptr((id + 1) * row_stride) - 1) & ~uintptr(4095)
+		_ = linux.madvise(rawptr(lo), uint(hi - lo + 4096), .WILLNEED)
+	}
+}
+
 // Compute N-gram PLE rows on host for `batch_b` tokens from shard 2 mmap (IQ4_NL, MADV_RANDOM) and upload via ReBAR.
 // Uses thread pool so random NVMe page faults run concurrently (QD=8) instead of serially!
 @(private)
@@ -1275,11 +1302,23 @@ qwen4_forward_batch_ext :: proc(
 	}
 	res_init_rebar := cvk.rebar_write(ctx, raw_data(m.res_init_host), vk.DeviceSize(bu * hc_dim * size_of(f32)))
 
-	// Gather N-gram PLE rows on host for all `batch_b` tokens -> ReBAR
+	// N-gram PLE rows are gathered on host -> ReBAR when blk.1 (the PLE layer) is recorded, not here: a decode
+	// step's few cold rows are NVMe major faults (~8 per MTP verify, ~1 ms), so they are only queued for async
+	// readahead now (MADV_WILLNEED) and land while layer 0 runs on the GPU. Env CHUD_PLE_DEFER=0 gathers up front.
 	ple_rebar: cvk.Buffer_Slice
+	ple_done := false
+	defer if m.ple_embd_ptr != nil && !ple_done { // no PLE layer recorded: still advance the n-gram state
+		ids := make([]u64, len(tokens) * m.ple_n_heads, context.temp_allocator)
+		ple_row_ids(m, tokens, &m.ple_prev_toks, ids)
+	}
 	if m.ple_embd_ptr != nil {
 		t_ple0 := time.now()
-		ple_rebar = gather_ple_rebar_batch(ctx, pool, m, tokens)
+		if batch_b <= 8 && ple_defer_enabled() {
+			ple_readahead(m, tokens)
+		} else {
+			ple_rebar = gather_ple_rebar_batch(ctx, pool, m, tokens)
+			ple_done = true
+		}
 		ple_dt := time.duration_microseconds(time.since(t_ple0))
 		prof.ple_us[pbk] += ple_dt
 		if prof.calls[pbk] == 1 do prof.ple0_us[pbk] = ple_dt
@@ -1361,6 +1400,12 @@ qwen4_forward_batch_ext :: proc(
 
 		// Optional N-gram PLE injection (blk.1)
 		if lyr.has_ple && m.ple_embd_ptr != nil {
+			if !ple_done {
+				t_g0 := time.now()
+				ple_rebar = gather_ple_rebar_batch(ctx, pool, m, tokens)
+				ple_done = true
+				prof.ple_us[pbk] += time.duration_microseconds(time.since(t_g0))
+			}
 			ple_k_sl  := cvk.buffer_full_slice(&m.ple_k_buf)
 			ple_q_sl  := cvk.buffer_full_slice(&m.ple_q_buf)
 			ple_v_sl  := cvk.buffer_full_slice(&m.ple_v_buf)
