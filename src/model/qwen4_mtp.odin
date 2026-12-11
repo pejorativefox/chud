@@ -273,14 +273,10 @@ qwen4_mtp_forward_block :: proc(
 	// 1. Dequant token embeddings for `tokens` -> ReBAR
 	cvk.reset_rebar_ring(ctx)
 	for b in 0 ..< batch_b {
-		tok_src := rawptr(uintptr(m.tok_embd_ptr) + uintptr(u64(tokens[b]) * m.tok_embd_stride))
-		dst := m.mtp_emb_host[b * int(d_model) : (b + 1) * int(d_model)]
-		if m.tok_embd_fmt == .IQ4_NL {
-			quant.cpu_dequant_row_iq4_nl(tok_src, dst)
-		} else {
-			quant.ref_dequant_row(m.tok_embd_fmt, tok_src, dst)
-		}
+		qwen4_embed_row(m, tokens[b], m.mtp_emb_host[b * int(d_model) : (b + 1) * int(d_model)])
 	}
+	mpos_fill(m, tokens, int(start_pos))
+	mpos_sl := cvk.buffer_full_slice(&m.mtp_mpos_buf)
 	emb_rebar := cvk.rebar_write(ctx, raw_data(m.mtp_emb_host), vk.DeviceSize(bu * d_model * size_of(f32)))
 
 	mtp_res_sl := cvk.buffer_full_slice(&m.mtp_res_hc_buf)
@@ -303,6 +299,7 @@ qwen4_mtp_forward_block :: proc(
 	cvk.reset_descriptor_pool(ctx)
 	cmd, c_ok := cvk.begin_compute(ctx)
 	if !c_ok do return false
+	mpos_base := cmd_mpos_upload(ctx, cmd, m, int(start_pos), batch_b, &m.mtp_mpos_buf) // read after the fuse barrier
 
 	// 2. Fuse [enorm(e) ; hnorm(h)_s] -> eh_proj -> mtp_res_hc_buf[B, 8192]
 	Mtp_Fuse_Push :: struct { d_model, hc: u32, eps: f32 }
@@ -333,20 +330,20 @@ qwen4_mtp_forward_block :: proc(
 	}
 	cvk.cmd_compute_barrier(cmd)
 
-	Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32 }
-	pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, save_ckpts = 0, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-	pool_bufs := [5]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache, lyr.idx_raw_ring}
+	Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32, mpos_base: u32 }
+	pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, save_ckpts = 0, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps, mpos_base = mpos_base}
+	pool_bufs := [6]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache, lyr.idx_raw_ring, mpos_sl}
 	if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_pool, pool_bufs[:], &pp, size_of(Qsa_Pool_Push), 1) do return false
 
-	Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32 }
-	qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-	qk_bufs := [7]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl}
+	Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32, mpos_base: u32 }
+	qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps, mpos_base = mpos_base}
+	qk_bufs := [8]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl, mpos_sl}
 	if !cvk.cmd_dispatch(ctx, cmd, m.p_qk_rope, qk_bufs[:], &qp, size_of(Qk_Rope_Push), n_heads + n_kv_heads, bu, 1) do return false
 
 	if use_sparse {
-		Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
-		iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-		iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
+		Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32, mpos_base: u32 }
+		iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps, mpos_base = mpos_base}
+		iq_bufs := [3]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm, mpos_sl}
 		if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
 	}
 	cvk.cmd_compute_barrier(cmd)

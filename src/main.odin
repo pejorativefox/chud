@@ -57,6 +57,10 @@ CLI_Args :: struct {
 	reasoning_effort: string, // default Qwen4 --serve reasoning effort ("off", "low", "high", "xhigh")
 	dashboard:        bool,   // --dashboard: interactive TUI that launches JSON profiles in-process
 	profiles_dir:     string, // --profiles <dir> for the dashboard (default "profiles")
+	vision:           bool,   // --vision: CPU vision encoder (EXL3 safetensors model.visual.*), images via the chat API
+	image_max_tokens: int,    // --image-max-tokens: per-image cap (area <= N * 32 * 32 px)
+	test_vision:      bool,   // --test-vision [image]: CPU-only encoder self-test + timing (no Vulkan)
+	test_vision_img:  string,
 }
 
 default_args :: proc() -> CLI_Args {
@@ -78,6 +82,7 @@ default_args :: proc() -> CLI_Args {
 		mtp_draft        = 3,
 		stats_interval   = -1,
 		reasoning_effort = "high",
+		image_max_tokens = model.DEFAULT_IMAGE_MAX_TOKENS,
 	}
 }
 
@@ -153,6 +158,13 @@ parse_args :: proc() -> CLI_Args {
 			if i + 1 < len(args) { i += 1; a.ple_gguf = args[i] }
 		case "--cpu-gguf-fallback":
 			a.cpu_gguf_fallback = true
+		case "--vision":
+			a.vision = true
+		case "--image-max-tokens":
+			if i + 1 < len(args) { i += 1; a.image_max_tokens, _ = strconv.parse_int(args[i]) }
+		case "--test-vision":
+			a.test_vision = true
+			if i + 1 < len(args) && !strings.has_prefix(args[i + 1], "--") { i += 1; a.test_vision_img = args[i] }
 		case "--prompt":
 			if i + 1 < len(args) { i += 1; a.prompt = args[i] }
 		case "--max-tokens":
@@ -202,6 +214,8 @@ print_usage :: proc() {
 	fmt.println("  ./chud --test-quant")
 	fmt.println("  ./chud --test-exl3")
 	fmt.println("  ./chud --test-safetensors --model <exl3_dir>")
+	fmt.println("  ./chud --test-vision [image.png|jpg] --model <exl3_dir> [--image-max-tokens 576] [--threads 8]   # CPU only")
+	fmt.println("  ./chud --model <exl3_dir> --ple-gguf <shard1.gguf> --serve --vision [--image-max-tokens 576]   # images via image_url data: URLs")
 	fmt.println("  ./chud --test-moe-cache [--moe-cache-mib 256] [--threads 8]")
 	fmt.println("  ./chud --model <path.gguf> --prompt \"...\" [--max-tokens 64] [--greedy] [--temp 0.7] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--kv-f16] [--ctx-size 4096] [--mtp 3] [--chat] [--bench] [--stats-interval 3]")
 	fmt.println("  ./chud --model <path.gguf> --serve [--host 127.0.0.1] [--port 8095] [--alias qwen4-35b] [--ctx-size 131072] [--moe-cache-mib 3072] [--prefill-chunk 256] [--mtp 3] [--threads 8] [--temp 1.0] [--top-p 0.95] [--top-k 20] [--presence-penalty 0] [--frequency-penalty 0] [--repeat-penalty 1.0] [--repeat-last-n 256] [--reasoning-effort high] [--stats-interval 3]")
@@ -574,6 +588,21 @@ run_model_qwen4 :: proc(
 	if !m_ok do return false
 	defer model.qwen4_destroy(ctx, &m)
 
+	if args.vision {
+		if sf == nil {
+			fmt.eprintln("[ERROR] --vision needs the EXL3 safetensors model (its model.visual.* tower); GGUF models are text only")
+			return false
+		}
+		pad_id, has_pad := tok.token_to_id["<|image_pad|>"]
+		if !has_pad {
+			fmt.eprintln("[ERROR] tokenizer has no <|image_pad|> token")
+			return false
+		}
+		m.vision = model.vision_load(sf, pool, pad_id, args.image_max_tokens)
+		if m.vision == nil do return false
+	}
+	defer model.vision_destroy(m.vision)
+
 	stats_s := args.stats_interval
 	if stats_s < 0 do stats_s = 3.0 if args.serve else 0.0
 	m.live.interval = time.Duration(stats_s * f64(time.Second))
@@ -631,7 +660,7 @@ run_model_qwen4 :: proc(
 		server.pc_init(&st.pcache, fp, model.qwen4_state_blob_size(&m))
 		defer {
 			delete(st.live_tokens)
-			model.qwen4_snapshot_destroy(&st.prev_prompt_snap)
+			for &ts in st.turn_snaps do model.qwen4_snapshot_destroy(&ts.snap)
 			server.pc_destroy(&st.pcache)
 		}
 		return server.run_http_server(&st)
@@ -1078,6 +1107,23 @@ run_test_safetensors :: proc(dir_path: string) -> bool {
 	return true
 }
 
+// CPU only: never touches Vulkan.
+run_test_vision :: proc(args: CLI_Args) -> bool {
+	if !os.is_dir(args.model_path) {
+		fmt.eprintln("--test-vision requires --model <exl3_dir>")
+		return false
+	}
+	sf, sf_ok := safetensors.load_dir(args.model_path)
+	if !sf_ok do return false
+	defer safetensors.unload(&sf)
+	pool := cpu.pool_init(args.threads)
+	defer cpu.pool_destroy(pool)
+	vis := model.vision_load(&sf, pool, 0, args.image_max_tokens)
+	if vis == nil do return false
+	defer model.vision_destroy(vis)
+	return model.vision_self_test(vis, args.test_vision_img)
+}
+
 main :: proc() {
 	args := parse_args()
 
@@ -1085,9 +1131,13 @@ main :: proc() {
 		os.exit(0 if run_dashboard(args.profiles_dir if args.profiles_dir != "" else "profiles") else 1)
 	}
 
-	if !args.test_vk && !args.test_gguf && !args.test_safetensors && !args.test_quant && !args.test_exl3 && !args.test_moe && len(args.model_path) == 0 {
+	if !args.test_vk && !args.test_gguf && !args.test_safetensors && !args.test_quant && !args.test_exl3 && !args.test_moe && !args.test_vision && len(args.model_path) == 0 {
 		print_usage()
 		return
+	}
+
+	if args.test_vision {
+		os.exit(0 if run_test_vision(args) else 1)
 	}
 
 	if args.test_safetensors {

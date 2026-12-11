@@ -3,6 +3,9 @@
 
 // Fused Q/Gate split + per-head QK RMSNorm + Partial NeoX RoPE for `batch_size` tokens.
 // Dispatch gx = n_heads + n_kv_heads, gy = batch_size, local_size_x = 256.
+// Rope positions: cache position pos + b, unless mpos_base != 0xFFFFFFFF; then interleaved M-RoPE (Qwen3-VL
+// IMRoPE, sections [11, 11, 10] over the 32 rotary pairs: pair i takes axis i % 3 = t, h, w) with the
+// per-token (t, h, w) of cache position c at MPOS[(c - mpos_base) * 3 + axis].
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QgIn    { float d[]; } QG_IN;
@@ -12,6 +15,7 @@ layout(set = 0, binding = 3) readonly buffer KNormW  { float w[]; } K_NW;
 layout(set = 0, binding = 4) writeonly buffer QOut   { float d[]; } Q_OUT;
 layout(set = 0, binding = 5) writeonly buffer GateOut{ float d[]; } G_OUT;
 layout(set = 0, binding = 6) buffer KOut             { float d[]; } K_OUT;
+layout(set = 0, binding = 7) readonly buffer MPos    { uint p[]; } MPOS;
 
 layout(push_constant) uniform QkRopePush {
     uint n_heads;
@@ -21,6 +25,7 @@ layout(push_constant) uniform QkRopePush {
     uint pos;        // starting position for batch[0]
     float freq_base; // 10000000.0
     float eps;       // 1e-6
+    uint mpos_base;  // 0xFFFFFFFF = plain 1-D positions
 } pc;
 
 shared float sh_vec[256];
@@ -65,7 +70,8 @@ void main() {
     if (tid < pc.rope_dim) {
         uint pair_i = (tid < half_rope) ? tid : (tid - half_rope);
         float freq  = 1.0 / pow(pc.freq_base, float(2u * pair_i) / float(pc.rope_dim));
-        float theta = float(cur_pos) * freq;
+        uint rp = (pc.mpos_base == 0xFFFFFFFFu) ? cur_pos : MPOS.p[(cur_pos - pc.mpos_base) * 3u + (pair_i % 3u)];
+        float theta = float(rp) * freq;
         float c = cos(theta);
         float sn = sin(theta);
         float x0 = sh_vec[pair_i];

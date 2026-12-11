@@ -12,6 +12,9 @@ layout(set = 0, binding = 1) readonly buffer KNormW   { float w[]; } K_NW;
 layout(set = 0, binding = 2) buffer RawRing           { float r[]; } RING;
 layout(set = 0, binding = 3) writeonly buffer PoolOut { uint8_t b[]; } POOL_K;
 layout(set = 0, binding = 4) writeonly buffer CkptRng { float c[]; } CKPT; // [K * 4 * idx_dim] when save_ckpts!=0
+// A pooled key is roped at its block's first token (cur_pos - 3); with an image in context that is the token's
+// M-RoPE (t, h, w), as in the reference's rank blocks (see qk_norm_rope.comp for the MPOS layout).
+layout(set = 0, binding = 5) readonly buffer MPos     { uint p[]; } MPOS;
 
 layout(push_constant) uniform QsaPoolPush {
     uint idx_dim;    // 128
@@ -21,6 +24,7 @@ layout(push_constant) uniform QsaPoolPush {
     uint save_ckpts; // 1 during MTP verify
     float freq_base; // 10000000.0
     float eps;       // 1e-6
+    uint mpos_base;  // 0xFFFFFFFF = plain 1-D positions
 } pc;
 
 shared float sh_k[128];
@@ -64,7 +68,9 @@ void main() {
             if (tid < pc.rope_dim) {
                 uint pair_i = (tid < half_rope) ? tid : (tid - half_rope);
                 float freq  = 1.0 / pow(pc.freq_base, float(2u * pair_i) / float(pc.rope_dim));
-                float theta = float(cur_pos - 3u) * freq;
+                uint kp = cur_pos - 3u;
+                uint rp = (pc.mpos_base == 0xFFFFFFFFu) ? kp : MPOS.p[(kp - pc.mpos_base) * 3u + (pair_i % 3u)];
+                float theta = float(rp) * freq;
                 float c = cos(theta);
                 float sn = sin(theta);
                 float x0 = sh_k[pair_i];

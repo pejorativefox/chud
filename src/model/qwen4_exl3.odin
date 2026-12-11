@@ -463,10 +463,10 @@ qwen4_load_exl3 :: proc(
 	m.p_ple_conv,       p_ok = cvk.get_pipeline(ctx, "ple_conv_add",     6, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_dn_conv,        p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d",  5, 4 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_dn_step,        p_ok = cvk.get_pipeline(ctx, "deltanet_step",    10, 12 * size_of(u32), true); if !p_ok do return m, false
-	m.p_qk_rope,        p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",     7, 7 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qk_rope,        p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",     8, 8 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_kv_write,       p_ok = cvk.get_pipeline(ctx, "kv_write",         4, 4 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_pool,       p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  5, 7 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_qnorm,      p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  2, 5 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_pool,       p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  6, 8 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_qnorm,      p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  3, 6 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_index,      p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 4 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_topk,       p_ok = cvk.get_pipeline(ctx, "qsa_topk",         2, 5 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_attn,       p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
@@ -730,6 +730,7 @@ qwen4_load_exl3 :: proc(
 	m.hc_lo_buf,         u_ok = mk_f32(ctx, BMAX * u64(m.hc_low_rank));                        if !u_ok do return m, false
 	m.hc_gate_buf,       u_ok = mk_f32(ctx, BMAX * hc_dim);                                    if !u_ok do return m, false
 	m.cur_buf,           u_ok = mk_f32(ctx, BMAX * d_model);                                   if !u_ok do return m, false
+	if !qwen4_mpos_alloc(ctx, &m) do return m, false
 	m.block_out_buf,     u_ok = mk_f32(ctx, BMAX * d_model);                                   if !u_ok do return m, false
 	m.ple_k_buf,         u_ok = mk_f32(ctx, BMAX * hc_dim);                                    if !u_ok do return m, false
 	m.ple_q_buf,         u_ok = mk_f32(ctx, BMAX * hc_dim);                                    if !u_ok do return m, false

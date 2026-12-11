@@ -7,6 +7,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) buffer QBuf            { float q[]; } Q;
 layout(set = 0, binding = 1) readonly buffer QNormW { float w[]; } Q_NW;
+layout(set = 0, binding = 2) readonly buffer MPos   { uint p[]; } MPOS; // see qk_norm_rope.comp
 
 layout(push_constant) uniform QsaQPush {
     uint idx_dim;    // 128
@@ -14,6 +15,7 @@ layout(push_constant) uniform QsaQPush {
     uint pos;        // start_pos for b=0
     float freq_base; // 10000000.0
     float eps;       // 1e-6
+    uint mpos_base;  // 0xFFFFFFFF = plain 1-D positions
 } pc;
 
 shared float sh_q[128];
@@ -46,7 +48,9 @@ void main() {
     if (tid < pc.rope_dim) {
         uint pair_i = (tid < half_rope) ? tid : (tid - half_rope);
         float freq  = 1.0 / pow(pc.freq_base, float(2u * pair_i) / float(pc.rope_dim));
-        float theta = float(pc.pos + b) * freq;
+        uint cur_pos = pc.pos + b;
+        uint rp = (pc.mpos_base == 0xFFFFFFFFu) ? cur_pos : MPOS.p[(cur_pos - pc.mpos_base) * 3u + (pair_i % 3u)];
+        float theta = float(rp) * freq;
         float c = cos(theta);
         float sn = sin(theta);
         float x0 = sh_q[pair_i];

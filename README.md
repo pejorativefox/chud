@@ -118,6 +118,7 @@ Profile keys (JSON5: comments and trailing commas are fine; unknown keys and wro
   "temp": 1.0, "top_p": 0.95, "top_k": 20, "greedy": false,
   "presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1.0, "repeat_last_n": 256,
   "reasoning_effort": "high", "stats_interval": 3,
+  "vision": false, "image_max_tokens": 576, // EXL3 only: CPU vision encoder, per-image token cap
   "env": {"CHUD_MOE_ADMIT": "1"}           // runtime tuning variables, set while this profile runs
 }
 ```
@@ -190,6 +191,8 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--port <N>` | `8095` | HTTP bind port |
 | `--alias <name>` | basename | Model ID reported by `/v1/models` |
 | `--reasoning-effort <lvl>` | `high` | Default Qwen4 `--serve` effort when omitted (`off`, `low`, `high`, `xhigh`) |
+| `--vision` | `false` | EXL3 only: load the BF16 vision tower from the safetensors and run it on the CPU (no VRAM). Images arrive as OpenAI `image_url` (or Anthropic `image` / `input_image`) content parts with base64 `data:` URLs; PNG, JPEG, BMP, QOI, TGA |
+| `--image-max-tokens <N>` | `576` | Per-image cap: images are resized (aspect kept, sides multiple of 32) to at most `N * 32 * 32` px, one token per 32x32 block. 576 ≈ 768x768, ~4 s CPU encode; 256 ≈ 512x512, ~1.4 s |
 | `--dashboard` | `false` | Interactive TUI that launches `profiles/*.json` in-process (see Dashboard & JSON Profiles) |
 | `--profiles <dir>` | `profiles` | Profile directory for `--dashboard` |
 | `--profile <file.json>` | — | Load settings (and `env`) from a JSON profile; implies `--serve` unless `--prompt` is given; other flags override |
@@ -198,6 +201,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--parity-check` | `false` | Teacher-forced `B=1` vs `B=4` verify logit parity check |
 | `--test-vk` | `false` | Verify Vulkan 1.3 Wave32, ReBAR, and async timeline transfer |
 | `--test-quant` | `false` | Verify all 14 quant formats + `Q8_K` + `IQ4_NL` PLE vs scalar reference |
+| `--test-vision [image]` | — | CPU only (no Vulkan): vision GEMM kernel check, then a timed encode of `image` (or a synthetic one) with `--model <exl3_dir>` |
 | `--test-moe-cache` | `false` | Stress-test hybrid GPU-hit / CPU-miss MoE cache parity |
 | `--vk-validation` | `false` | Enable Vulkan validation layers |
 
@@ -285,7 +289,7 @@ A 35B MoE model + 11 GB N-gram PLE table cannot fit in 8 GB of VRAM, so `chud` s
 
 ### Speculative Decoding & Multi-Turn Serving
 - **Multi-Token Prediction (`blk.40`, `src/model/qwen4_mtp.odin`):** Drafts `K=3` tokens via `blk.40` (with a dedicated 128 MiB `Q4_K` MoE cache), verifies all `K+1 = 4` tokens in one batched trunk pass using lossless Leviathan rejection sampling (or exact greedy match), fuses GPU recurrent state rollback + `idx_raw_ring` restore into one submit (`~0.2 ms`), and **merges accepted-draft `blk.40` catch-up into the next step's `draft d=0`** as a single causal pass (`catchup = 0.0 ms`).
-- **3-Level Prefix Cache (`src/server/http_server.odin`):** Maintains `live_tokens` (0 ms exact append), `prev_prompt_snap` (~4 ms host snapshot restore, immune to assistant re-encoding drift), and a persistent tree of system-prompt checkpoints (`src/server/prefix_cache.odin`).
+- **3-Level Prefix Cache (`src/server/http_server.odin`):** Maintains `live_tokens` (0 ms exact append), `turn_snaps` (~4 ms host snapshot restore of one of the last 4 pre-generation boundaries, immune to assistant re-encoding drift and to side requests that branch off the conversation), and a persistent tree of system-prompt checkpoints (`src/server/prefix_cache.odin`).
 - **Persistent System-Prompt Cache:** DeltaNet layers can only resume from a saved recurrent state, so the server checkpoints the leading system block (chud's effort + tools header, each system message, and every 4096 tokens) as it prefills it: the state blob (~63 MiB) plus the attention KV segment since the previous checkpoint. Any later request restores the deepest checkpoint matching its prompt and prefills only the rest, so several clients (e.g. `pi` and `opencode`) each keep their system prompt cached, and an edit near the end of a system prompt (date, working directory) re-processes only from the last checkpoint before it. Checkpoints are written to `~/.cache/chud/prefix` and survive restarts. Changing the reasoning effort changes the first system tokens, so each effort level caches separately.
 
 ---

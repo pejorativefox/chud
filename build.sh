@@ -73,7 +73,7 @@ echo "[build] Compiled/verified ${shader_count} shaders."
 if [[ -f src/cpu/avx2_kernels.c ]]; then
     echo "[build] Compiling Zen 3 AVX2 C kernels..."
     objs=()
-    for csrc in src/cpu/avx2_kernels.c src/cpu/avx2_exl3.c; do
+    for csrc in src/cpu/avx2_kernels.c src/cpu/avx2_exl3.c src/cpu/avx2_vision.c; do
         if [[ -f "$csrc" ]]; then
             cbase="$(basename "$csrc" .c)"
             obj="build/${cbase}.o"

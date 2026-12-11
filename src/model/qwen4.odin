@@ -101,6 +101,13 @@ Qwen4_Model :: struct {
 	tok_embd_fmt:      quant.Quant_Format,
 	tok_embd_stride:   u64,
 
+	// CPU vision encoder (nil = text only) and the M-RoPE positions of the sequence (see qwen4_vision.odin)
+	vision:            ^Vision_Model,
+	mpos_host:         []u32,      // [max_ctx * 3] (t, h, w) per cache position
+	mpos_valid:        int,        // leading rows of mpos_host that match the current sequence
+	mpos_buf:          cvk.Buffer, // [(prefill_chunk + 3) * 3] u32, trunk forward rows [start - 3, start + B)
+	mtp_mpos_buf:      cvk.Buffer, // [(MTP_PREFILL_CHUNK + 3) * 3] u32, MTP head
+
 	// Shard 2 lazy N-gram PLE table (IQ4_NL, MADV_RANDOM)
 	ple_embd_ptr:      rawptr,
 	ple_head_dim:      u32,
@@ -301,10 +308,10 @@ qwen4_load :: proc(
 	m.p_ple_conv,    p_ok = cvk.get_pipeline(ctx, "ple_conv_add",     6, 3 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_dn_conv,     p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d",  5, 4 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_dn_step,     p_ok = cvk.get_pipeline(ctx, "deltanet_step",    10, 12 * size_of(u32), true); if !p_ok do return m, false
-	m.p_qk_rope,     p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",     7, 7 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qk_rope,     p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",     8, 8 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_kv_write,    p_ok = cvk.get_pipeline(ctx, "kv_write",         4, 4 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_pool,    p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  5, 7 * size_of(u32),  true); if !p_ok do return m, false
-	m.p_qsa_qnorm,   p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  2, 5 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_pool,    p_ok = cvk.get_pipeline(ctx, "qsa_pool_update",  6, 8 * size_of(u32),  true); if !p_ok do return m, false
+	m.p_qsa_qnorm,   p_ok = cvk.get_pipeline(ctx, "qsa_q_norm_rope",  3, 6 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_index,     p_ok = cvk.get_pipeline(ctx, "qsa_index",        3, 4 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_topk,      p_ok = cvk.get_pipeline(ctx, "qsa_topk",         2, 5 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_qsa_attn,      p_ok = cvk.get_pipeline(ctx, "qsa_attn_decode",  6, 7 * size_of(u32),  true); if !p_ok do return m, false
@@ -519,6 +526,7 @@ qwen4_load :: proc(
 	m.hc_lo_buf,         u_ok = mk_f32(ctx, BMAX * u64(m.hc_low_rank));                        if !u_ok do return m, false
 	m.hc_gate_buf,       u_ok = mk_f32(ctx, BMAX * hc_dim);                                    if !u_ok do return m, false
 	m.cur_buf,           u_ok = mk_f32(ctx, BMAX * d_model);                                   if !u_ok do return m, false
+	if !qwen4_mpos_alloc(ctx, &m) do return m, false
 	m.block_out_buf,     u_ok = mk_f32(ctx, BMAX * d_model);                                   if !u_ok do return m, false
 	m.ple_k_buf,         u_ok = mk_f32(ctx, BMAX * hc_dim);                                    if !u_ok do return m, false
 	m.ple_q_buf,         u_ok = mk_f32(ctx, BMAX * hc_dim);                                    if !u_ok do return m, false
@@ -581,6 +589,9 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 	cvk.destroy_buffer(ctx, &m.hc_lo_buf)
 	cvk.destroy_buffer(ctx, &m.hc_gate_buf)
 	cvk.destroy_buffer(ctx, &m.cur_buf)
+	cvk.destroy_buffer(ctx, &m.mpos_buf)
+	cvk.destroy_buffer(ctx, &m.mtp_mpos_buf)
+	delete(m.mpos_host)
 	cvk.destroy_buffer(ctx, &m.block_out_buf)
 	cvk.destroy_buffer(ctx, &m.ple_k_buf)
 	cvk.destroy_buffer(ctx, &m.ple_q_buf)
@@ -631,6 +642,7 @@ qwen4_destroy :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) {
 
 qwen4_reset_state :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model) -> bool {
 	m.ple_prev_toks = {-1, -1}
+	m.mpos_valid = 0
 	m.mtp_catchup_cnt = 0
 	cmd, ok := cvk.begin_compute(ctx)
 	if !ok do return false
@@ -672,7 +684,7 @@ ple_row_ids :: proc(m: ^Qwen4_Model, tokens: []u32, prev: ^[2]i32, row_ids: []u6
 	n_heads := m.ple_n_heads
 	batch_b := len(tokens)
 	for b in 0 ..< batch_b {
-		token_id := tokens[b]
+		token_id := mm_real_token(m, tokens[b])
 		t0 := i64(token_id)
 		t1: i64
 		t2: i64
@@ -1289,18 +1301,18 @@ qwen4_forward_batch_ext :: proc(
 
 	// 1. CPU dequant of token_embd for all `batch_b` tokens -> 4-stream ReBAR init
 	for b in 0 ..< batch_b {
-		tok_src := rawptr(uintptr(m.tok_embd_ptr) + uintptr(u64(tokens[b]) * m.tok_embd_stride))
-		if m.tok_embd_fmt == .IQ4_NL {
-			quant.cpu_dequant_row_iq4_nl(tok_src, m.emb_host)
-		} else {
-			quant.ref_dequant_row(m.tok_embd_fmt, tok_src, m.emb_host)
-		}
+		qwen4_embed_row(m, tokens[b], m.emb_host)
 		b_off := b * int(hc_dim)
 		for c in 0 ..< int(m.hc_count) {
 			copy(m.res_init_host[b_off + c * int(d_model) : b_off + (c + 1) * int(d_model)], m.emb_host)
 		}
 	}
 	res_init_rebar := cvk.rebar_write(ctx, raw_data(m.res_init_host), vk.DeviceSize(bu * hc_dim * size_of(f32)))
+
+	// M-RoPE (t, h, w) rows for this batch; uploaded with layer 0 when an image is in range (else 1-D rope)
+	mpos_fill(m, tokens, int(start_pos))
+	mpos_sl := cvk.buffer_full_slice(&m.mpos_buf)
+	mpos_base := MPOS_NONE
 
 	// N-gram PLE rows are gathered on host -> ReBAR when blk.1 (the PLE layer) is recorded, not here: a decode
 	// step's few cold rows are NVMe major faults (~8 per MTP verify, ~1 ms), so they are only queued for async
@@ -1391,6 +1403,7 @@ qwen4_forward_batch_ext :: proc(
 		if l == 0 {
 			copy_reg := vk.BufferCopy{srcOffset = res_init_rebar.offset, dstOffset = 0, size = vk.DeviceSize(bu * hc_dim * size_of(f32))}
 			vk.CmdCopyBuffer(cmd, res_init_rebar.buf, m.res_hc_buf.handle, 1, &copy_reg)
+			mpos_base = cmd_mpos_upload(ctx, cmd, m, int(start_pos), batch_b, &m.mpos_buf)
 			cvk.cmd_compute_barrier(cmd)
 		} else if prev_ffn_pending {
 			cvk.cmd_compute_barrier(cmd) // serialize after async MoE L-1 writes to blk_o_sl!
@@ -1533,21 +1546,21 @@ qwen4_forward_batch_ext :: proc(
 
 			// Wave 2 (parallel): qsa_pool + qk_rope + (if sparse) qsa_qnorm!
 			do_ck: u32 = 1 if (save_verify_ckpts && m.mtp_enabled) else 0
-			Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32 }
-			pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, save_ckpts = do_ck, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
+			Qsa_Pool_Push :: struct { idx_dim, rope_dim, pos, batch_size, save_ckpts: u32, freq_base, eps: f32, mpos_base: u32 }
+			pp := Qsa_Pool_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, batch_size = bu, save_ckpts = do_ck, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps, mpos_base = mpos_base}
 			ring_ck := lyr.idx_ring_ckpt if do_ck != 0 else lyr.idx_raw_ring
-			pool_bufs := [5]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache, ring_ck}
+			pool_bufs := [6]cvk.Buffer_Slice{idx_kr_sl, lyr.idx_k_norm, lyr.idx_raw_ring, lyr.idx_pool_cache, ring_ck, mpos_sl}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_pool, pool_bufs[:], &pp, size_of(Qsa_Pool_Push), 1) do return false
 
-			Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32 }
-			qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-			qk_bufs := [7]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl}
+			Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32, mpos_base: u32 }
+			qp := Qk_Rope_Push{n_h = n_heads, n_kv = n_kv_heads, head_dim = head_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps, mpos_base = mpos_base}
+			qk_bufs := [8]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl, mpos_sl}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_qk_rope, qk_bufs[:], &qp, size_of(Qk_Rope_Push), n_heads + n_kv_heads, bu, 1) do return false
 
 			if use_sparse {
-				Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32 }
-				iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps}
-				iq_bufs := [2]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm}
+				Qsa_Q_Push :: struct { idx_dim, rope_dim, pos: u32, freq_base, eps: f32, mpos_base: u32 }
+				iqp := Qsa_Q_Push{idx_dim = idx_dim, rope_dim = rope_dim, pos = start_pos, freq_base = m.hp.rope_freq_base, eps = m.hp.rms_eps, mpos_base = mpos_base}
+				iq_bufs := [3]cvk.Buffer_Slice{idx_q_sl, lyr.idx_q_norm, mpos_sl}
 				if !cvk.cmd_dispatch(ctx, cmd, m.p_qsa_qnorm, iq_bufs[:], &iqp, size_of(Qsa_Q_Push), n_idx_h, bu, 1) do return false
 			}
 			cvk.cmd_compute_barrier(cmd)
@@ -2073,5 +2086,6 @@ qwen4_restore_snapshot :: proc(ctx: ^cvk.Context, m: ^Qwen4_Model, snap: ^Qwen4_
 		if !cvk.upload_bytes(ctx, cvk.buffer_full_slice(&m.mtp_pending_h_buf), raw_data(snap.mtp_pending_h), m.mtp_pending_h_buf.size) do return false
 		if !cvk.upload_bytes(ctx, m.mtp_layer.idx_raw_ring, raw_data(snap.mtp_idx_ring), m.mtp_layer.idx_raw_ring.range) do return false
 	}
+	qwen4_mpos_sync(m, snap.tokens[:])
 	return true
 }

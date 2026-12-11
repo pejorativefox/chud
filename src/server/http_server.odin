@@ -46,12 +46,15 @@ Server_State :: struct {
 
 	// 3-level prefix cache for Qwen4 multi-turn agent sessions:
 	//   L1: live_tokens (0 ms, append-only exact match)
-	//   L2: prev_prompt_snap (~4 ms, pre-generation-prompt boundary -> hits on assistant drift AND post-abort user steering!)
+	//   L2: turn_snaps (~4 ms, pre-generation-prompt boundaries -> hits on assistant drift AND post-abort user steering!)
+	//       Several are kept so a side request that branches off the conversation (title, compaction check, ...)
+	//       does not evict the main conversation's boundary: see snap_lookup.
 	//   L3: pcache (persistent checkpoints inside each client's leading system block, see prefix_cache.odin)
-	live_tokens:      [dynamic]u32,
-	prev_prompt_snap: model.Qwen4_State_Snapshot,
-	pcache:           Prefix_Cache,
-	req_counter:      u64,
+	live_tokens: [dynamic]u32,
+	turn_snaps:  [TURN_SNAP_SLOTS]Turn_Snap,
+	snap_clock:  u64,
+	pcache:      Prefix_Cache,
+	req_counter: u64,
 }
 
 HTTP_Request :: struct {
@@ -230,6 +233,80 @@ read_http_request :: proc(sock: net.TCP_Socket) -> (req: HTTP_Request, ok: bool)
 }
 
 @(private)
+count_request_images :: proc(req: ^Chat_Request) -> (n: int) {
+	for &m in req.messages {
+		for pt in m.parts do n += 1 if pt.is_image else 0
+	}
+	return
+}
+
+has_image_tokens :: proc(toks: []u32) -> bool {
+	for t in toks {
+		if model.mm_is_token(t) do return true
+	}
+	return false
+}
+
+// Host snapshots of the recurrent state at pre-generation boundaries (~63 MiB each).
+TURN_SNAP_SLOTS :: 4
+
+Turn_Snap :: struct {
+	snap:      model.Qwen4_State_Snapshot,
+	last_used: u64,
+}
+
+// A snapshot is restorable while its tokens are still a prefix of live_tokens: the KV cache is append-only by
+// position and live_tokens is exactly what positions [0, len) hold, so nothing below the snapshot was rewritten.
+// A side request that extends the conversation keeps the main branch's boundary valid this way.
+@(private)
+snap_valid :: proc(st: ^Server_State, ts: ^Turn_Snap) -> bool {
+	n := len(ts.snap.tokens)
+	return ts.snap.valid && n <= len(st.live_tokens) && slices_equal_u32(ts.snap.tokens[:], st.live_tokens[:n])
+}
+
+// Deepest restorable snapshot that is a strict prefix of `prompt`, or nil.
+@(private)
+snap_lookup :: proc(st: ^Server_State, prompt: []u32) -> ^Turn_Snap {
+	best: ^Turn_Snap
+	for &ts in st.turn_snaps {
+		n := len(ts.snap.tokens)
+		if n >= len(prompt) || (best != nil && n <= len(best.snap.tokens)) do continue
+		if !snap_valid(st, &ts) || !slices_equal_u32(ts.snap.tokens[:], prompt[:n]) do continue
+		best = &ts
+	}
+	return best
+}
+
+// Snapshot the current state (live_tokens) into a free, stale or least recently used slot.
+@(private)
+snap_save :: proc(st: ^Server_State, q4: ^model.Qwen4_Model) {
+	st.snap_clock += 1
+	n := len(st.live_tokens)
+	for &ts in st.turn_snaps {
+		if ts.snap.valid && len(ts.snap.tokens) == n && slices_equal_u32(ts.snap.tokens[:], st.live_tokens[:]) {
+			ts.last_used = st.snap_clock
+			return
+		}
+	}
+	victim: ^Turn_Snap
+	for &ts in st.turn_snaps {
+		if !snap_valid(st, &ts) {
+			victim = &ts
+			break
+		}
+	}
+	if victim == nil {
+		for &ts in st.turn_snaps {
+			if victim == nil || ts.last_used < victim.last_used do victim = &ts
+		}
+	}
+	if !model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &victim.snap) {
+		model.qwen4_snapshot_destroy(&victim.snap) // a partial copy must not stay marked valid
+		return
+	}
+	victim.last_used = st.snap_clock
+}
+
 slices_equal_u32 :: proc(a, b: []u32) -> bool {
 	if len(a) != len(b) do return false
 	for i in 0 ..< len(a) {
@@ -298,10 +375,20 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	defer chat_request_destroy(&req)
 
 	model_name := req.model if len(req.model) > 0 else st.cfg.model_alias
-	prompt_ids, sys_prefix_len, pre_gen_prefix_len, thinking_open, effort, sys_marks := encode_qwen_chat_prompt(
-		st.tok, &req, st.cfg.is_qwen4, st.cfg.default_reasoning_effort,
+	vis := st.q4.vision if st.cfg.is_qwen4 && st.q4 != nil else nil
+	model.vision_begin_request(vis)
+	prompt_ids, sys_prefix_len, pre_gen_prefix_len, thinking_open, effort, sys_marks, enc_err := encode_qwen_chat_prompt(
+		st.tok, &req, st.cfg.is_qwen4, st.cfg.default_reasoning_effort, vis = vis,
 	)
 	defer delete(prompt_ids)
+	if enc_err != "" {
+		fmt.eprintf("[server] request rejected: %s\n", enc_err)
+		send_error_json(sock, 400, "Bad Request", enc_err)
+		return
+	}
+	if n_img := count_request_images(&req); n_img > 0 {
+		fmt.printf("[server] request carries %d image(s)\n", n_img)
+	}
 
 	if len(prompt_ids) == 0 {
 		send_error_json(sock, 400, "Bad Request", "Prompt tokenized to 0 tokens")
@@ -317,7 +404,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 	telemetry.request_begin(len(prompt_ids), effort, len(req.tools_raw_json), req.stream)
 	defer telemetry.request_abandon("killed" if model.abort_requested() else "error")
 
-	// 1. Prefill with 3-level Prefix Cache (L1 live -> L2 prev_prompt_snap -> L3 pcache checkpoint -> Cold reset)
+	// 1. Prefill with 3-level Prefix Cache (L1 live -> L2 turn_snaps -> L3 pcache checkpoint -> Cold reset)
 	t_pre := time.now()
 	cached_prefix := 0
 	new_prefill_toks := 0
@@ -330,25 +417,28 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 			cached_prefix = len(st.live_tokens)
 			cur_pos = cached_prefix
 			telemetry.request_cache("live", cached_prefix)
-		} else if st.prev_prompt_snap.valid && len(prompt_ids) > len(st.prev_prompt_snap.tokens) && slices_equal_u32(prompt_ids[:len(st.prev_prompt_snap.tokens)], st.prev_prompt_snap.tokens[:]) {
-			// L2 hit: restore previous turn's pre-generation-prompt checkpoint (~4 ms)
-			if !model.qwen4_restore_snapshot(st.ctx, q4, &st.prev_prompt_snap) {
+		} else if ts := snap_lookup(st, prompt_ids); ts != nil {
+			// L2 hit: restore an earlier turn's pre-generation-prompt checkpoint (~4 ms)
+			if !model.qwen4_restore_snapshot(st.ctx, q4, &ts.snap) {
+				model.qwen4_snapshot_destroy(&ts.snap)
 				send_error_json(sock, 500, "Internal Server Error", "Prev snapshot restore failed")
 				return
 			}
+			st.snap_clock += 1
+			ts.last_used = st.snap_clock
 			clear(&st.live_tokens)
-			append(&st.live_tokens, ..st.prev_prompt_snap.tokens[:])
+			append(&st.live_tokens, ..ts.snap.tokens[:])
 			cached_prefix = len(st.live_tokens)
 			cur_pos = cached_prefix
 			telemetry.request_cache("prev", cached_prefix)
 		} else {
 			// L3: deepest system-block checkpoint matching this prompt (RAM or disk), else cold.
-			use_pc := st.pcache.enabled && sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids)
+			// Image pseudo-token ids are per process, so the persistent cache only holds image-free system blocks.
+			use_pc := st.pcache.enabled && sys_prefix_len >= 64 && sys_prefix_len < len(prompt_ids) && !has_image_tokens(prompt_ids[:sys_prefix_len])
 			node: ^Prefix_Node
 			if use_pc do node = pc_lookup(&st.pcache, prompt_ids, sys_prefix_len)
-			// Positions from the restore point on are about to be rewritten, so the L2 snapshot (another
-			// prompt's turn boundary, whose KV lives in the same buffers) can no longer be trusted.
-			model.qwen4_snapshot_destroy(&st.prev_prompt_snap)
+			// Positions from the restore point on are about to be rewritten: clearing live_tokens marks every L2
+			// snapshot stale (snap_valid), and their buffers are reused by the next snap_save.
 			clear(&st.live_tokens)
 			if node != nil {
 				t_rs := time.now()
@@ -360,6 +450,7 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 				}
 			}
 			if node != nil {
+				model.qwen4_mpos_sync(q4, prompt_ids[:node.pos])
 				append(&st.live_tokens, ..prompt_ids[:node.pos])
 				cached_prefix = node.pos
 				cur_pos = node.pos
@@ -406,10 +497,10 @@ handle_chat_completions :: proc(st: ^Server_State, sock: net.TCP_Socket, body: [
 				return
 			}
 			append(&st.live_tokens, ..prompt_ids[cur_pos:pre_gen_prefix_len])
-			_ = model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &st.prev_prompt_snap)
+			snap_save(st, q4)
 			cur_pos = pre_gen_prefix_len
-		} else if pre_gen_prefix_len == cur_pos && cur_pos > 0 && (!st.prev_prompt_snap.valid || len(st.prev_prompt_snap.tokens) != cur_pos) {
-			_ = model.qwen4_save_snapshot(st.ctx, q4, st.live_tokens[:], &st.prev_prompt_snap)
+		} else if pre_gen_prefix_len == cur_pos && cur_pos > 0 {
+			snap_save(st, q4) // no-op when this boundary is already held
 		}
 
 		if cur_pos < len(prompt_ids) {
@@ -867,11 +958,28 @@ run_http_server :: proc(st: ^Server_State) -> bool {
 			} else if req.method == "GET" && (req.path == "/health" || req.path == "/v1/health") {
 				send_json_response(client, 200, "OK", `{"status":"ok"}`)
 			} else if req.method == "GET" && req.path == "/v1/models" {
+				// Input modalities in the shapes clients probe for: llama.cpp-style `capabilities` / `meta`,
+				// OpenRouter-style `architecture.input_modalities`.
+				vision := st.cfg.is_qwen4 && st.q4 != nil && st.q4.vision != nil
 				mb := strings.builder_make(context.temp_allocator)
 				strings.write_string(&mb, `{"object":"list","data":[{"id":`)
 				write_json_string(&mb, st.cfg.model_alias)
-				strings.write_string(&mb, `,"object":"model","owned_by":"chud"}]}`)
+				strings.write_string(&mb, `,"object":"model","owned_by":"chud"`)
+				if vision {
+					strings.write_string(&mb, `,"capabilities":["completion","vision"],"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"meta":{"vision":true}`)
+				} else {
+					strings.write_string(&mb, `,"capabilities":["completion"],"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"meta":{"vision":false}`)
+				}
+				strings.write_string(&mb, `}]}`)
 				send_json_response(client, 200, "OK", strings.to_string(mb))
+			} else if req.method == "GET" && (req.path == "/props" || req.path == "/v1/props") {
+				// llama.cpp server /props: web UIs and agents read `modalities` to decide whether to send images
+				vision := st.cfg.is_qwen4 && st.q4 != nil && st.q4.vision != nil
+				pb := strings.builder_make(context.temp_allocator)
+				strings.write_string(&pb, `{"model_alias":`)
+				write_json_string(&pb, st.cfg.model_alias)
+				fmt.sbprintf(&pb, `,"modalities":{"vision":%v,"audio":false},"n_ctx":%d}`, vision, int(st.q4.max_ctx) if st.cfg.is_qwen4 && st.q4 != nil else 0)
+				send_json_response(client, 200, "OK", strings.to_string(pb))
 			} else if req.method == "POST" && req.path == "/v1/chat/completions" {
 				handle_chat_completions(st, client, req.body)
 			} else {

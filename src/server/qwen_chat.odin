@@ -7,6 +7,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
+import "../model"
 import "../tokenizer"
 
 Param_Kind :: enum {
@@ -24,9 +25,16 @@ Tool_Call_Info :: struct {
 	arguments: string, // JSON object string
 }
 
+// One piece of a multimodal message: text, or an image (data: URL / base64) in place.
+Content_Part :: struct {
+	is_image: bool,
+	text:     string, // text, or the image URL
+}
+
 Chat_Message :: struct {
 	role:              string,
 	content:           string,
+	parts:             [dynamic]Content_Part, // set only when the content array holds an image
 	reasoning_content: string,
 	tool_call_id:      string,
 	tool_calls:        [dynamic]Tool_Call_Info,
@@ -72,6 +80,8 @@ chat_request_destroy :: proc(req: ^Chat_Request) {
 	for &m in req.messages {
 		delete(m.role)
 		delete(m.content)
+		for pt in m.parts do delete(pt.text)
+		delete(m.parts)
 		delete(m.reasoning_content)
 		delete(m.tool_call_id)
 		for &tc in m.tool_calls {
@@ -95,6 +105,71 @@ chat_request_destroy :: proc(req: ^Chat_Request) {
 	delete(req.reasoning_effort)
 }
 
+// The image URL of an OpenAI / Anthropic / HF style image content part, or "" if `it` is not an image.
+@(private)
+image_part_url :: proc(it: json.Object) -> (url: string, is_image: bool) {
+	ts, _ := it["type"].(json.String)
+	switch ts {
+	case "image_url", "input_image", "image":
+	case "file", "input_file":
+		// {"type":"file","file":{"file_data":"data:image/png;base64,..."}} (OpenAI) / {"type":"input_file","file_data":...}
+		fo := it
+		if f, ok := it["file"].(json.Object); ok do fo = f
+		for key in ([]string{"file_data", "data", "url"}) {
+			if d, ok := fo[key].(json.String); ok && strings.has_prefix(d, "data:image/") do return d, true
+		}
+		return "", false
+	case:
+		return "", false
+	}
+	for key in ([]string{"image_url", "image", "url"}) {
+		v, has := it[key]
+		if !has do continue
+		#partial switch iv in v {
+		case json.String:
+			return iv, true
+		case json.Object:
+			if u, ok := iv["url"].(json.String); ok do return u, true
+		}
+	}
+	// Anthropic: {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}
+	if src, ok := it["source"].(json.Object); ok {
+		if d, dok := src["data"].(json.String); dok do return d, true
+		if u, uok := src["url"].(json.String); uok do return u, true
+	}
+	return "", true
+}
+
+// Ordered text / image parts of a content array; empty when it holds no image.
+@(private)
+extract_content_parts :: proc(v: json.Value, out: ^[dynamic]Content_Part) {
+	arr, is_arr := v.(json.Array)
+	if !is_arr do return
+	has_image := false
+	for item in arr {
+		if it, ok := item.(json.Object); ok {
+			if _, img := image_part_url(it); img {
+				has_image = true
+			} else if ts, has_t := it["type"].(json.String); has_t && ts != "text" && ts != "input_text" {
+				fmt.eprintf("[server] WARNING: ignoring content part of type %q\n", ts)
+			}
+		}
+	}
+	if !has_image do return
+	for item in arr {
+		#partial switch it in item {
+		case json.String:
+			append(out, Content_Part{text = strings.clone(it)})
+		case json.Object:
+			if url, img := image_part_url(it); img {
+				append(out, Content_Part{is_image = true, text = strings.clone(url)})
+			} else if tv, has_txt := it["text"]; has_txt {
+				if txt, ok_s := tv.(json.String); ok_s do append(out, Content_Part{text = strings.clone(txt)})
+			}
+		}
+	}
+}
+
 @(private)
 extract_content_string :: proc(v: json.Value, allocator := context.allocator) -> string {
 	#partial switch val in v {
@@ -109,7 +184,7 @@ extract_content_string :: proc(v: json.Value, allocator := context.allocator) ->
 			case json.Object:
 				t_val, has_t := it["type"]
 				if has_t {
-					if ts, is_s := t_val.(json.String); is_s && ts == "text" {
+					if ts, is_s := t_val.(json.String); is_s && (ts == "text" || ts == "input_text") {
 						if tv, has_txt := it["text"]; has_txt {
 							if txt, ok_s := tv.(json.String); ok_s {
 								strings.write_string(&b, txt)
@@ -388,6 +463,7 @@ parse_chat_request :: proc(body: []u8, defaults: Sampling_Defaults = Sampling_De
 		}
 		if cv, cok := mobj["content"]; cok {
 			msg.content = extract_content_string(cv)
+			extract_content_parts(cv, &msg.parts)
 		}
 		if rcv, rcok := mobj["reasoning_content"]; rcok {
 			msg.reasoning_content = extract_content_string(rcv)
@@ -507,13 +583,39 @@ emit_tool_calls_xml :: proc(tok: ^tokenizer.Tokenizer, tcs: []Tool_Call_Info, ou
 // Returns `tokens` and `sys_prefix_len` (end of static system + tools header for snapshot caching).
 // `sys_marks` (temp-allocated) lists the end of chud's header block and of every leading system message
 // (the last one is `sys_prefix_len`): checkpoint positions for the prefix cache.
+// Message content: plain text, or text and images in order. An image becomes
+// <|vision_start|> + one pseudo-token per merged patch (model.mm_make_token) + <|vision_end|>, encoding it on the
+// CPU vision tower unless it is cached.
+@(private)
+encode_message_content :: proc(tok: ^tokenizer.Tokenizer, m: ^Chat_Message, vis: ^model.Vision_Model, out: ^[dynamic]u32) -> (err: string) {
+	if len(m.parts) == 0 {
+		tokenizer.encode_into(tok, m.content, out, allow_special = false)
+		return ""
+	}
+	for pt in m.parts {
+		if !pt.is_image {
+			tokenizer.encode_into(tok, pt.text, out, allow_special = false)
+			continue
+		}
+		if vis == nil do return "this model was started without vision (enable it with --vision or \"vision\": true in the profile)"
+		data, derr := model.vision_decode_data_url(pt.text)
+		if derr != "" do return derr
+		defer delete(data)
+		tokenizer.encode_special(tok, "<|vision_start|>", out)
+		if verr, ok := model.vision_image_tokens(vis, data, out); !ok do return verr
+		tokenizer.encode_special(tok, "<|vision_end|>", out)
+	}
+	return ""
+}
+
 encode_qwen_chat_prompt :: proc(
 	tok: ^tokenizer.Tokenizer,
 	req: ^Chat_Request,
 	is_qwen4: bool,
 	default_effort := "high",
 	allocator := context.allocator,
-) -> (tokens: []u32, sys_prefix_len: int, pre_gen_prefix_len: int, thinking_open: bool, effort: string, sys_marks: []int) {
+	vis: ^model.Vision_Model = nil,
+) -> (tokens: []u32, sys_prefix_len: int, pre_gen_prefix_len: int, thinking_open: bool, effort: string, sys_marks: []int, err: string) {
 	out := make([dynamic]u32, 0, 4096, allocator)
 	marks := make([dynamic]int, 0, 8, context.temp_allocator)
 
@@ -623,7 +725,10 @@ encode_qwen_chat_prompt :: proc(
 			tokenizer.encode_special(tok, "<|im_start|>", &out)
 			tokenizer.encode_into(tok, role, &out, allow_special = false)
 			tokenizer.encode_into(tok, "\n", &out, allow_special = false)
-			tokenizer.encode_into(tok, m.content, &out, allow_special = false)
+			if e := encode_message_content(tok, m, vis, &out); e != "" {
+				delete(out)
+				return nil, 0, 0, thinking_open, effort, nil, e
+			}
 			tokenizer.encode_special(tok, "<|im_end|>", &out)
 			tokenizer.encode_into(tok, "\n", &out, allow_special = false)
 			if in_leading_sys {
@@ -654,7 +759,10 @@ encode_qwen_chat_prompt :: proc(
 		case "tool":
 			tokenizer.encode_special(tok, "<|im_start|>", &out)
 			tokenizer.encode_into(tok, "tool\n", &out, allow_special = false)
-			tokenizer.encode_into(tok, m.content, &out, allow_special = false)
+			if e := encode_message_content(tok, m, vis, &out); e != "" {
+				delete(out)
+				return nil, 0, 0, thinking_open, effort, nil, e
+			}
 			tokenizer.encode_into(tok, "\n", &out, allow_special = false)
 			tokenizer.encode_special(tok, "<|im_end|>", &out)
 			tokenizer.encode_into(tok, "\n", &out, allow_special = false)
@@ -662,7 +770,7 @@ encode_qwen_chat_prompt :: proc(
 	}
 
 	// Boundary right before the trailing assistant generation prompt (<|im_start|>assistant\n<think>):
-	// snapshotting L2 (prev_prompt_snap) here lets post-abort user steering hit L2 (~4 ms) instead of cold re-prefill.
+	// snapshotting L2 (turn_snaps) here lets post-abort user steering hit L2 (~4 ms) instead of cold re-prefill.
 	pre_gen_prefix_len = len(out)
 
 	// Generation prompt
@@ -673,7 +781,7 @@ encode_qwen_chat_prompt :: proc(
 		tokenizer.encode_special(tok, "</think>", &out)
 	}
 
-	return out[:], sys_prefix_len, pre_gen_prefix_len, thinking_open, effort, marks[:]
+	return out[:], sys_prefix_len, pre_gen_prefix_len, thinking_open, effort, marks[:], ""
 }
 
 // --- Streaming <think> / <tool_call> XML parser + UTF-8 accumulator ---

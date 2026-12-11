@@ -39,7 +39,7 @@ Profile_Env :: struct {
 PROFILE_KEYS :: []string {
 	"name", "notes", "model", "ple_gguf", "cpu_gguf_fallback", "ctx_size", "moe_cache_mib", "prefill_chunk", "mtp", "threads", "kv_f16",
 	"greedy", "temp", "top_p", "top_k", "presence_penalty", "frequency_penalty", "repeat_penalty",
-	"repeat_last_n", "host", "port", "alias", "reasoning_effort", "stats_interval", "env",
+	"repeat_last_n", "host", "port", "alias", "reasoning_effort", "stats_interval", "env", "vision", "image_max_tokens",
 }
 
 // Load one profile. All memory comes from `allocator` (the caller owns the whole set).
@@ -106,6 +106,8 @@ profile_load :: proc(path: string, allocator := context.allocator) -> (p: Profil
 		case "reasoning_effort":  a.reasoning_effort = profile_str(&p, k, v)
 		case "stats_interval":    a.stats_interval = profile_num(&p, k, v)
 		case "env":               profile_env(&p, v)
+		case "vision":            a.vision = profile_bool(&p, k, v)
+		case "image_max_tokens":  a.image_max_tokens = profile_int(&p, k, v)
 		}
 	}
 	if p.err != "" do return
@@ -194,6 +196,7 @@ profile_command :: proc(p: ^Profile, allocator := context.allocator) -> string {
 	fmt.sbprintf(&b, "./chud --serve --model %s", a.model_path)
 	if a.ple_gguf != "" do fmt.sbprintf(&b, " --ple-gguf %s", a.ple_gguf)
 	if a.cpu_gguf_fallback do strings.write_string(&b, " --cpu-gguf-fallback")
+	if a.vision do fmt.sbprintf(&b, " --vision --image-max-tokens %d", a.image_max_tokens)
 	fmt.sbprintf(&b, " --host %s --port %d", a.host, a.port)
 	if a.alias != "" do fmt.sbprintf(&b, " --alias %s", a.alias)
 	fmt.sbprintf(&b, " --ctx-size %d --moe-cache-mib %d --mtp %d --threads %d", a.ctx_size, a.moe_cache_mib, a.mtp_draft, a.threads)

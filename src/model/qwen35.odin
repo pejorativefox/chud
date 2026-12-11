@@ -146,7 +146,7 @@ qwen35_load :: proc(
 	m.p_embed,    p_ok = cvk.get_pipeline(ctx, "embed_q6_k",      2, 2 * size_of(u32), true); if !p_ok do return m, false
 	m.p_conv1d,   p_ok = cvk.get_pipeline(ctx, "deltanet_conv1d", 5, 4 * size_of(u32),  true); if !p_ok do return m, false
 	m.p_deltanet, p_ok = cvk.get_pipeline(ctx, "deltanet_step",   10, 12 * size_of(u32), true); if !p_ok do return m, false
-	m.p_qk_rope,  p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",    7, 7 * size_of(u32), true); if !p_ok do return m, false
+	m.p_qk_rope,  p_ok = cvk.get_pipeline(ctx, "qk_norm_rope",    8, 8 * size_of(u32), true); if !p_ok do return m, false
 	m.p_kv_write, p_ok = cvk.get_pipeline(ctx, "kv_write",        4, 4 * size_of(u32), true); if !p_ok do return m, false
 	m.p_attn,     p_ok = cvk.get_pipeline(ctx, "attn_decode",     5, 6 * size_of(u32), true); if !p_ok do return m, false
 	m.p_swiglu,   p_ok = cvk.get_pipeline(ctx, "swiglu",          3, size_of(u32),     true); if !p_ok do return m, false
@@ -411,7 +411,7 @@ qwen35_forward_token :: proc(
 			cvk.cmd_compute_barrier(cmd)
 
 			// Split Q+Gate, per-head QK RMSNorm, Partial NeoX RoPE (64 of 256 dims)
-			Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32 }
+			Qk_Rope_Push :: struct { n_h, n_kv, head_dim, rope_dim, pos: u32, freq_base, eps: f32, mpos_base: u32 }
 			qp := Qk_Rope_Push {
 				n_h       = n_heads,
 				n_kv      = n_kv_heads,
@@ -420,8 +420,9 @@ qwen35_forward_token :: proc(
 				pos       = pos,
 				freq_base = m.hp.rope_freq_base,
 				eps       = m.hp.rms_eps,
+				mpos_base = MPOS_NONE, // 1-D positions; binding 7 is unused
 			}
-			qk_bufs := [7]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl}
+			qk_bufs := [8]cvk.Buffer_Slice{qg_sl, k_sl, lyr.attn_q_norm, lyr.attn_k_norm, q_sl, gate_sl, k_sl, k_sl}
 			if !cvk.cmd_dispatch(ctx, cmd, m.p_qk_rope, qk_bufs[:], &qp, size_of(Qk_Rope_Push), n_heads + n_kv_heads) do return false
 			cvk.cmd_compute_barrier(cmd)
 

@@ -71,7 +71,9 @@ sampler_seed_tokens :: proc(s: ^Sampler, tokens: []u32) {
 	win := sampler_effective_window(s)
 	if win <= 0 || len(tokens) == 0 do return
 	start := max(0, len(tokens) - win)
-	append(&s.recent_tokens, ..tokens[start:])
+	for t in tokens[start:] {
+		if !mm_is_token(t) do append(&s.recent_tokens, t) // image pseudo-tokens are not vocabulary ids
+	}
 }
 
 sampler_accept_token :: proc(s: ^Sampler, tok: u32) {

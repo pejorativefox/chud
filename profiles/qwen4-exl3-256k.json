@@ -1,9 +1,11 @@
 {
   "name": "Qwen4 35B · EXL3 · 256k",
-  "notes": "EXL3-16GB at 256k with GGUF IQ CPU miss fallback (decode+prefill): ~6,740 MiB reported (FP16 ckpt 132.5 MiB, ~2,900 tiered MoE slots) + ~450 MiB scratch, ~1.0 GiB headroom, zero GTT spill.",
+  "notes": "EXL3-16GB at 256k with GGUF IQ CPU miss fallback (decode+prefill): ~6,740 MiB reported (FP16 ckpt 132.5 MiB, ~2,900 tiered MoE slots) + ~450 MiB scratch, ~1.0 GiB headroom, zero GTT spill. Vision runs on the CPU (no VRAM): images capped at 576 tokens, ~4 s encode each.",
   "model": "~/models/Qwen4-35B-A3B-EXL3-16GB",
   "ple_gguf": "~/models/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
   "cpu_gguf_fallback": true,
+  "vision": true,
+  "image_max_tokens": 576,
   "env": {
     "CHUD_EXL3_CPU_GGUF": "all"
   },
